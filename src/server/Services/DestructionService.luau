@@ -488,6 +488,111 @@ local function isPartInsideBuilding(part: BasePart): boolean
 	return false
 end
 
+local function subdivideWallChunkIfNeeded(targetPart: BasePart, impactPos: Vector3): BasePart
+	if targetPart.Parent == nil then
+		return targetPart
+	end
+
+	if
+		targetPart:GetAttribute("DestructibleChunk") ~= true
+		or isStructuralColumn(targetPart)
+		or targetPart:GetAttribute("IsFoundation") == true
+		or targetPart:GetAttribute("StructureType") == "Fortification"
+	then
+		return targetPart
+	end
+
+	local size = targetPart.Size
+	if size.X < 4 and size.Y < 4 and size.Z < 4 then
+		return targetPart
+	end
+
+	local nx = if size.X >= 4 then 2 else 1
+	local ny = if size.Y >= 4 then 2 else 1
+	local nz = if size.Z >= 4 then 2 else 1
+	if nx * ny * nz <= 1 then
+		return targetPart
+	end
+
+	local record = partToStructure[targetPart]
+	local wasLoadBearing = record ~= nil and record.activeParts[targetPart] == true
+	local parentFolderKind = if isPartInsideBuilding(targetPart)
+		then Constants.WORKSPACE_FOLDERS.DestructibleBuildings
+		else Constants.WORKSPACE_FOLDERS.DestructibleHouses
+
+	local targetParent = targetPart.Parent
+	local maxHP = getPartMaxHP(targetPart)
+	local structureTypeAttr = targetPart:GetAttribute("StructureType")
+	local sledgehammerHitsAttr = targetPart:GetAttribute("SledgehammerHits")
+	local testRangeAttr = targetPart:GetAttribute("TestRangeGenerated")
+	local baseName = targetPart.Name
+	local baseCFrame = targetPart.CFrame
+	local baseColor = targetPart.Color
+	local baseMaterial = targetPart.Material
+	local baseAnchored = targetPart.Anchored
+	local baseCanCollide = targetPart.CanCollide
+	local baseCastShadow = targetPart.CastShadow
+	local baseTransparency = targetPart.Transparency
+	local baseReflectance = targetPart.Reflectance
+
+	unregisterPart(targetPart)
+	if wasLoadBearing and record ~= nil then
+		record.initialCount = math.max(0, record.initialCount - 1)
+	end
+
+	local subSize = Vector3.new(size.X / nx, size.Y / ny, size.Z / nz)
+	local chosenSubPart: BasePart? = nil
+	local closestDist = math.huge
+
+	for ix = 1, nx do
+		local offsetX = ((ix - 0.5) / nx - 0.5) * size.X
+		for iy = 1, ny do
+			local offsetY = ((iy - 0.5) / ny - 0.5) * size.Y
+			for iz = 1, nz do
+				local offsetZ = ((iz - 0.5) / nz - 0.5) * size.Z
+
+				local subPart = Instance.new("Part")
+				subPart.Name = baseName .. string.format("_sub_%d_%d_%d", ix, iy, iz)
+				subPart.Size = subSize
+				subPart.CFrame = baseCFrame * CFrame.new(offsetX, offsetY, offsetZ)
+				subPart.Color = baseColor
+				subPart.Material = baseMaterial
+				subPart.Anchored = baseAnchored
+				subPart.CanCollide = baseCanCollide
+				subPart.CastShadow = baseCastShadow
+				subPart.Transparency = baseTransparency
+				subPart.Reflectance = baseReflectance
+
+				subPart:SetAttribute("DestructibleChunk", true)
+				subPart:SetAttribute("MaxHP", maxHP)
+				subPart:SetAttribute("HP", maxHP)
+				subPart:SetAttribute("DamageStage", 0)
+				if structureTypeAttr ~= nil then
+					subPart:SetAttribute("StructureType", structureTypeAttr)
+				end
+				if sledgehammerHitsAttr ~= nil then
+					subPart:SetAttribute("SledgehammerHits", sledgehammerHitsAttr)
+				end
+				if testRangeAttr ~= nil then
+					subPart:SetAttribute("TestRangeGenerated", testRangeAttr)
+				end
+
+				subPart.Parent = targetParent
+				registerDestructiblePart(subPart, record, parentFolderKind)
+
+				local dist = getDistanceToPartSurface(subPart, impactPos)
+				if dist < closestDist then
+					closestDist = dist
+					chosenSubPart = subPart
+				end
+			end
+		end
+	end
+
+	targetPart:Destroy()
+	return if chosenSubPart ~= nil then chosenSubPart else targetPart
+end
+
 local function creditCollapseKill(humanoid: Humanoid, attacker: Player?)
 	if attacker == nil or attacker.Parent ~= Players then
 		return
@@ -739,28 +844,48 @@ function DestructionService.ApplyAuthoritativeDamage(
 		end
 	end
 
+	local hitPos = if impactPos ~= nil then impactPos else targetPart.Position
+	if toolType == "Sledgehammer" then
+		targetPart = subdivideWallChunkIfNeeded(targetPart, hitPos)
+	end
+
 	local finalDamage = damage
 	if EXPLOSIVE_TOOLS[toolType] and attacker ~= nil and attacker:GetAttribute("PlayerClass") == "Engineer" then
 		finalDamage = math.ceil(damage * ENGINEER_EXPLOSIVE_MULTIPLIER)
 	end
 
+	local maxHP = getPartMaxHP(targetPart)
 	local currentHP = getPartHP(targetPart)
 	local newHP = math.max(0, currentHP - finalDamage)
+	local hpRatio = math.clamp(newHP / math.max(maxHP, 1), 0, 1)
+	local damageStage = if hpRatio > 0.75
+		then 0
+		elseif hpRatio > 0.50 then 1
+		elseif hpRatio > 0.25 then 2
+		elseif newHP > 0 then 3
+		else 4
+
 	targetPart:SetAttribute("HP", newHP)
+	targetPart:SetAttribute("DamageStage", damageStage)
 
 	local record = partToStructure[targetPart]
 	if record ~= nil and attacker ~= nil then
 		record.lastAttacker = attacker
 	end
 
-	local hitPos = if impactPos ~= nil then impactPos else targetPart.Position
 	local remote = destructionRemote
 
 	if newHP > 0 then
 		if remote ~= nil then
 			remote:FireAllClients({
 				eventType = "ChunkDamaged",
+				Action = "Hit",
+				Part = targetPart,
+				ImpactPos = hitPos,
 				position = hitPos,
+				DamageStage = damageStage,
+				HPRatio = hpRatio,
+				Destroyed = false,
 				color = targetPart.Color,
 				material = targetPart.Material,
 				toolType = toolType,
@@ -781,8 +906,14 @@ function DestructionService.ApplyAuthoritativeDamage(
 	if remote ~= nil then
 		remote:FireAllClients({
 			eventType = "ChunkDestroyed",
+			Action = "Break",
+			Part = nil,
+			ImpactPos = hitPos,
 			position = savedPosition,
 			size = savedSize,
+			DamageStage = 4,
+			HPRatio = 0,
+			Destroyed = true,
 			color = savedColor,
 			material = savedMaterial,
 			toolType = toolType,
