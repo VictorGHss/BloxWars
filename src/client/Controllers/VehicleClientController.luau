@@ -234,9 +234,9 @@ local function setupConstraints(chassis: BasePart, config: VehicleConfig)
 		ao.CFrame = chassis.CFrame
 	else
 		-- Mantém o chassi em pé sem brigar com o giro no eixo Y (AngularVelocity)
-		ao.PrimaryAxisOnly = true
+		att.CFrame = CFrame.Angles(0, 0, math.pi / 2)
+		ao.AlignType = Enum.AlignType.PrimaryAxisParallel
 		ao.PrimaryAxis = Vector3.yAxis
-		ao.CFrame = CFrame.new(Vector3.zero)
 		local av = Instance.new("AngularVelocity")
 		av.Name = "ClientVehicleAngularVelocity"
 		av.Attachment0 = att
@@ -248,8 +248,8 @@ local function setupConstraints(chassis: BasePart, config: VehicleConfig)
 	end
 	ao.Parent = chassis
 
-	local _, yaw, _ = chassis.CFrame:ToEulerAnglesYXZ()
-	currentYaw = yaw
+	local look = chassis.CFrame.LookVector
+	currentYaw = math.atan2(-look.X, -look.Z)
 	currentWheelie = 0
 
 	driveAttachment = att
@@ -636,27 +636,53 @@ function VehicleClientController.Start()
 	isStarted = true
 	buildHUD(trove)
 
-	local function bindCharacter(character: Model)
-		local humanoid = character:WaitForChild("Humanoid", 5)
-		if humanoid ~= nil and humanoid:IsA("Humanoid") then
-			trove:Connect(humanoid.Seated, function(activeObj: unknown, seatObj: unknown)
-				if activeObj == true and typeof(seatObj) == "Instance" and (seatObj :: Instance):IsA("Seat") then
-					attachVehicleSeat(seatObj :: Seat)
-				else
-					detachVehicle()
-				end
-			end)
+	local vehicleHumanoid: Humanoid? = nil
+	local function restoreMovement()
+		local humanoid = vehicleHumanoid
+		vehicleHumanoid = nil
+		local character = if humanoid then humanoid.Parent else nil
+		if humanoid and character and character:FindFirstChild("BloxWarsControllerManager") then
+			humanoid.EvaluateStateMachine = false
 		end
 	end
 
-	trove:Connect(localPlayer.CharacterAdded, function(charObj: unknown)
-		if typeof(charObj) == "Instance" and (charObj :: Instance):IsA("Model") then
-			bindCharacter(charObj :: Model)
+	local function syncSeat()
+		local character = localPlayer.Character
+		local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+		if vehicleHumanoid ~= humanoid then
+			restoreMovement()
 		end
-	end)
-	if localPlayer.Character ~= nil then
-		bindCharacter(localPlayer.Character)
+		local seat = if humanoid and humanoid.Health > 0 then humanoid.SeatPart else nil
+		local seatModel = if seat then seat:FindFirstAncestorOfClass("Model") else nil
+		if not seatModel or seatModel:GetAttribute("VehicleId") == nil then
+			seat = nil
+		end
+
+		if
+			humanoid
+			and humanoid.Health > 0
+			and (seat ~= nil or localPlayer:GetAttribute("InVehicleControl") == true)
+		then
+			humanoid.EvaluateStateMachine = true
+			vehicleHumanoid = humanoid
+		else
+			restoreMovement()
+		end
+
+		if seat ~= activeSeat then
+			detachVehicle()
+			if seat and seat:IsA("Seat") then
+				attachVehicleSeat(seat)
+			end
+		end
 	end
+	trove:Connect(localPlayer:GetAttributeChangedSignal("InVehicleControl"), syncSeat)
+	trove:Connect(localPlayer.CharacterRemoving, function()
+		detachVehicle()
+		restoreMovement()
+	end)
+	trove:Add(restoreMovement)
+	syncSeat()
 
 	trove:Connect(remote.OnClientEvent, function(rawPayload: unknown)
 		if type(rawPayload) ~= "table" then
@@ -665,7 +691,7 @@ function VehicleClientController.Start()
 		local payload = rawPayload :: { [string]: unknown }
 		if payload["kind"] == "WeaponFired" then
 			local origin = payload["origin"]
-			local endPos = payload["endPos"]
+			local endPos = payload["endPosition"] or payload["endPos"]
 			if typeof(origin) == "Vector3" and typeof(endPos) == "Vector3" then
 				local isExplosive = payload["isExplosive"] == true
 				local radius = if type(payload["explosionRadius"]) == "number"
@@ -700,6 +726,7 @@ function VehicleClientController.Start()
 	end)
 
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
+		syncSeat()
 		stepPhysics(dtObj :: number)
 	end)
 

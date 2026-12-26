@@ -86,7 +86,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 0.14,
 		Range = 320,
 		ExplosionRadius = 0,
-		CanDamageColumns = false,
+
 		IsExplosive = false,
 	},
 	MBTCannon = {
@@ -94,7 +94,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 2.0,
 		Range = 550,
 		ExplosionRadius = 12,
-		CanDamageColumns = true,
+
 		IsExplosive = true,
 	},
 	CoaxialHMG = {
@@ -102,7 +102,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 0.15,
 		Range = 360,
 		ExplosionRadius = 0,
-		CanDamageColumns = false,
+
 		IsExplosive = false,
 	},
 	AACannon = {
@@ -110,7 +110,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 0.2,
 		Range = 620,
 		ExplosionRadius = 6,
-		CanDamageColumns = false,
+
 		IsExplosive = true,
 	},
 	DoorMinigun = {
@@ -118,7 +118,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 0.09,
 		Range = 340,
 		ExplosionRadius = 0,
-		CanDamageColumns = false,
+
 		IsExplosive = false,
 	},
 	JetAutocannon = {
@@ -126,7 +126,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 0.11,
 		Range = 680,
 		ExplosionRadius = 4,
-		CanDamageColumns = false,
+
 		IsExplosive = true,
 	},
 	BowGun = {
@@ -134,7 +134,7 @@ local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
 		CooldownSeconds = 0.18,
 		Range = 360,
 		ExplosionRadius = 0,
-		CanDamageColumns = false,
+
 		IsExplosive = false,
 	},
 }
@@ -145,7 +145,7 @@ local COUNTERMEASURE_SPECS: { [CountermeasureType]: { Duration: number, Cooldown
 	ECMJammer = { Duration = 4.0, Cooldown = 18.0 },
 }
 
-local ENTER_MAX_DISTANCE_STUDS = 16
+local ENTER_MAX_DISTANCE_STUDS = 12
 local EXIT_TRANSITION_SECONDS = 0.6
 local MOBILITY_HIT_DURATION_SECONDS = 4.0
 local RAM_MIN_SPEED_STUDS = 16
@@ -242,21 +242,21 @@ local playerTransitionUntil: { [number]: number } = {}
 local isInitialized = false
 local isStarted = false
 
-local function setPlayerVehicleControlAttributes(player: Player, seat: Seat?)
-	if seat == nil then
-		player:SetAttribute("InVehicleControl", false)
-		player:SetAttribute("ActiveToolSlot", "Primary")
-		return
-	end
+type VehicleControl = {
+	Record: VehicleRecord,
+	Seat: Seat,
+	Humanoid: Humanoid,
+	PreviousStateMachine: boolean,
+	Mounted: boolean,
+}
+local vehicleControls: { [Player]: VehicleControl } = {}
 
-	local allowsPrimary = seat:GetAttribute("AllowsPrimaryWeapon") == true
-	if allowsPrimary then
-		player:SetAttribute("InVehicleControl", false)
-		player:SetAttribute("ActiveToolSlot", "Primary")
-	else
-		player:SetAttribute("InVehicleControl", true)
-		player:SetAttribute("ActiveToolSlot", "Vehicle")
-	end
+local function setPlayerVehicleControlAttributes(player: Player, seat: Seat?)
+	player:SetAttribute("InVehicleControl", seat ~= nil)
+	player:SetAttribute(
+		"ActiveToolSlot",
+		if seat and seat:GetAttribute("AllowsPrimaryWeapon") ~= true then "Vehicle" else "Primary"
+	)
 end
 
 local function getSeatByRole(model: Model, role: string?): Seat?
@@ -264,6 +264,12 @@ local function getSeatByRole(model: Model, role: string?): Seat?
 		local candidate = model:FindFirstChild(role)
 		if candidate ~= nil and candidate:IsA("Seat") and candidate.Occupant == nil then
 			return candidate
+		end
+	end
+	for _, name in ipairs({ "Driver", "PilotSeat" }) do
+		local seat = model:FindFirstChild(name)
+		if seat and seat:IsA("Seat") and seat.Occupant == nil then
+			return seat
 		end
 	end
 	for _, child in ipairs(model:GetChildren()) do
@@ -320,6 +326,30 @@ local function setNetworkOwnerSafe(chassis: BasePart, player: Player?)
 	pcall(function()
 		chassis:SetNetworkOwner(player)
 	end)
+end
+
+local function isDriver(seat: Seat): boolean
+	local role = seat:GetAttribute("SeatRole") or seat.Name
+	return role == "Driver" or role == "PilotSeat"
+end
+
+local function releaseControl(player: Player, control: VehicleControl)
+	if vehicleControls[player] ~= control then
+		return
+	end
+	vehicleControls[player] = nil
+	if control.Humanoid.Parent ~= nil then
+		control.Humanoid.EvaluateStateMachine = control.PreviousStateMachine
+	end
+	if
+		control.Mounted
+		and isDriver(control.Seat)
+		and control.Record.Chassis.Parent ~= nil
+		and (control.Seat.Occupant == nil or control.Seat.Occupant == control.Humanoid)
+	then
+		setNetworkOwnerSafe(control.Record.Chassis, nil)
+	end
+	setPlayerVehicleControlAttributes(player, nil)
 end
 
 local function getMuzzleWorldPosition(model: Model, fallbackSeat: Seat): Vector3
@@ -410,6 +440,12 @@ local function spawnVehicle(spawnSpec: SpawnPointSpec)
 
 	local prompt = chassis:FindFirstChild("VehicleEnterPrompt")
 	if prompt ~= nil and prompt:IsA("ProximityPrompt") and serviceTrove ~= nil then
+		prompt.KeyboardKeyCode = Enum.KeyCode.E
+		prompt.RequiresLineOfSight = false
+		prompt.MaxActivationDistance = ENTER_MAX_DISTANCE_STUDS
+		prompt.ActionText = "Entrar"
+		prompt.ObjectText = config.DisplayName
+		prompt.Enabled = true
 		serviceTrove:Connect(prompt.Triggered, function(playerObj: unknown)
 			if typeof(playerObj) == "Instance" and (playerObj :: Instance):IsA("Player") then
 				VehicleService.TryEnterVehicle(playerObj :: Player, vehicleId, nil)
@@ -432,7 +468,12 @@ local function destroyVehicle(record: VehicleRecord, attacker: Player?)
 			local occupantPlayer = Players:GetPlayerFromCharacter(hum.Parent)
 			hum.Sit = false
 			if occupantPlayer ~= nil then
-				setPlayerVehicleControlAttributes(occupantPlayer, nil)
+				local control = vehicleControls[occupantPlayer]
+				if control then
+					releaseControl(occupantPlayer, control)
+				else
+					setPlayerVehicleControlAttributes(occupantPlayer, nil)
+				end
 			end
 			hum:TakeDamage(60)
 		end
@@ -457,6 +498,11 @@ local function destroyVehicle(record: VehicleRecord, attacker: Player?)
 		end
 	end
 
+	for player, control in pairs(vehicleControls) do
+		if control.Record == record then
+			releaseControl(player, control)
+		end
+	end
 	local spawnSpec = record.SpawnSpec
 	local respawnDelay = record.Config.RespawnCooldownSeconds
 	record.Model:Destroy()
@@ -522,7 +568,7 @@ end
 
 function VehicleService.TryEnterVehicle(player: Player, vehicleId: string, requestedSeat: string?)
 	local record = vehiclesById[vehicleId]
-	if record == nil or record.IsDestroyed then
+	if record == nil or record.IsDestroyed or vehicleControls[player] ~= nil then
 		return
 	end
 
@@ -530,20 +576,16 @@ function VehicleService.TryEnterVehicle(player: Player, vehicleId: string, reque
 	if (playerTransitionUntil[player.UserId] or 0) > now then
 		return
 	end
-
 	local character = player.Character
-	if character == nil then
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	if not humanoid or humanoid.Health <= 0 or humanoid.SeatPart ~= nil or not root or not root:IsA("BasePart") then
 		return
 	end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local root = character:FindFirstChild("HumanoidRootPart")
-	if humanoid == nil or humanoid.Health <= 0 or root == nil or not root:IsA("BasePart") then
-		return
+	local function inRange(): boolean
+		return (root.Position - record.Chassis.Position).Magnitude <= ENTER_MAX_DISTANCE_STUDS + 2
 	end
-	if
-		(root.Position - record.Chassis.Position).Magnitude
-		> ENTER_MAX_DISTANCE_STUDS + record.Chassis.Size.Magnitude * 0.5
-	then
+	if not inRange() then
 		return
 	end
 
@@ -551,12 +593,22 @@ function VehicleService.TryEnterVehicle(player: Player, vehicleId: string, reque
 	if seat == nil then
 		return
 	end
-
 	local boardDuration = math.clamp(record.Config.BoardDurationSeconds, 0.6, 1.0)
-	playerTransitionUntil[player.UserId] = now + boardDuration
+	playerTransitionUntil[player.UserId] = now + boardDuration + 0.3
+	local control: VehicleControl = {
+		Record = record,
+		Seat = seat,
+		Humanoid = humanoid,
+		PreviousStateMachine = humanoid.EvaluateStateMachine,
+		Mounted = false,
+	}
+	vehicleControls[player] = control
+	setPlayerVehicleControlAttributes(player, seat)
+	humanoid.EvaluateStateMachine = true
+	seat.Disabled = false
 
 	local remote = interactRemote
-	if remote ~= nil then
+	if remote then
 		remote:FireClient(player, {
 			kind = "BoardTransition",
 			action = "Enter",
@@ -566,42 +618,95 @@ function VehicleService.TryEnterVehicle(player: Player, vehicleId: string, reque
 	end
 
 	task.delay(boardDuration, function()
-		if record.IsDestroyed or player.Parent ~= Players or humanoid.Health <= 0 or seat.Occupant ~= nil then
+		RunService.Heartbeat:Wait()
+		if vehicleControls[player] ~= control then
+			return
+		end
+		if
+			record.IsDestroyed
+			or player.Parent ~= Players
+			or player.Character ~= character
+			or humanoid.Health <= 0
+			or seat.Parent ~= record.Model
+			or not inRange()
+			or (seat.Occupant ~= nil and seat.Occupant ~= humanoid)
+			or (humanoid.SeatPart ~= nil and humanoid.SeatPart ~= seat)
+		then
+			releaseControl(player, control)
 			return
 		end
 		record.Chassis.Anchored = false
-		seat.Disabled = false
-		seat:Sit(humanoid)
-		setPlayerVehicleControlAttributes(player, seat)
+		if seat.Occupant ~= humanoid then
+			seat:Sit(humanoid)
+			RunService.Heartbeat:Wait()
+		end
 
-		local role = seat:GetAttribute("SeatRole")
-		if role == "Driver" or role == "PilotSeat" then
+		if vehicleControls[player] ~= control then
+			return
+		end
+		if seat.Occupant ~= humanoid or humanoid.Health <= 0 or player.Character ~= character then
+			releaseControl(player, control)
+			return
+		end
+		control.Mounted = true
+		if isDriver(seat) then
 			setNetworkOwnerSafe(record.Chassis, player)
 		end
+		playerTransitionUntil[player.UserId] = nil
 	end)
+end
+
+local function findExitPosition(record: VehicleRecord, character: Model, humanoid: Humanoid, root: BasePart): Vector3?
+	local cf, size = record.Model:GetBoundingBox()
+	local chassis = record.Chassis
+	local look = chassis.CFrame.LookVector
+	local yaw = Vector3.new(look.X, 0, look.Z)
+	local forward = if yaw.Magnitude > 0.01 then yaw.Unit else -Vector3.zAxis
+	local right = forward:Cross(Vector3.yAxis)
+	local filters: { Instance } = { record.Model, character }
+	local rayParams = RaycastUtil.CreateParams(filters)
+	rayParams.RespectCanCollide = true
+	local overlap = OverlapParams.new()
+	overlap.FilterType = Enum.RaycastFilterType.Exclude
+	overlap.FilterDescendantsInstances = filters
+	overlap.RespectCanCollide = true
+	local height = humanoid.HipHeight + root.Size.Y * 0.5
+	for _, offset in ipairs({
+		right * (size.X * 0.5 + 3),
+		-right * (size.X * 0.5 + 3),
+		-forward * (size.Z * 0.5 + 3),
+	}) do
+		local candidate = cf.Position + offset
+		local ground = Workspace:Raycast(candidate + Vector3.yAxis * 3, -Vector3.yAxis * 14, rayParams)
+		local position = if ground
+			then ground.Position + Vector3.yAxis * (height + 0.25)
+			else candidate + Vector3.yAxis * 2
+		if #Workspace:GetPartBoundsInBox(CFrame.new(position), Vector3.new(3, 4.5, 3), overlap) == 0 then
+			return position
+		end
+	end
+	return nil
 end
 
 function VehicleService.TryExitVehicle(player: Player)
 	local record, seat = findPlayerSeat(player)
-	if record == nil or seat == nil then
+	if not record or not seat then
 		return
 	end
-
 	local now = os.clock()
 	if (playerTransitionUntil[player.UserId] or 0) > now then
 		return
 	end
-
 	local character = player.Character
-	local humanoid = if character ~= nil then character:FindFirstChildOfClass("Humanoid") else nil
-	local root = if character ~= nil then character:FindFirstChild("HumanoidRootPart") else nil
-	if humanoid == nil or root == nil or not root:IsA("BasePart") then
+	local humanoid = seat.Occupant
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	if not character or not humanoid or not root or not root:IsA("BasePart") then
 		return
 	end
 
-	playerTransitionUntil[player.UserId] = now + EXIT_TRANSITION_SECONDS
+	playerTransitionUntil[player.UserId] = now + EXIT_TRANSITION_SECONDS + 0.15
 	local remote = interactRemote
-	if remote ~= nil then
+	if remote then
 		remote:FireClient(player, {
 			kind = "BoardTransition",
 			action = "Exit",
@@ -609,21 +714,29 @@ function VehicleService.TryExitVehicle(player: Player)
 			vehicleId = record.VehicleId,
 		})
 	end
-
 	task.delay(EXIT_TRANSITION_SECONDS, function()
-		if seat.Occupant == humanoid then
-			humanoid.Sit = false
-			seat.Disabled = true
-			setPlayerVehicleControlAttributes(player, nil)
-
-			local role = seat:GetAttribute("SeatRole")
-			if role == "Driver" or role == "PilotSeat" then
+		if record.IsDestroyed or seat.Occupant ~= humanoid or player.Character ~= character then
+			return
+		end
+		local exitPos = findExitPosition(record, character, humanoid, root)
+		if not exitPos then
+			return
+		end
+		humanoid.Sit = false
+		local weld = seat:FindFirstChild("SeatWeld")
+		if weld then
+			weld:Destroy()
+		end
+		root.CFrame = CFrame.new(exitPos) * root.CFrame.Rotation
+		root.AssemblyLinearVelocity = Vector3.zero
+		local control = vehicleControls[player]
+		if control then
+			releaseControl(player, control)
+		else
+			if isDriver(seat) then
 				setNetworkOwnerSafe(record.Chassis, nil)
 			end
-			local exitPos = record.Chassis.Position
-				+ record.Chassis.CFrame.RightVector * (record.Chassis.Size.X * 0.65 + 3.5)
-				+ Vector3.new(0, 2.5, 0)
-			root.CFrame = CFrame.new(exitPos)
+			setPlayerVehicleControlAttributes(player, nil)
 		end
 	end)
 end
@@ -704,7 +817,7 @@ local function applyExplosiveDamageAt(
 	if destruction ~= nil then
 		local toolType = if weaponId == "MBTCannon" then "TankCannon" else "Explosive"
 		if destruction.ApplyExplosion ~= nil then
-			destruction.ApplyExplosion(hitPos, 9, weaponSpec.Damage, attacker, toolType)
+			destruction.ApplyExplosion(hitPos, radius, weaponSpec.Damage, attacker, toolType)
 		elseif destruction.ApplyAuthoritativeDamage ~= nil then
 			local includeList: { Instance } = {}
 			local houses = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleHouses)
@@ -723,11 +836,8 @@ local function applyExplosiveDamageAt(
 				local overlap = OverlapParams.new()
 				overlap.FilterType = Enum.RaycastFilterType.Include
 				overlap.FilterDescendantsInstances = includeList
-				local parts = Workspace:GetPartBoundsInRadius(hitPos, 9, overlap)
+				local parts = Workspace:GetPartBoundsInRadius(hitPos, radius, overlap)
 				for _, part in ipairs(parts) do
-					if not weaponSpec.CanDamageColumns and part:HasTag(Constants.TAGS.StructuralColumn) then
-						continue
-					end
 					destruction.ApplyAuthoritativeDamage(part, weaponSpec.Damage * 1.4, toolType, attacker, hitPos)
 				end
 			end
@@ -822,9 +932,6 @@ local function handleFireVehicleWeapon(
 
 	local destruction = resolveDestructionService()
 	if destruction ~= nil and destruction.ApplyAuthoritativeDamage ~= nil then
-		if not weaponSpec.CanDamageColumns and hit.Instance:HasTag(Constants.TAGS.StructuralColumn) then
-			return
-		end
 		destruction.ApplyAuthoritativeDamage(hit.Instance, weaponSpec.Damage * 1.4, "Explosive", player, hit.Position)
 	end
 end
@@ -973,6 +1080,10 @@ function VehicleService.Start()
 	trove:Connect(Players.PlayerRemoving, function(playerObj: unknown)
 		local player = playerObj :: Player
 		playerTransitionUntil[player.UserId] = nil
+		local control = vehicleControls[player]
+		if control then
+			releaseControl(player, control)
+		end
 	end)
 
 	local spawnsFolder = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.VehicleSpawns)
@@ -984,6 +1095,18 @@ function VehicleService.Start()
 	local accum = 0
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
 		local dt = dtObj :: number
+		for player, control in pairs(vehicleControls) do
+			if
+				control.Mounted
+				and (
+					control.Humanoid.Health <= 0
+					or control.Humanoid.Parent ~= player.Character
+					or control.Seat.Occupant ~= control.Humanoid
+				)
+			then
+				releaseControl(player, control)
+			end
+		end
 		accum += dt
 		if accum >= 0.15 then
 			stepVehicles(accum)
@@ -993,6 +1116,9 @@ function VehicleService.Start()
 end
 
 function VehicleService.Shutdown()
+	for player, control in pairs(vehicleControls) do
+		releaseControl(player, control)
+	end
 	for _, record in pairs(vehiclesById) do
 		if record.Model.Parent ~= nil then
 			record.Model:Destroy()

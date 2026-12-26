@@ -24,7 +24,7 @@ export type EvaluationResult = {
 }
 
 local OVERLOAD_DURATION_SECONDS = 0.15
-local CONTACT_TOLERANCE_STUDS = 0.85
+local CONTACT_TOLERANCE_STUDS = 0.6
 
 local SupportGraph = {}
 
@@ -169,6 +169,8 @@ function SupportGraph.AnalyzeMember(member: MemberData): MemberAnalysis
 	local severed = false
 	if member.Role == "Pillar" then
 		severed = not hasPathBaseToTop or not touchesBottom or not touchesTop or minSliceRatio <= 0
+	elseif member.Role == "Wall" and totalCells - solidCount > 4 then
+		severed = not hasPathBaseToTop
 	end
 
 	return {
@@ -184,87 +186,68 @@ end
 function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { ContactPort }
 	local ports: { ContactPort } = {}
 	local list: { { Member: MemberData, Min: Vector3, Max: Vector3 } } = {}
+	local hasPillars = false
 
 	for _, member in pairs(members) do
+		hasPillars = hasPillars or member.Role == "Pillar"
 		local minP, maxP = getMemberWorldAABB(member)
 		table.insert(list, { Member = member, Min = minP, Max = maxP })
 	end
 
-	local count = #list
-	for i = 1, count do
-		local a = list[i]
-		for j = i + 1, count do
+	local function connect(from: MemberData, to: MemberData, area: number, horizontal: boolean)
+		if to.IsFoundation or (from.Role == "Wall" and hasPillars and to.Role ~= "Wall") then
+			return
+		end
+		table.insert(ports, {
+			FromMemberId = from.MemberId,
+			ToMemberId = to.MemberId,
+			ContactArea = area,
+			IsHorizontal = horizontal,
+		})
+	end
+
+	local function supportAtHeight(lower: typeof(list[1]), upper: typeof(list[1]), footprint: number)
+		-- A continuous pillar can pass through the slab it carries.
+		local insetIntoFoundation = lower.Member.IsFoundation
+			and upper.Min.Y >= lower.Min.Y
+			and upper.Min.Y <= lower.Max.Y + CONTACT_TOLERANCE_STUDS
+			and upper.Max.Y > lower.Max.Y
+		local crossesSlab = lower.Member.Role == "Pillar" and upper.Member.Role == "Slab" and lower.Min.Y < upper.Min.Y
+		if
+			insetIntoFoundation
+			or (lower.Min.Y < upper.Min.Y and math.abs(lower.Max.Y - upper.Min.Y) <= CONTACT_TOLERANCE_STUDS)
+			or (crossesSlab and lower.Max.Y >= upper.Min.Y - CONTACT_TOLERANCE_STUDS)
+		then
+			connect(lower.Member, upper.Member, footprint, false)
+		end
+	end
+
+	for i, a in ipairs(list) do
+		for j = i + 1, #list do
 			local b = list[j]
-			-- Paredes de vedação recebem suporte, mas não transmitem carga para outros membros
-			local aCanSupport = a.Member.IsFoundation or a.Member.Role == "Pillar" or a.Member.Role == "Slab"
-			local bCanSupport = b.Member.IsFoundation or b.Member.Role == "Pillar" or b.Member.Role == "Slab"
-			if not aCanSupport and not bCanSupport then
+			local x = math.min(a.Max.X, b.Max.X) - math.max(a.Min.X, b.Min.X)
+			local y = math.min(a.Max.Y, b.Max.Y) - math.max(a.Min.Y, b.Min.Y)
+			local z = math.min(a.Max.Z, b.Max.Z) - math.max(a.Min.Z, b.Min.Z)
+			local tolerance = CONTACT_TOLERANCE_STUDS
+			if x < -tolerance or y < -tolerance or z < -tolerance then
 				continue
 			end
+			if x > 0.01 and z > 0.01 then
+				supportAtHeight(a, b, x * z)
+				supportAtHeight(b, a, x * z)
+			end
 
-			local overlapX = math.min(a.Max.X, b.Max.X) - math.max(a.Min.X, b.Min.X)
-			local overlapY = math.min(a.Max.Y, b.Max.Y) - math.max(a.Min.Y, b.Min.Y)
-			local overlapZ = math.min(a.Max.Z, b.Max.Z) - math.max(a.Min.Z, b.Min.Z)
-
-			if
-				overlapX > -CONTACT_TOLERANCE_STUDS
-				and overlapY > -CONTACT_TOLERANCE_STUDS
-				and overlapZ > -CONTACT_TOLERANCE_STUDS
-			then
-				local effX = math.max(0.1, overlapX)
-				local effZ = math.max(0.1, overlapZ)
-				local area = math.max(1.0, effX * effZ)
-
-				local aCenterY = a.Member.OriginCFrame.Position.Y
-				local bCenterY = b.Member.OriginCFrame.Position.Y
-				local verticalDiff = math.abs(aCenterY - bCenterY)
-
-				if a.Member.IsFoundation and not b.Member.IsFoundation then
-					table.insert(ports, {
-						FromMemberId = a.Member.MemberId,
-						ToMemberId = b.Member.MemberId,
-						ContactArea = area,
-						IsHorizontal = false,
-					})
-				elseif b.Member.IsFoundation and not a.Member.IsFoundation then
-					table.insert(ports, {
-						FromMemberId = b.Member.MemberId,
-						ToMemberId = a.Member.MemberId,
-						ContactArea = area,
-						IsHorizontal = false,
-					})
-				elseif verticalDiff >= 0.4 then
-					if aCenterY < bCenterY and aCanSupport then
-						table.insert(ports, {
-							FromMemberId = a.Member.MemberId,
-							ToMemberId = b.Member.MemberId,
-							ContactArea = area,
-							IsHorizontal = false,
-						})
-					elseif bCenterY < aCenterY and bCanSupport then
-						table.insert(ports, {
-							FromMemberId = b.Member.MemberId,
-							ToMemberId = a.Member.MemberId,
-							ContactArea = area,
-							IsHorizontal = false,
-						})
-					end
-				else
-					if aCanSupport and bCanSupport then
-						table.insert(ports, {
-							FromMemberId = a.Member.MemberId,
-							ToMemberId = b.Member.MemberId,
-							ContactArea = area,
-							IsHorizontal = true,
-						})
-						table.insert(ports, {
-							FromMemberId = b.Member.MemberId,
-							ToMemberId = a.Member.MemberId,
-							ContactArea = area,
-							IsHorizontal = true,
-						})
-					end
-				end
+			-- Adjacent panels support lintels and keep old, tiled walls connected.
+			-- Two near faces still need shared area, so corners alone cannot carry load.
+			local contactArea = if y > 0.01
+					and math.abs(x) <= tolerance
+					and z > 0.01
+				then y * z
+				elseif y > 0.01 and math.abs(z) <= tolerance and x > 0.01 then y * x
+				else 0
+			if contactArea > 0 and not a.Member.IsFoundation and not b.Member.IsFoundation then
+				connect(a.Member, b.Member, contactArea, true)
+				connect(b.Member, a.Member, contactArea, true)
 			end
 		end
 	end
@@ -307,7 +290,7 @@ function SupportGraph.EvaluateBuilding(
 		if fromA.TotalSolidCells <= 0 or toA.TotalSolidCells <= 0 then
 			continue
 		end
-		if fromA.IsSeveredVertically then
+		if fromA.IsSeveredVertically and (members[port.FromMemberId].Role == "Pillar" or not port.IsHorizontal) then
 			continue
 		end
 		table.insert(outgoing[port.FromMemberId], port)
@@ -525,6 +508,53 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 	local r3b = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.09)
 	if #r3b.FailedOverloadIds ~= 1 or r3b.FailedOverloadIds[1] ~= "PillarR" then
 		return false, "PillarR deveria romper por sobrecarga após >= 0.15s."
+	end
+
+	local wall = makeMember(
+		"Wall",
+		"Wall",
+		Vector3.new(0, 6.55, 0),
+		Vector3.new(8, 10, 2),
+		Vector3.new(2, 2, 2),
+		false,
+		9999,
+		10
+	)
+	local roof =
+		makeMember("Roof", "Slab", Vector3.new(0, 12.6, 0), Vector3.new(10, 1, 6), Vector3.new(2, 1, 2), false, 300, 35)
+	local house = { Ground = members.Ground, Wall = wall, Roof = roof }
+	local housePorts = SupportGraph.BuildContactPorts(house)
+	local houseChunk = wall.Chunks[GridCodec.MakeChunkKey(0, 0, 0)]
+	for gx = 0, 3 do
+		GridCodec.ForceClearCell(houseChunk, gx, 2, 0, wall.MaxCellHP)
+	end
+	local opening = SupportGraph.EvaluateBuilding(house, housePorts, {}, {}, 0.2)
+	if #opening.DisconnectedIds > 0 or #opening.FailedOverloadIds > 0 then
+		return false, "A four-cell opening in a grounded house wall must not drop its roof."
+	end
+
+	-- Some pillars span multiple storeys and their centres align with the intermediate floor.
+	local through = makeMember(
+		"Through",
+		"Pillar",
+		Vector3.new(0, 6, 0),
+		Vector3.new(4, 10, 4),
+		Vector3.new(1, 2, 1),
+		false,
+		260,
+		25
+	)
+	local floor =
+		makeMember("Floor", "Slab", Vector3.new(0, 6, 0), Vector3.new(14, 1, 8), Vector3.new(2, 1, 2), false, 420, 30)
+	local framed = { Ground = members.Ground, Wall = wall, Floor = floor, Through = through }
+	local framedPorts = SupportGraph.BuildContactPorts(framed)
+	local framedHit = SupportGraph.EvaluateBuilding(framed, framedPorts, { Wall = true }, {}, 0.2)
+	if #framedHit.DisconnectedIds > 0 or #framedHit.FailedOverloadIds > 0 then
+		return false, "The intermediate floor must remain on its pillar after losing a wall."
+	end
+	local framedBreak = SupportGraph.EvaluateBuilding(framed, framedPorts, { Through = true }, {}, 0.2)
+	if not table.find(framedBreak.DisconnectedIds, "Floor") then
+		return false, "An infill wall must not replace a failed pillar."
 	end
 
 	return true, "SupportGraph OK (BFS multiorigem, seção mínima e sobrecarga 0.15s)."
