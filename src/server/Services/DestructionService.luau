@@ -4,13 +4,31 @@ local CollectionService = game:GetService("CollectionService")
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
-local VoxelCarver = require(Shared:WaitForChild("Util"):WaitForChild("VoxelCarver"))
-local Constants = require(Shared:WaitForChild("Config"):WaitForChild("Constants"))
-local Remotes = require(Shared:WaitForChild("Net"):WaitForChild("Remotes"))
+local Config = Shared:WaitForChild("Config")
+local Net = Shared:WaitForChild("Net")
+local DestructionDir = Shared:WaitForChild("Destruction")
+
+local Constants = require(Config:WaitForChild("Constants"))
+local Remotes = require(Net:WaitForChild("Remotes"))
+local Types = require(DestructionDir:WaitForChild("Types"))
+local GridCodec = require(DestructionDir:WaitForChild("GridCodec"))
+local Carve = require(DestructionDir:WaitForChild("Carve"))
+local GreedyBoxes = require(DestructionDir:WaitForChild("GreedyBoxes"))
+local SupportGraph = require(DestructionDir:WaitForChild("SupportGraph"))
+
+type BuildingId = Types.BuildingId
+type MemberId = Types.MemberId
+type ChunkKey = Types.ChunkKey
+type CellId = Types.CellId
+type MemberRole = Types.MemberRole
+type MemberData = Types.MemberData
+type BoxSpec = Types.BoxSpec
+type ContactPort = Types.ContactPort
+type RemovedBoxSnapshot = Types.RemovedBoxSnapshot
 
 type TroveLike = {
 	Connect: (self: TroveLike, signal: RBXScriptSignal, callback: (...unknown) -> ()) -> RBXScriptConnection,
@@ -18,63 +36,64 @@ type TroveLike = {
 	Destroy: (self: TroveLike) -> (),
 }
 
-type StructureKind = "House" | "Building"
-
-type StructureRecord = {
-	model: Model,
-	kind: StructureKind,
-	initialWeight: number,
-	activeParts: { [BasePart]: number },
-	lastAttacker: Player?,
-	isCollapsing: boolean,
-	hasCollapsed: boolean,
+type SignalConnectionLike = {
+	Disconnect: (self: SignalConnectionLike) -> (),
 }
 
+type SignalLike<T...> = {
+	Connect: (self: SignalLike<T...>, callback: (T...) -> ()) -> SignalConnectionLike,
+	Fire: (self: SignalLike<T...>, T...) -> (),
+	Destroy: (self: SignalLike<T...>) -> (),
+}
+
+type MemberRecord = {
+	Data: MemberData,
+	Container: Instance,
+	ChunkParts: { [ChunkKey]: { [string]: BasePart } },
+	Broken: boolean,
+}
+
+type BuildingRecord = {
+	BuildingId: BuildingId,
+	Model: Model,
+	Members: { [MemberId]: MemberData },
+	MemberRecords: { [MemberId]: MemberRecord },
+	Ports: { ContactPort },
+	BrokenMembers: { [MemberId]: boolean },
+	OverloadTimers: { [MemberId]: number },
+	PortsDirty: boolean,
+	NeedsSupportEval: boolean,
+	LastAttacker: Player?,
+}
+
+type PendingPublish = {
+	MemberRec: MemberRecord,
+	ChunkKey: ChunkKey,
+}
+
+local MAX_PUBLISH_CHANGES_PER_STEP = 64
+local SLEDGEHAMMER_MAX_DISTANCE = 10
+local SLEDGEHAMMER_COOLDOWN = 0.25
+local EXPLOSIVE_COOLDOWN = 0.15
 local FORTIFICATIONS_FOLDER_NAME = "Fortifications"
-local DEFAULT_HOUSE_CHUNK_HP = 100
-local DEFAULT_BUILDING_WALL_HP = 150
-local DEFAULT_COLUMN_HP = 500
-local DEFAULT_FORTIFICATION_HP = 200
 
-local SLEDGEHAMMER_COOLDOWN_SECONDS = 0.45
-local SLEDGEHAMMER_MAX_PART_DISTANCE = 8
-local SLEDGEHAMMER_MAX_IMPACT_DISTANCE = 10
-local EXPLOSIVE_COOLDOWN_SECONDS = 0.25
-local EXPLOSIVE_MAX_DISTANCE = 120
-local EXPLOSIVE_MAX_PART_OFFSET = 20
-local MIN_VOXEL_SIZE = 1.5
-local MAX_CARVE_OUTPUT = 48
-local MAX_REMOVED_PER_EXPLOSION = 120
-local MAX_PARTS_PER_STRUCTURE = 260
-local RAM_MAX_DISTANCE = 20
-local SPATIAL_FALLBACK_RADIUS = 3
-local ENGINEER_EXPLOSIVE_MULTIPLIER = 1.25
-local DEFAULT_COLLAPSE_WARNING_SECONDS = 1.75
-local COLLAPSE_DROP_DURATION_SECONDS = 0.6
+local SLEDGE_DAMAGE_BY_ROLE: { [MemberRole]: number } = {
+	Wall = 55,
+	Slab = 60,
+	Pillar = 40,
+	Foundation = 0,
+}
 
-local EXPLOSIVE_TOOLS: { [string]: boolean } = table.freeze({
-	Explosive = true,
-	BreachCharge = true,
-	C4 = true,
-	RPG = true,
-	Cannon = true,
-	Artillery = true,
-})
-
-local TOOL_BASE_DAMAGE: { [string]: number } = table.freeze({
-	BreachCharge = 250,
-	C4 = 300,
-	RPG = 220,
-	Cannon = 300,
-	Artillery = 400,
-	Explosive = 200,
-	Ram = 150,
-})
+local MAX_HP_BY_ROLE: { [MemberRole]: number } = {
+	Wall = 100,
+	Slab = 120,
+	Pillar = 160,
+	Foundation = 255,
+}
 
 local function createFallbackTrove(): TroveLike
 	local connections: { RBXScriptConnection } = {}
 	local cleanups: { () -> () } = {}
-
 	local trove = {} :: TroveLike
 
 	function trove:Connect(signal: RBXScriptSignal, callback: (...unknown) -> ()): RBXScriptConnection
@@ -83,25 +102,13 @@ local function createFallbackTrove(): TroveLike
 		return conn
 	end
 
-	function trove:Add<T>(object: T, cleanupMethod: string?): T
+	function trove:Add<T>(object: T, _cleanupMethod: string?): T
 		if type(object) == "function" then
 			table.insert(cleanups, object :: () -> ())
-		elseif typeof(object) == "RBXScriptConnection" then
-			table.insert(connections, object :: RBXScriptConnection)
 		elseif typeof(object) == "Instance" then
 			table.insert(cleanups, function()
 				(object :: Instance):Destroy()
 			end)
-		elseif type(object) == "table" then
-			local methodName = cleanupMethod or "Destroy"
-			local objTable = object :: { [string]: unknown }
-			local candidate = objTable[methodName]
-			if type(candidate) == "function" then
-				local methodFn = candidate :: (unknown) -> ()
-				table.insert(cleanups, function()
-					methodFn(object)
-				end)
-			end
 		end
 		return object
 	end
@@ -113,10 +120,8 @@ local function createFallbackTrove(): TroveLike
 			end
 		end
 		table.clear(connections)
-
 		for index = #cleanups, 1, -1 do
-			local cleanup = cleanups[index]
-			cleanup()
+			cleanups[index]()
 		end
 		table.clear(cleanups)
 	end
@@ -124,7 +129,39 @@ local function createFallbackTrove(): TroveLike
 	return trove
 end
 
-local function resolveTroveConstructor(): () -> TroveLike
+local function createFallbackSignal<T...>(): SignalLike<T...>
+	local listeners: { [(T...) -> ()]: boolean } = {}
+	local signal = {} :: SignalLike<T...>
+
+	function signal:Connect(callback: (T...) -> ()): SignalConnectionLike
+		listeners[callback] = true
+		local conn = {} :: SignalConnectionLike
+		conn.Disconnect = function(_selfConn: SignalConnectionLike)
+			listeners[callback] = nil
+		end
+		return conn
+	end
+
+	function signal:Fire(...: T...)
+		local snapshot: { (T...) -> () } = {}
+		for cb in pairs(listeners) do
+			table.insert(snapshot, cb)
+		end
+		for _, cb in ipairs(snapshot) do
+			if listeners[cb] then
+				task.spawn(cb, ...)
+			end
+		end
+	end
+
+	function signal:Destroy()
+		table.clear(listeners)
+	end
+
+	return signal
+end
+
+local function newTrove(): TroveLike
 	local packages = ReplicatedStorage:FindFirstChild("Packages")
 	if packages ~= nil then
 		local troveModule = packages:FindFirstChild("Trove")
@@ -133,962 +170,574 @@ local function resolveTroveConstructor(): () -> TroveLike
 			if ok and type(result) == "table" then
 				local newFn = (result :: { [string]: unknown }).new
 				if type(newFn) == "function" then
-					return newFn :: () -> TroveLike
+					return (newFn :: () -> TroveLike)()
 				end
 			end
 		end
 	end
-	return createFallbackTrove
+	return createFallbackTrove()
 end
 
-local newTrove = resolveTroveConstructor()
-
-local DestructionService = {}
-
-local serviceTrove: TroveLike? = nil
-local destructionRemote: RemoteEvent? = nil
-local isInitialized = false
-local isStarted = false
-local isShuttingDown = false
-
-local partsById: { [string]: BasePart } = {}
-local partToId: { [BasePart]: string } = {}
-local partToStructure: { [BasePart]: StructureRecord } = {}
-local partDestroyingConns: { [BasePart]: RBXScriptConnection } = {}
-local structuresByModel: { [Model]: StructureRecord } = {}
-local watchedFolders: { [Instance]: boolean } = {}
-local watchedModels: { [Model]: boolean } = {}
-
-local hammerZones: { [BasePart]: { [string]: { HP: number, Updated: number } } } = {}
-local sledgehammerCooldowns: { [number]: number } = {}
-local explosiveCooldowns: { [number]: number } = {}
-
-local function isFiniteVector3(vec: Vector3): boolean
-	local mag = vec.Magnitude
-	return mag == mag and mag < 1e6
-end
-
-local function getDistanceToPartSurface(part: BasePart, point: Vector3): number
-	local localPoint = part.CFrame:PointToObjectSpace(point)
-	local halfSize = part.Size * 0.5
-	local clamped = Vector3.new(
-		math.clamp(localPoint.X, -halfSize.X, halfSize.X),
-		math.clamp(localPoint.Y, -halfSize.Y, halfSize.Y),
-		math.clamp(localPoint.Z, -halfSize.Z, halfSize.Z)
-	)
-	local closestWorld = part.CFrame:PointToWorldSpace(clamped)
-	return (point - closestWorld).Magnitude
-end
-
-local function isStructuralColumn(part: BasePart): boolean
-	if CollectionService:HasTag(part, Constants.TAGS.StructuralColumn) then
-		return true
-	end
-	if part:GetAttribute("IsStructuralColumn") == true then
-		return true
-	end
-	local parent = part.Parent
-	if parent ~= nil and parent.Name == Constants.BUILDING_SUBFOLDERS.Columns then
-		return true
+local function isPartInAncestorNamed(part: BasePart, folderName: string): boolean
+	local current: Instance? = part.Parent
+	while current ~= nil and current ~= Workspace do
+		if current.Name == folderName then
+			return true
+		end
+		current = current.Parent
 	end
 	return false
 end
 
-local function isImmuneToRam(part: BasePart): boolean
-	if isStructuralColumn(part) then
-		return true
+local function classifyPartRole(part: BasePart): MemberRole
+	if part:GetAttribute("IsFoundation") == true or string.sub(part.Name, 1, 10) == "Foundation" then
+		return "Foundation"
 	end
-	return part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) == true
+
+	local roleAttr = part:GetAttribute("VoxelRole")
+	if roleAttr == "Wall" or roleAttr == "Slab" or roleAttr == "Pillar" or roleAttr == "Foundation" then
+		return roleAttr :: MemberRole
+	end
+
+	if
+		part:HasTag(Constants.TAGS.StructuralColumn)
+		or isPartInAncestorNamed(part, Constants.BUILDING_SUBFOLDERS.Columns)
+		or part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) == true
+	then
+		return "Pillar"
+	end
+
+	if
+		part:GetAttribute("DestructibleSlab") == true
+		or isPartInAncestorNamed(part, "Slabs")
+		or string.sub(part.Name, 1, 6) == "Floor_"
+		or string.sub(part.Name, 1, 5) == "Roof_"
+		or (part.Size.Y <= 2.2 and math.max(part.Size.X, part.Size.Z) >= 6)
+	then
+		return "Slab"
+	end
+
+	return "Wall"
 end
 
-local function isPartDestructibleEligible(part: BasePart): boolean
-	if part:GetAttribute("IsFoundation") == true or part:GetAttribute("Foundation") == true then
-		return false
+local function computeCellPitchForPart(role: MemberRole, extents: Vector3): Vector3
+	if role == "Foundation" then
+		return Vector3.new(math.max(2, extents.X), math.max(2, extents.Y), math.max(2, extents.Z))
+	elseif role == "Pillar" then
+		-- 1x1 na seção transversal, 2 studs na altura
+		return Vector3.new(1, 2, 1)
+	elseif role == "Slab" then
+		-- 2x2 no plano horizontal, 1 stud vertical
+		return Vector3.new(2, 1, 2)
 	end
-	if part:GetAttribute("Destructible") == false then
-		return false
+
+	-- Wall: 2x2 no plano, 1 stud na espessura (2 camadas em paredes de 2 studs)
+	if extents.X <= extents.Z then
+		return Vector3.new(1, 2, 2)
 	end
-	return true
+	return Vector3.new(2, 2, 1)
 end
 
-local function getDefaultMaxHP(part: BasePart, folderKind: string): number
-	if isStructuralColumn(part) then
-		return DEFAULT_COLUMN_HP
+local function makeBoxPart(member: MemberData, box: BoxSpec, parent: Instance): BasePart
+	local part = Instance.new("Part")
+	part.Name = string.format("V_%s_%s", member.MemberId, box.Key)
+	part.Anchored = true
+	part.CanCollide = true
+	part.Color = member.Color
+	part.Material = member.Material
+	part.MaterialVariant = member.MaterialVariant
+	part.Size = box.Size
+	part.CFrame = member.OriginCFrame * CFrame.new(box.LocalCenter)
+	part:SetAttribute("VoxelMemberId", member.MemberId)
+	part:SetAttribute("VoxelBuildingId", member.BuildingId)
+	part:SetAttribute("VoxelRole", member.Role)
+	part:SetAttribute("VoxelBoxKey", box.Key)
+	part:SetAttribute("HP", member.MaxCellHP)
+	if member.IsFoundation then
+		part:SetAttribute("IsFoundation", true)
 	end
-	if folderKind == FORTIFICATIONS_FOLDER_NAME then
-		return DEFAULT_FORTIFICATION_HP
+	if member.ImmuneToRam then
+		part:SetAttribute(Constants.ATTRIBUTES.ImmuneToRam, true)
 	end
-	if folderKind == Constants.WORKSPACE_FOLDERS.DestructibleBuildings then
-		return DEFAULT_BUILDING_WALL_HP
+	if member.Role == "Pillar" then
+		CollectionService:AddTag(part, Constants.TAGS.StructuralColumn)
 	end
-	return DEFAULT_HOUSE_CHUNK_HP
+	part.Parent = parent
+	return part
 end
 
-local function getPartMaxHP(part: BasePart): number
-	local attr = part:GetAttribute("MaxHP")
-	if type(attr) == "number" and attr > 0 then
-		return attr
-	end
-	if isStructuralColumn(part) then
-		return DEFAULT_COLUMN_HP
-	end
-	local structureType = part:GetAttribute("StructureType")
-	if structureType == "Fortification" then
-		return DEFAULT_FORTIFICATION_HP
-	elseif structureType == "BuildingWall" then
-		return DEFAULT_BUILDING_WALL_HP
-	end
-	return DEFAULT_HOUSE_CHUNK_HP
+local DestructionService = {}
+
+local onAnchorInvalidatedSignal = createFallbackSignal() :: SignalLike<MemberId, CellId>
+DestructionService.OnAnchorInvalidated = onAnchorInvalidatedSignal
+
+local serviceTrove: TroveLike? = nil
+local destructionRemote: RemoteEvent? = nil
+
+local buildingsById: { [BuildingId]: BuildingRecord } = {}
+local buildingsByModel: { [Model]: BuildingRecord } = {}
+local membersById: { [MemberId]: MemberRecord } = {}
+local partToMemberRecord: { [BasePart]: MemberRecord } = {}
+local watchedFolders: { [Instance]: boolean } = {}
+local bakedParts: { [BasePart]: boolean } = {}
+
+local pendingPublishes: { PendingPublish } = {}
+local pendingPublishSet: { [string]: boolean } = {}
+
+local sledgeCooldowns: { [number]: number } = {}
+local explosiveCooldowns: { [number]: number } = {}
+
+local isInitialized = false
+local isStarted = false
+local isShuttingDown = false
+local nextIdCounter = 0
+
+local function allocateId(prefix: string): string
+	nextIdCounter += 1
+	return string.format("%s_%d_%s", prefix, nextIdCounter, string.sub(HttpService:GenerateGUID(false), 1, 6))
 end
 
-local function getPartHP(part: BasePart): number
-	local attr = part:GetAttribute("HP")
-	if type(attr) == "number" then
-		return attr
+local function queueChunkPublish(memberRec: MemberRecord, chunkKey: ChunkKey)
+	local token = memberRec.Data.MemberId .. "|" .. chunkKey
+	if pendingPublishSet[token] then
+		return
 	end
-	return getPartMaxHP(part)
+	pendingPublishSet[token] = true
+	table.insert(pendingPublishes, {
+		MemberRec = memberRec,
+		ChunkKey = chunkKey,
+	})
 end
 
-local function unregisterPart(part: BasePart)
-	hammerZones[part] = nil
-	local id = partToId[part]
-	if id ~= nil then
-		if partsById[id] == part then
-			partsById[id] = nil
+local function publishChunkBoxes(memberRec: MemberRecord, chunkKey: ChunkKey, budgetRemaining: number): number
+	local member = memberRec.Data
+	local chunk = member.Chunks[chunkKey]
+	if chunk == nil or memberRec.Broken then
+		return 0
+	end
+
+	local desiredBoxes = GreedyBoxes.MeshChunk(member, chunk)
+	local desiredByKey: { [string]: BoxSpec } = {}
+	for _, spec in ipairs(desiredBoxes) do
+		desiredByKey[spec.Key] = spec
+	end
+
+	local existingMap = memberRec.ChunkParts[chunkKey]
+	if existingMap == nil then
+		existingMap = {}
+		memberRec.ChunkParts[chunkKey] = existingMap
+	end
+
+	local changes = 0
+
+	-- Remove caixas obsoletas
+	local toRemove: { string } = {}
+	for key, part in pairs(existingMap) do
+		if desiredByKey[key] == nil then
+			table.insert(toRemove, key)
+			partToMemberRecord[part] = nil
+			part:Destroy()
+			changes += 1
 		end
-		partToId[part] = nil
+	end
+	for _, key in ipairs(toRemove) do
+		existingMap[key] = nil
 	end
 
-	local record = partToStructure[part]
-	if record ~= nil then
-		record.activeParts[part] = nil
-		partToStructure[part] = nil
-	end
-
-	local conn = partDestroyingConns[part]
-	if conn ~= nil then
-		partDestroyingConns[part] = nil
-		if conn.Connected then
-			conn:Disconnect()
+	-- Cria apenas caixas novas (reaproveita caixas inalteradas)
+	for key, spec in pairs(desiredByKey) do
+		if existingMap[key] == nil then
+			if changes >= budgetRemaining and budgetRemaining > 0 then
+				-- Adia restante para o próximo frame se orçamento estourou
+				queueChunkPublish(memberRec, chunkKey)
+				break
+			end
+			local part = makeBoxPart(member, spec, memberRec.Container)
+			existingMap[key] = part
+			partToMemberRecord[part] = memberRec
+			bakedParts[part] = true
+			changes += 1
 		end
 	end
+
+	chunk.Dirty = false
+	return changes
 end
 
-local function ensureDestructibleId(part: BasePart): string
-	local existing = part:GetAttribute("DestructibleId")
-	if type(existing) == "string" and #existing > 0 then
-		return existing
+local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePart)
+	if bakedParts[sourcePart] or sourcePart:GetAttribute("VoxelBoxKey") ~= nil then
+		return
 	end
-	local generated = HttpService:GenerateGUID(false)
-	part:SetAttribute("DestructibleId", generated)
-	return generated
-end
-
-local function isLoadBearingForStructure(part: BasePart, kind: StructureKind): boolean
-	if kind == "Building" then
-		return isStructuralColumn(part)
+	if not sourcePart:IsA("BasePart") or sourcePart.Size.Magnitude < 0.5 then
+		return
 	end
-	return part:GetAttribute("DestructibleChunk") == true
-end
-
-local function registerDestructiblePart(
-	part: BasePart,
-	record: StructureRecord?,
-	folderKind: string,
-	replacementWeight: number?
-)
-	if not isPartDestructibleEligible(part) then
+	if sourcePart.Transparency >= 0.99 and not sourcePart:GetAttribute("IsFoundation") then
 		return
 	end
 
-	local isColumn = isStructuralColumn(part)
-	local isChunkAttr = part:GetAttribute("DestructibleChunk") == true
-	local parentFolder = part.Parent
-	local inWallsFolder = parentFolder ~= nil and parentFolder.Name == Constants.BUILDING_SUBFOLDERS.Walls
+	bakedParts[sourcePart] = true
 
-	if folderKind ~= FORTIFICATIONS_FOLDER_NAME then
-		if not isColumn and not isChunkAttr and not inWallsFolder then
-			return
-		end
-	end
+	local role = classifyPartRole(sourcePart)
+	local extents = sourcePart.Size
+	local pitch = computeCellPitchForPart(role, extents)
+	local gridX = math.max(1, math.ceil(extents.X / pitch.X))
+	local gridY = math.max(1, math.ceil(extents.Y / pitch.Y))
+	local gridZ = math.max(1, math.ceil(extents.Z / pitch.Z))
 
-	local defaultMaxHP = getDefaultMaxHP(part, folderKind)
-	local existingMaxHP = part:GetAttribute("MaxHP")
-	local maxHP = if type(existingMaxHP) == "number" and existingMaxHP > 0 then existingMaxHP else defaultMaxHP
-	if type(existingMaxHP) ~= "number" or existingMaxHP <= 0 then
-		part:SetAttribute("MaxHP", maxHP)
-	end
+	local memberId = allocateId(role)
+	local volume = extents.X * extents.Y * extents.Z
+	local isFoundation = role == "Foundation"
+	local intactCapacity = if role == "Pillar" then 260 elseif role == "Slab" then 420 else 9999
+	local selfWeight = if isFoundation then 0 else math.max(8, volume * 0.08)
 
-	local existingHP = part:GetAttribute("HP")
-	if type(existingHP) ~= "number" then
-		part:SetAttribute("HP", maxHP)
-	end
-
-	local id = partToId[part]
-	if id == nil then
-		id = ensureDestructibleId(part)
-		partsById[id] = part
-		partToId[part] = id
-
-		local conn = part.Destroying:Connect(function()
-			unregisterPart(part)
-		end)
-		partDestroyingConns[part] = conn
-	end
-
-	if record ~= nil then
-		partToStructure[part] = record
-		if isLoadBearingForStructure(part, record.kind) and not record.activeParts[part] then
-			local size = part.Size
-			local weight = replacementWeight or (if record.kind == "Building" then 1 else size.X * size.Y * size.Z)
-			record.activeParts[part] = weight
-			if replacementWeight == nil then
-				record.initialWeight += weight
-			end
-		end
-	end
-end
-
-local function cleanupStructureModel(model: Model)
-	local record = structuresByModel[model]
-	if record ~= nil then
-		structuresByModel[model] = nil
-		for part in pairs(record.activeParts) do
-			if partToStructure[part] == record then
-				partToStructure[part] = nil
-			end
-		end
-		table.clear(record.activeParts)
-	end
-	watchedModels[model] = nil
-end
-
-local function registerStructureModel(model: Model, kind: StructureKind, folderKind: string)
-	if watchedModels[model] then
-		return
-	end
-	watchedModels[model] = true
-
-	local record: StructureRecord = {
-		model = model,
-		kind = kind,
-		initialWeight = 0,
-		activeParts = {},
-		lastAttacker = nil,
-		isCollapsing = false,
-		hasCollapsed = false,
+	local memberData: MemberData = {
+		BuildingId = building.BuildingId,
+		MemberId = memberId,
+		Role = role,
+		OriginCFrame = sourcePart.CFrame,
+		Extents = extents,
+		CellPitch = pitch,
+		GridX = gridX,
+		GridY = gridY,
+		GridZ = gridZ,
+		MaxCellHP = MAX_HP_BY_ROLE[role],
+		Color = sourcePart.Color,
+		Material = sourcePart.Material,
+		MaterialVariant = sourcePart.MaterialVariant,
+		IsFoundation = isFoundation,
+		ImmuneToRam = isFoundation or role == "Pillar",
+		IntactCapacity = intactCapacity,
+		SelfWeight = selfWeight,
+		Chunks = GridCodec.CreateMemberChunks(gridX, gridY, gridZ),
 	}
-	structuresByModel[model] = record
 
-	for _, descendant in ipairs(model:GetDescendants()) do
-		if descendant:IsA("BasePart") then
-			registerDestructiblePart(descendant, record, folderKind)
+	local container = Instance.new("Folder")
+	container.Name = "VoxelMember_" .. memberId
+	container.Parent = sourcePart.Parent or building.Model
+
+	local memberRec: MemberRecord = {
+		Data = memberData,
+		Container = container,
+		ChunkParts = {},
+		Broken = false,
+	}
+
+	building.Members[memberId] = memberData
+	building.MemberRecords[memberId] = memberRec
+	membersById[memberId] = memberRec
+	building.PortsDirty = true
+
+	-- Remove peça original após registrar dados
+	sourcePart:Destroy()
+
+	-- Publica caixas iniciais (intactas -> 1 Part por chunk)
+	for chunkKey in pairs(memberData.Chunks) do
+		publishChunkBoxes(memberRec, chunkKey, 0)
+	end
+end
+
+local function ensureBuildingFoundationRoot(building: BuildingRecord)
+	local hasFoundation = false
+	local minY = math.huge
+	local minX = math.huge
+	local maxX = -math.huge
+	local minZ = math.huge
+	local maxZ = -math.huge
+
+	for _, member in pairs(building.Members) do
+		if member.IsFoundation then
+			hasFoundation = true
+			break
+		end
+		local pos = member.OriginCFrame.Position
+		local half = member.Extents * 0.5
+		minY = math.min(minY, pos.Y - half.Y)
+		minX = math.min(minX, pos.X - half.X)
+		maxX = math.max(maxX, pos.X + half.X)
+		minZ = math.min(minZ, pos.Z - half.Z)
+		maxZ = math.max(maxZ, pos.Z + half.Z)
+	end
+
+	if hasFoundation or minY == math.huge then
+		return
+	end
+
+	-- Fundação virtual no solo para manter compatibilidade com prédios do TestRangeBuilder
+	local widthX = math.max(4, maxX - minX + 2)
+	local widthZ = math.max(4, maxZ - minZ + 2)
+	local center = Vector3.new((minX + maxX) * 0.5, minY - 0.5, (minZ + maxZ) * 0.5)
+	local fId = allocateId("VirtualFoundation")
+	local fData: MemberData = {
+		BuildingId = building.BuildingId,
+		MemberId = fId,
+		Role = "Foundation",
+		OriginCFrame = CFrame.new(center),
+		Extents = Vector3.new(widthX, 1.0, widthZ),
+		CellPitch = Vector3.new(widthX, 1.0, widthZ),
+		GridX = 1,
+		GridY = 1,
+		GridZ = 1,
+		MaxCellHP = 255,
+		Color = Color3.fromRGB(90, 90, 90),
+		Material = Enum.Material.Concrete,
+		MaterialVariant = "",
+		IsFoundation = true,
+		ImmuneToRam = true,
+		IntactCapacity = 99999,
+		SelfWeight = 0,
+		Chunks = GridCodec.CreateMemberChunks(1, 1, 1),
+	}
+	building.Members[fId] = fData
+	building.PortsDirty = true
+end
+
+local function registerBuildingModel(model: Model)
+	if buildingsByModel[model] ~= nil then
+		return
+	end
+
+	local bId = allocateId("Building")
+	local building: BuildingRecord = {
+		BuildingId = bId,
+		Model = model,
+		Members = {},
+		MemberRecords = {},
+		Ports = {},
+		BrokenMembers = {},
+		OverloadTimers = {},
+		PortsDirty = true,
+		NeedsSupportEval = false,
+		LastAttacker = nil,
+	}
+	buildingsById[bId] = building
+	buildingsByModel[model] = building
+
+	local partsToBake: { BasePart } = {}
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			table.insert(partsToBake, desc)
 		end
 	end
+	for _, part in ipairs(partsToBake) do
+		bakePartIntoBuilding(building, part)
+	end
+
+	ensureBuildingFoundationRoot(building)
+	building.Ports = SupportGraph.BuildContactPorts(building.Members)
+	building.PortsDirty = false
 
 	local trove = serviceTrove
 	if trove ~= nil then
 		trove:Connect(model.DescendantAdded, function(descObj: unknown)
 			local desc = descObj :: Instance
-			if desc:IsA("BasePart") and desc:IsDescendantOf(model) then
-				registerDestructiblePart(desc, record, folderKind)
+			if desc:IsA("BasePart") and not bakedParts[desc] and desc:GetAttribute("VoxelBoxKey") == nil then
+				bakePartIntoBuilding(building, desc)
 			end
-		end)
-
-		trove:Connect(model.Destroying, function()
-			cleanupStructureModel(model)
 		end)
 	end
 end
 
-local function watchManagedFolder(folder: Instance, folderKind: string)
+local function watchManagedFolder(folder: Instance)
 	if watchedFolders[folder] then
 		return
 	end
 	watchedFolders[folder] = true
 
+	for _, child in ipairs(folder:GetChildren()) do
+		if child:IsA("Model") then
+			registerBuildingModel(child)
+		end
+	end
+
 	local trove = serviceTrove
-	if folderKind == FORTIFICATIONS_FOLDER_NAME then
-		for _, descendant in ipairs(folder:GetDescendants()) do
-			if descendant:IsA("BasePart") then
-				registerDestructiblePart(descendant, nil, folderKind)
-			end
-		end
-
-		if trove ~= nil then
-			trove:Connect(folder.DescendantAdded, function(descObj: unknown)
-				local desc = descObj :: Instance
-				if desc:IsA("BasePart") then
-					registerDestructiblePart(desc, nil, folderKind)
-				end
-			end)
-		end
-	else
-		local kind: StructureKind = if folderKind == Constants.WORKSPACE_FOLDERS.DestructibleBuildings
-			then "Building"
-			else "House"
-
-		for _, child in ipairs(folder:GetChildren()) do
+	if trove ~= nil then
+		trove:Connect(folder.ChildAdded, function(childObj: unknown)
+			local child = childObj :: Instance
 			if child:IsA("Model") then
-				registerStructureModel(child, kind, folderKind)
+				registerBuildingModel(child)
 			end
-		end
-
-		if trove ~= nil then
-			trove:Connect(folder.ChildAdded, function(childObj: unknown)
-				local child = childObj :: Instance
-				if child:IsA("Model") then
-					registerStructureModel(child, kind, folderKind)
-				end
-			end)
-		end
+		end)
 	end
 end
 
-local function isManagedFolderName(name: string): boolean
-	return name == Constants.WORKSPACE_FOLDERS.DestructibleHouses
-		or name == Constants.WORKSPACE_FOLDERS.DestructibleBuildings
-		or name == FORTIFICATIONS_FOLDER_NAME
+local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxSnapshot }, origin: Vector3)
+	local remote = destructionRemote
+	if remote == nil or #removedBoxes == 0 then
+		return
+	end
+	remote:FireAllClients({
+		Action = "Carve",
+		eventType = "VoxelCarved",
+		BuildingId = member.BuildingId,
+		MemberId = member.MemberId,
+		RemovedBoxes = removedBoxes,
+		Boxes = removedBoxes,
+		Center = origin,
+		Origin = origin,
+		Color = member.Color,
+		Material = member.Material,
+	})
 end
 
-local function scanExistingFolders()
-	local managedNames: { string } = {
-		Constants.WORKSPACE_FOLDERS.DestructibleHouses,
-		Constants.WORKSPACE_FOLDERS.DestructibleBuildings,
-		FORTIFICATIONS_FOLDER_NAME,
-	}
-	for _, folderName in ipairs(managedNames) do
-		local folder = Workspace:FindFirstChild(folderName)
-		if folder ~= nil then
-			watchManagedFolder(folder, folderName)
-		end
-	end
-end
-
-local function resolveTargetPart(targetPartId: string, impactPos: Vector3): BasePart?
-	local direct = partsById[targetPartId]
-	if direct ~= nil and direct.Parent ~= nil then
-		return direct
-	end
-
-	for part in pairs(partToId) do
-		if part.Parent ~= nil and part:GetFullName() == targetPartId then
-			return part
-		end
-	end
-
-	local closestPart: BasePart? = nil
-	local closestDist = SPATIAL_FALLBACK_RADIUS
-	for part in pairs(partToId) do
-		if part.Parent ~= nil then
-			local dist = getDistanceToPartSurface(part, impactPos)
-			if dist <= closestDist then
-				closestDist = dist
-				closestPart = part
-			end
-		end
-	end
-
-	return closestPart
-end
-
-local function isPartInsideBuilding(part: BasePart): boolean
-	local record = partToStructure[part]
-	if record ~= nil and record.kind == "Building" then
-		return true
-	end
-	local buildingsFolder = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleBuildings)
-	if buildingsFolder ~= nil and part:IsDescendantOf(buildingsFolder) then
-		return true
-	end
-	return false
-end
-
-local function getImpactNormal(part: BasePart, position: Vector3): Vector3
-	local point = part.CFrame:PointToObjectSpace(position)
-	local half = part.Size / 2
-	local dx = math.abs(math.abs(point.X) - half.X)
-	local dy = math.abs(math.abs(point.Y) - half.Y)
-	local dz = math.abs(math.abs(point.Z) - half.Z)
-	local normal = if dx <= dy and dx <= dz
-		then Vector3.new(if point.X < 0 then -1 else 1, 0, 0)
-		elseif dy <= dz then Vector3.new(0, if point.Y < 0 then -1 else 1, 0)
-		else Vector3.new(0, 0, if point.Z < 0 then -1 else 1)
-	return part.CFrame:VectorToWorldSpace(normal)
-end
-
-local function creditCollapseKill(humanoid: Humanoid, attacker: Player?)
-	if attacker == nil or attacker.Parent ~= Players then
+local function collapseMemberIsland(
+	building: BuildingRecord,
+	memberIds: { MemberId },
+	reason: "Disconnected" | "Overload"
+)
+	if #memberIds == 0 then
 		return
 	end
 
-	humanoid:SetAttribute("LastDamageByUserId", attacker.UserId)
+	local removedBoxes: { RemovedBoxSnapshot } = {}
+	local minP = Vector3.new(math.huge, math.huge, math.huge)
+	local maxP = Vector3.new(-math.huge, -math.huge, -math.huge)
 
-	local existingCreator = humanoid:FindFirstChild("creator")
-	if existingCreator ~= nil and existingCreator:IsA("ObjectValue") then
-		existingCreator.Value = attacker
-	else
-		local creatorTag = Instance.new("ObjectValue")
-		creatorTag.Name = "creator"
-		creatorTag.Value = attacker
-		creatorTag.Parent = humanoid
-	end
-end
-
-local function spawnCollapseRubble(model: Model, foundation: BasePart?, fallbackCenter: Vector3, fallbackSize: Vector3)
-	local rubbleParent: Instance = if model.Parent ~= nil then model else Workspace
-	local rubbleFolder = Instance.new("Folder")
-	rubbleFolder.Name = "CollapseRubble"
-	rubbleFolder.Parent = rubbleParent
-
-	local baseCenter: Vector3
-	local footprintX: number
-	local footprintZ: number
-	local baseTopY: number
-
-	if foundation ~= nil and foundation.Parent ~= nil then
-		baseCenter = foundation.Position
-		footprintX = math.max(6, foundation.Size.X * 0.7)
-		footprintZ = math.max(6, foundation.Size.Z * 0.7)
-		baseTopY = foundation.Position.Y + (foundation.Size.Y * 0.5)
-	else
-		baseCenter = fallbackCenter
-		footprintX = math.max(6, fallbackSize.X * 0.6)
-		footprintZ = math.max(6, fallbackSize.Z * 0.6)
-		baseTopY = fallbackCenter.Y - (fallbackSize.Y * 0.5)
-	end
-
-	local rubbleSpecs = {
-		{
-			Name = "RubbleMound_Center",
-			Size = Vector3.new(footprintX * 0.65, 2.6, footprintZ * 0.65),
-			Offset = Vector3.new(0, 1.3, 0),
-			RotY = math.rad(6),
-			Material = Enum.Material.Concrete,
-			Color = Color3.fromRGB(118, 120, 124),
-		},
-		{
-			Name = "RubbleMound_Left",
-			Size = Vector3.new(footprintX * 0.45, 1.8, footprintZ * 0.55),
-			Offset = Vector3.new(-footprintX * 0.22, 0.9, footprintZ * 0.12),
-			RotY = math.rad(-14),
-			Material = Enum.Material.Slate,
-			Color = Color3.fromRGB(98, 100, 106),
-		},
-		{
-			Name = "RubbleMound_Right",
-			Size = Vector3.new(footprintX * 0.48, 2.0, footprintZ * 0.5),
-			Offset = Vector3.new(footprintX * 0.2, 1.0, -footprintZ * 0.14),
-			RotY = math.rad(19),
-			Material = Enum.Material.Concrete,
-			Color = Color3.fromRGB(108, 110, 115),
-		},
-	}
-
-	for _, spec in ipairs(rubbleSpecs) do
-		local mound = Instance.new("Part")
-		mound.Name = spec.Name
-		mound.Size = spec.Size
-		mound.CFrame = CFrame.new(baseCenter.X + spec.Offset.X, baseTopY + spec.Offset.Y, baseCenter.Z + spec.Offset.Z)
-			* CFrame.Angles(0, spec.RotY, 0)
-		mound.Anchored = true
-		mound.CanCollide = true
-		mound.Material = spec.Material
-		mound.Color = spec.Color
-		mound.TopSurface = Enum.SurfaceType.Smooth
-		mound.BottomSurface = Enum.SurfaceType.Smooth
-		mound:SetAttribute("Destructible", false)
-		mound:SetAttribute("IsRubble", true)
-		mound.Parent = rubbleFolder
-	end
-end
-
-local function executeCollapse(record: StructureRecord, boxCFrame: CFrame, boxSize: Vector3)
-	if isShuttingDown or record.model.Parent == nil then
-		return
-	end
-
-	-- 1. Dano letal em todos os Humanoids dentro da zona de colapso
-	local overlapParams = OverlapParams.new()
-	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
-	overlapParams.FilterDescendantsInstances = { record.model }
-
-	local partsInBox = Workspace:GetPartBoundsInBox(boxCFrame, boxSize, overlapParams)
-	local hitHumanoids: { [Humanoid]: boolean } = {}
-
-	for _, part in ipairs(partsInBox) do
-		local parentModel = part:FindFirstAncestorOfClass("Model")
-		if parentModel ~= nil then
-			local humanoid = parentModel:FindFirstChildOfClass("Humanoid")
-			if humanoid ~= nil and humanoid.Health > 0 and not hitHumanoids[humanoid] then
-				hitHumanoids[humanoid] = true
-				creditCollapseKill(humanoid, record.lastAttacker)
-				humanoid:TakeDamage(humanoid.MaxHealth + 1000)
-				if humanoid.Health > 0 then
-					humanoid.Health = 0
-				end
-			end
+	for _, memberId in ipairs(memberIds) do
+		if building.BrokenMembers[memberId] then
+			continue
 		end
-	end
-
-	-- 2. Desce peças acima da fundação em ~0.6s e depois substitui por escombros baixos
-	local foundationPart: BasePart? = nil
-	local collapsingParts: { BasePart } = {}
-
-	for _, descendant in ipairs(record.model:GetDescendants()) do
-		if descendant:IsA("BasePart") then
-			if descendant:GetAttribute("IsFoundation") == true or descendant:GetAttribute("Foundation") == true then
-				foundationPart = descendant
-			else
-				table.insert(collapsingParts, descendant)
-			end
+		building.BrokenMembers[memberId] = true
+		local rec = building.MemberRecords[memberId]
+		if rec == nil or rec.Broken then
+			continue
 		end
-	end
+		rec.Broken = true
 
-	local targetFloorY = if foundationPart ~= nil
-		then foundationPart.Position.Y + (foundationPart.Size.Y * 0.5)
-		else boxCFrame.Position.Y - (boxSize.Y * 0.5)
+		local member = rec.Data
+		local half = member.Extents * 0.5
+		local pos = member.OriginCFrame.Position
+		minP = Vector3.new(
+			math.min(minP.X, pos.X - half.X),
+			math.min(minP.Y, pos.Y - half.Y),
+			math.min(minP.Z, pos.Z - half.Z)
+		)
+		maxP = Vector3.new(
+			math.max(maxP.X, pos.X + half.X),
+			math.max(maxP.Y, pos.Y + half.Y),
+			math.max(maxP.Z, pos.Z + half.Z)
+		)
 
-	local tweenInfo = TweenInfo.new(COLLAPSE_DROP_DURATION_SECONDS, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-	for _, part in ipairs(collapsingParts) do
-		unregisterPart(part)
-		local dropAmount = math.max(1, part.Position.Y - targetFloorY)
-		local goalCFrame = part.CFrame - Vector3.new(0, dropAmount, 0)
-		local tween = TweenService:Create(part, tweenInfo, { CFrame = goalCFrame })
-		tween:Play()
-	end
-
-	task.delay(COLLAPSE_DROP_DURATION_SECONDS, function()
-		if isShuttingDown then
-			return
-		end
-
-		for _, part in ipairs(collapsingParts) do
-			if part.Parent ~= nil then
+		for _, chunkMap in pairs(rec.ChunkParts) do
+			for _, part in pairs(chunkMap) do
+				table.insert(removedBoxes, {
+					CFrame = part.CFrame,
+					Size = part.Size,
+					Color = part.Color,
+					Material = part.Material,
+					MaterialVariant = part.MaterialVariant,
+				})
+				partToMemberRecord[part] = nil
 				part:Destroy()
 			end
 		end
-
-		spawnCollapseRubble(record.model, foundationPart, boxCFrame.Position, boxSize)
-		record.hasCollapsed = true
-
-		local remote = destructionRemote
-		if remote ~= nil then
-			remote:FireAllClients({
-				eventType = "StructureCollapsed",
-				structureName = record.model.Name,
-				center = boxCFrame.Position,
-				size = boxSize,
-			})
+		table.clear(rec.ChunkParts)
+		if rec.Container.Parent ~= nil then
+			rec.Container:Destroy()
 		end
-	end)
-end
 
-local function checkStructureCollapse(record: StructureRecord)
-	if record.isCollapsing or record.hasCollapsed or record.initialWeight <= 0 or record.model.Parent == nil then
+		onAnchorInvalidatedSignal:Fire(memberId, -1)
+	end
+
+	if #removedBoxes == 0 then
 		return
 	end
 
-	local activeWeight = 0
-	for part, weight in pairs(record.activeParts) do
-		if part.Parent ~= nil then
-			activeWeight += weight
-		else
-			record.activeParts[part] = nil
+	local boundsCenter = (minP + maxP) * 0.5
+	local boundsSize = maxP - minP + Vector3.new(2, 6, 2)
+
+	-- Dano letal por volume varrido em Humanoids na zona de queda
+	local hitParts = Workspace:GetPartBoundsInBox(CFrame.new(boundsCenter), boundsSize)
+	local damagedHumanoids: { [Humanoid]: boolean } = {}
+	for _, part in ipairs(hitParts) do
+		local model = part:FindFirstAncestorOfClass("Model")
+		if model ~= nil then
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if hum ~= nil and hum.Health > 0 and not damagedHumanoids[hum] then
+				damagedHumanoids[hum] = true
+				hum:TakeDamage(hum.MaxHealth)
+			end
 		end
 	end
-
-	local thresholdAttr = record.model:GetAttribute("CollapseThresholdRatio")
-	local threshold = if type(thresholdAttr) == "number"
-			and thresholdAttr > 0
-			and thresholdAttr < 1
-		then thresholdAttr
-		else Constants.COLLAPSE_THRESHOLD_RATIO
-
-	local ratio = activeWeight / record.initialWeight
-	if ratio >= threshold then
-		return
-	end
-
-	record.isCollapsing = true
-
-	local boxCFrame, boxSize = record.model:GetBoundingBox()
-	local rawWarning = record.model:GetAttribute("CollapseWarningSeconds")
-	local warningValue = if type(rawWarning) == "number" then rawWarning else DEFAULT_COLLAPSE_WARNING_SECONDS
-	local warningDuration =
-		math.clamp(warningValue, Constants.COLLAPSE_WARNING_MIN_SECONDS, Constants.COLLAPSE_WARNING_MAX_SECONDS)
 
 	local remote = destructionRemote
 	if remote ~= nil then
 		remote:FireAllClients({
-			eventType = "StructureCollapseWarning",
-			structureName = record.model.Name,
-			center = boxCFrame.Position,
-			size = boxSize,
-			duration = warningDuration,
+			Action = "Collapse",
+			eventType = "StructureCollapsed",
+			BuildingId = building.BuildingId,
+			MemberIds = memberIds,
+			RemovedBoxes = removedBoxes,
+			Boxes = removedBoxes,
+			Center = boundsCenter,
+			Origin = boundsCenter,
+			WorldBoundsCenter = boundsCenter,
+			WorldBoundsSize = boundsSize,
+			Reason = reason,
+		})
+	end
+end
+
+local function applyCarveToMember(
+	memberRec: MemberRecord,
+	shape: Types.CarveShape,
+	worldOrigin: Vector3,
+	attacker: Player?
+): boolean
+	local member = memberRec.Data
+	if member.IsFoundation or memberRec.Broken then
+		return false
+	end
+
+	local carveRes = Carve.ApplyShape(member, shape)
+	if carveRes.RemovedCells <= 0 then
+		return carveRes.DamagedCells > 0
+	end
+
+	local removedSnapshots: { RemovedBoxSnapshot } = {}
+	for _, cellCenterLocal in ipairs(carveRes.RemovedCellCenters) do
+		table.insert(removedSnapshots, {
+			CFrame = member.OriginCFrame * CFrame.new(cellCenterLocal),
+			Size = member.CellPitch,
+			Color = member.Color,
+			Material = member.Material,
+			MaterialVariant = member.MaterialVariant,
 		})
 	end
 
-	task.delay(warningDuration, function()
-		executeCollapse(record, boxCFrame, boxSize)
-	end)
-end
-
-type RemovedVolume = { CFrame: CFrame, Size: Vector3, Color: Color3, Material: Enum.Material, MaterialVariant: string }
-
-local function emitRemoved(volumes: { RemovedVolume }, center: Vector3, radius: number)
-	local remote = destructionRemote
-	if remote and #volumes > 0 then
-		local payload = { eventType = "VoxelCarved", RemovedBoxes = volumes, center = center, radius = radius }
-		for _, player in ipairs(Players:GetPlayers()) do
-			local character = player.Character
-			local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
-			if root and root:IsA("BasePart") and (root.Position - center).Magnitude <= 180 + radius then
-				remote:FireClient(player, payload)
-			end
-		end
-	end
-end
-
-local function countStructureParts(record: StructureRecord): number
-	local count = 0
-	for _, descendant in ipairs(record.model:GetDescendants()) do
-		if descendant:IsA("BasePart") then
-			count += 1
-		end
-	end
-	return count
-end
-
-local function copyPart(source: BasePart, box: VoxelCarver.Box): Part
-	local part = Instance.new("Part")
-	part.Name = source.Name .. "_Voxel"
-	part.Size = box.Size
-	part.CFrame = box.CFrame
-	part.Color = source.Color
-	part.Material = source.Material
-	part.MaterialVariant = source.MaterialVariant
-	part.Anchored = source.Anchored
-	part.CanCollide = source.CanCollide
-	part.CanQuery = source.CanQuery
-	part.CanTouch = source.CanTouch
-	part.CollisionGroup = source.CollisionGroup
-	part.CastShadow = source.CastShadow
-	part.Transparency = source.Transparency
-	part.Reflectance = source.Reflectance
-	part.CustomPhysicalProperties = source.CustomPhysicalProperties
-	for key, value in pairs(source:GetAttributes()) do
-		if key ~= "DestructibleId" then
-			part:SetAttribute(key, value)
-		end
-	end
-	return part
-end
-
-local function carvePart(
-	part: BasePart,
-	center: Vector3,
-	radius: number,
-	volumes: { RemovedVolume },
-	limit: number,
-	counts: { [Model]: number }?
-): boolean
-	local parent = part.Parent
-	if not parent or limit < 1 or isStructuralColumn(part) then
-		return false
-	end
-	if not part:IsA("Part") or part.Shape ~= Enum.PartType.Block then
-		return false
-	end
-	local record = partToStructure[part]
-	if record and (record.isCollapsing or record.hasCollapsed) then
-		return false
-	end
-	local outputLimit = math.min(MAX_CARVE_OUTPUT, limit)
-	if record then
-		local count = if counts then counts[record.model] else nil
-		if count == nil then
-			count = countStructureParts(record)
-			if counts then
-				counts[record.model] = count
-			end
-		end
-		outputLimit = math.min(outputLimit, MAX_PARTS_PER_STRUCTURE - count + 1)
-	end
-	if outputLimit < 1 then
-		return false
-	end
-	local result = VoxelCarver.CarvePartSphere(part.CFrame, part.Size, center, radius, MIN_VOXEL_SIZE, outputLimit)
-	if #result.RemovedBoxes == 0 then
-		return false
+	for _, cellId in ipairs(carveRes.RemovedCellIds) do
+		onAnchorInvalidatedSignal:Fire(member.MemberId, cellId)
 	end
 
-	local weight = if record then record.activeParts[part] else nil
-	local originalVolume = part.Size.X * part.Size.Y * part.Size.Z
-	local folderKind = if record
-		then (if record.kind == "Building"
-			then Constants.WORKSPACE_FOLDERS.DestructibleBuildings
-			else Constants.WORKSPACE_FOLDERS.DestructibleHouses)
-		else FORTIFICATIONS_FOLDER_NAME
-	local maxHP = getPartMaxHP(part)
-	for _, box in ipairs(result.RemovedBoxes) do
-		table.insert(volumes, {
-			CFrame = box.CFrame,
-			Size = box.Size,
-			Color = part.Color,
-			Material = part.Material,
-			MaterialVariant = part.MaterialVariant,
-		})
+	for _, chunkKey in ipairs(carveRes.DirtyChunks) do
+		queueChunkPublish(memberRec, chunkKey)
 	end
-	local children: { Part } = {}
-	for _, box in ipairs(result.KeptBoxes) do
-		local child = copyPart(part, box)
-		child:SetAttribute("HP", maxHP)
-		child:SetAttribute("MaxHP", maxHP)
-		child:SetAttribute("DamageStage", 0)
-		table.insert(children, child)
+
+	local building = buildingsById[member.BuildingId]
+	if building ~= nil then
+		building.LastAttacker = attacker
+		building.NeedsSupportEval = true
 	end
-	unregisterPart(part)
-	part:Destroy()
-	for _, child in ipairs(children) do
-		local size = child.Size
-		local childWeight = if weight then weight * (size.X * size.Y * size.Z) / originalVolume else nil
-		registerDestructiblePart(child, record, folderKind, childWeight)
-		child.Parent = parent
-	end
-	if record then
-		if counts then
-			counts[record.model] = (counts[record.model] or 0) + #children - 1
-		end
-		checkStructureCollapse(record)
-	end
+
+	broadcastCarveVFX(member, removedSnapshots, worldOrigin)
 	return true
 end
 
-local function heavySource(source: string): boolean
-	return source == "Explosive"
-		or source == "BreachCharge"
-		or source == "C4"
-		or source == "RPG"
-		or source == "Cannon"
-		or source == "TankCannon"
-		or source == "Artillery"
-		or source == "Mine"
-		or source == "C5"
-		or source == "RPG7"
-		or source == "MBTCannon"
-		or source == "Airstrike"
-end
-
-function DestructionService.RegisterFortificationPart(part: BasePart, maxHP: number)
-	local resolvedMaxHP = if maxHP > 0 then maxHP else DEFAULT_FORTIFICATION_HP
-	part:SetAttribute("MaxHP", resolvedMaxHP)
-	part:SetAttribute("HP", resolvedMaxHP)
-	part:SetAttribute("DestructibleChunk", true)
-	part:SetAttribute("StructureType", "Fortification")
-	registerDestructiblePart(part, nil, FORTIFICATIONS_FOLDER_NAME)
-end
-
-local function applyDamage(
-	targetPart: BasePart,
-	damage: number,
-	toolType: string,
-	attacker: Player?,
-	impactPos: Vector3?
-): boolean
-	if
-		isShuttingDown
-		or not targetPart.Parent
-		or not partToId[targetPart]
-		or damage <= 0
-		or damage ~= damage
-		or damage == math.huge
-		or not isPartDestructibleEligible(targetPart)
-	then
+function DestructionService.IsWorldAnchorSolid(memberId: string, cellId: number): boolean
+	local memberRec = membersById[memberId]
+	if memberRec == nil or memberRec.Broken then
 		return false
 	end
-	if (toolType == "Sledgehammer" or toolType == "Ram") and isImmuneToRam(targetPart) then
-		return false
-	end
-	if toolType == "Ram" and isPartInsideBuilding(targetPart) then
-		return false
-	end
-	if isStructuralColumn(targetPart) and not heavySource(toolType) then
-		return false
-	end
-
-	local hitPos = impactPos or targetPart.Position
-	if not isFiniteVector3(hitPos) then
-		return false
-	end
-	local record = partToStructure[targetPart]
-	if record and (record.isCollapsing or record.hasCollapsed) then
-		return false
-	end
-	if record and attacker then
-		record.lastAttacker = attacker
-	end
-	local finalDamage = damage
-	if
-		heavySource(toolType)
-		and attacker
-		and (attacker:GetAttribute("SoldierClass") == "Engineer" or attacker:GetAttribute("PlayerClass") == "Engineer")
-	then
-		finalDamage = math.ceil(damage * ENGINEER_EXPLOSIVE_MULTIPLIER)
-	end
-	local maxHP = getPartMaxHP(targetPart)
-	local zoneKey: string? = nil
-	local zones = hammerZones[targetPart]
-	local currentHP = getPartHP(targetPart)
-	if toolType == "Sledgehammer" then
-		local p = targetPart.CFrame:PointToObjectSpace(hitPos) + targetPart.Size / 2
-		zoneKey = string.format("%d:%d:%d", math.floor(p.X / 4), math.floor(p.Y / 4), math.floor(p.Z / 4))
-		if not zones then
-			zones = {}
-			hammerZones[targetPart] = zones
-		end
-		local zone = zones[zoneKey]
-		currentHP = if zone then zone.HP else maxHP
-	end
-	local newHP = math.max(0, currentHP - finalDamage)
-	local ratio = newHP / math.max(maxHP, 1)
-	local stage = if ratio > 0.75
-		then 0
-		elseif ratio > 0.5 then 1
-		elseif ratio > 0.25 then 2
-		elseif newHP > 0 then 3
-		else 4
-	local normal = getImpactNormal(targetPart, hitPos)
-	local remote = destructionRemote
-	if newHP > 0 then
-		if zoneKey and zones then
-			local count = 0
-			local oldest: string? = nil
-			local oldestTime = math.huge
-			for key, zone in pairs(zones) do
-				count += 1
-				if zone.Updated < oldestTime then
-					oldest, oldestTime = key, zone.Updated
-				end
-			end
-			if count >= 64 and not zones[zoneKey] and oldest then
-				zones[oldest] = nil
-			end
-			zones[zoneKey] = { HP = newHP, Updated = os.clock() }
-			targetPart:SetAttribute("ZoneHP", newHP)
-		else
-			targetPart:SetAttribute("HP", newHP)
-		end
-		targetPart:SetAttribute("DamageStage", stage)
-		if remote then
-			remote:FireAllClients({
-				eventType = "ChunkDamaged",
-				Action = "Hit",
-				Part = targetPart,
-				ImpactPos = hitPos,
-				impactNormal = normal,
-				position = hitPos,
-				size = targetPart.Size,
-				DamageStage = stage,
-				HPRatio = ratio,
-				color = targetPart.Color,
-				material = targetPart.Material,
-				toolType = toolType,
-			})
-		end
-		return true
-	end
-
-	if not isStructuralColumn(targetPart) and targetPart:GetAttribute("StructureType") ~= "Fortification" then
-		local volumes: { RemovedVolume } = {}
-		local radius = if toolType == "Sledgehammer"
-			then 2.2
-			elseif toolType == "Ram" then 3
-			else math.clamp(math.sqrt(finalDamage) * 0.4, 2.2, 12)
-		if carvePart(targetPart, hitPos, radius, volumes, MAX_CARVE_OUTPUT) then
-			emitRemoved(volumes, hitPos, radius)
-			return true
-		end
-		-- A full structure budget leaves the remaining solid intact.
-		return false
-	end
-
-	local volume: RemovedVolume = {
-		CFrame = targetPart.CFrame,
-		Size = targetPart.Size,
-		Color = targetPart.Color,
-		Material = targetPart.Material,
-		MaterialVariant = targetPart.MaterialVariant,
-	}
-	unregisterPart(targetPart)
-	targetPart:Destroy()
-	emitRemoved({ volume }, hitPos, math.max(volume.Size.Magnitude * 0.5, 2))
-	if record then
-		checkStructureCollapse(record)
-	end
-	return true
-end
-
-function DestructionService.ApplyExplosion(
-	origin: Vector3,
-	radius: number,
-	damage: number,
-	attacker: Player?,
-	sourceType: string?
-)
-	if
-		isShuttingDown
-		or not isFiniteVector3(origin)
-		or radius <= 0
-		or radius ~= radius
-		or radius == math.huge
-		or damage <= 0
-		or damage ~= damage
-		or damage == math.huge
-	then
-		return
-	end
-	local resolvedRadius = math.min(radius, 40)
-	local source = sourceType or "Explosive"
-	local params = OverlapParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	local candidates: { { Part: BasePart, Distance: number } } = {}
-	for _, part in ipairs(Workspace:GetPartBoundsInRadius(origin, resolvedRadius, params)) do
-		if partToId[part] and isPartDestructibleEligible(part) then
-			local distance = getDistanceToPartSurface(part, origin)
-			if distance <= resolvedRadius then
-				table.insert(candidates, { Part = part, Distance = distance })
+	local member = memberRec.Data
+	if cellId < 0 then
+		for _, chunk in pairs(member.Chunks) do
+			if chunk.SolidCount > 0 then
+				return true
 			end
 		end
+		return false
 	end
-	table.sort(candidates, function(a, b)
-		return a.Distance < b.Distance
-	end)
-	local volumes: { RemovedVolume } = {}
-	local counts: { [Model]: number } = {}
-	for index, candidate in ipairs(candidates) do
-		if index > 256 then
-			break
-		end
-		local part = candidate.Part
-		if not part.Parent then
-			continue
-		end
-		if isStructuralColumn(part) or part:GetAttribute("StructureType") == "Fortification" then
-			local record = partToStructure[part]
-			applyDamage(part, damage, source, attacker, origin)
-			if record and counts[record.model] and not part.Parent then
-				counts[record.model] -= 1
-			end
-		elseif #volumes < MAX_REMOVED_PER_EXPLOSION then
-			local record = partToStructure[part]
-			if record and attacker then
-				record.lastAttacker = attacker
-			end
-			carvePart(part, origin, resolvedRadius, volumes, MAX_REMOVED_PER_EXPLOSION - #volumes, counts)
-		end
-	end
-	emitRemoved(volumes, origin, resolvedRadius)
+	local gx, gy, gz = GridCodec.UnpackCellId(member, cellId)
+	return GridCodec.IsMemberCellSolid(member, gx, gy, gz)
 end
 
 function DestructionService.ApplyAuthoritativeDamage(
@@ -1096,129 +745,225 @@ function DestructionService.ApplyAuthoritativeDamage(
 	damage: number,
 	toolType: string,
 	attacker: Player?,
-	impactPos: Vector3?
+	impactPos: Vector3
 ): boolean
-	-- Older server callers provide a source and impact but no blast radius.
-	-- Route named heavy sources through the same spatial carve as explicit explosions.
-	if toolType ~= "Explosive" and heavySource(toolType) and impactPos and partToId[targetPart] then
-		if not isFiniteVector3(impactPos) or damage <= 0 or damage ~= damage or damage == math.huge then
-			return false
+	local memberRec = partToMemberRecord[targetPart]
+	if memberRec == nil then
+		local memberIdAttr = targetPart:GetAttribute("VoxelMemberId")
+		if type(memberIdAttr) == "string" then
+			memberRec = membersById[memberIdAttr]
 		end
-		DestructionService.ApplyExplosion(
-			impactPos,
-			math.clamp(math.sqrt(damage) * 0.4, 2.2, 12),
-			damage,
-			attacker,
-			toolType
-		)
-		return true
 	end
-	return applyDamage(targetPart, damage, toolType, attacker, impactPos)
+	if memberRec == nil or memberRec.Broken then
+		return false
+	end
+
+	local member = memberRec.Data
+	if member.IsFoundation then
+		return false
+	end
+	if toolType == "Ram" and member.ImmuneToRam then
+		return false
+	end
+
+	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
+	local effectiveDamage = damage
+	if toolType == "Sledgehammer" then
+		effectiveDamage = SLEDGE_DAMAGE_BY_ROLE[member.Role]
+	end
+
+	if toolType == "Sledgehammer" then
+		local lookDir = if attacker ~= nil
+				and attacker.Character ~= nil
+				and attacker.Character.PrimaryPart ~= nil
+			then attacker.Character.PrimaryPart.CFrame.LookVector
+			else Vector3.new(0, 0, -1)
+		local localDir = member.OriginCFrame:VectorToObjectSpace(lookDir)
+		return applyCarveToMember(memberRec, {
+			Kind = "Capsule",
+			StartLocal = localCenter - localDir * 0.4,
+			EndLocal = localCenter + localDir * 1.4,
+			Radius = 1.6,
+			Damage = effectiveDamage,
+			FirstCell = nil,
+		}, impactPos, attacker)
+	elseif toolType == "BreachCharge" then
+		return applyCarveToMember(memberRec, {
+			Kind = "OrientedBox",
+			LocalCFrame = CFrame.new(localCenter),
+			HalfExtents = Vector3.new(3.0, 3.0, 2.2),
+			Damage = math.max(effectiveDamage, 180),
+		}, impactPos, attacker)
+	end
+
+	return applyCarveToMember(memberRec, {
+		Kind = "Sphere",
+		CenterLocal = localCenter,
+		Radius = if toolType == "TankCannon" then 5.5 else 3.8,
+		Damage = effectiveDamage,
+		MinDamageFactor = 0.45,
+	}, impactPos, attacker)
+end
+
+function DestructionService.ApplyExplosion(
+	origin: Vector3,
+	radius: number,
+	damage: number,
+	attacker: Player?,
+	_sourceType: string?
+)
+	local effectiveRadius = math.max(1.0, radius)
+	local overlap = OverlapParams.new()
+	overlap.FilterType = Enum.RaycastFilterType.Include
+	local roots: { Instance } = {}
+	for _, folderName in ipairs({
+		Constants.WORKSPACE_FOLDERS.DestructibleHouses,
+		Constants.WORKSPACE_FOLDERS.DestructibleBuildings,
+		FORTIFICATIONS_FOLDER_NAME,
+	}) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder ~= nil then
+			table.insert(roots, folder)
+		end
+	end
+	if #roots == 0 then
+		return
+	end
+	overlap.FilterDescendantsInstances = roots
+
+	local hitParts = Workspace:GetPartBoundsInRadius(origin, effectiveRadius, overlap)
+	local touchedMembers: { [MemberId]: boolean } = {}
+	for _, part in ipairs(hitParts) do
+		local memberRec = partToMemberRecord[part]
+		if memberRec == nil or memberRec.Broken or touchedMembers[memberRec.Data.MemberId] then
+			continue
+		end
+		touchedMembers[memberRec.Data.MemberId] = true
+		local localCenter = memberRec.Data.OriginCFrame:PointToObjectSpace(origin)
+		applyCarveToMember(memberRec, {
+			Kind = "Sphere",
+			CenterLocal = localCenter,
+			Radius = effectiveRadius,
+			Damage = damage,
+			MinDamageFactor = 0.35,
+		}, origin, attacker)
+	end
+end
+
+local function stepSupportAndPublish(dt: number)
+	-- 1. Publica chunks sujos respeitando orçamento de ~64 alterações/passo
+	local budget = MAX_PUBLISH_CHANGES_PER_STEP
+	while budget > 0 and #pendingPublishes > 0 do
+		local job = table.remove(pendingPublishes, 1) :: PendingPublish
+		pendingPublishSet[job.MemberRec.Data.MemberId .. "|" .. job.ChunkKey] = nil
+		local used = publishChunkBoxes(job.MemberRec, job.ChunkKey, budget)
+		budget -= used
+	end
+
+	-- 2. Avalia BFS + capacidade de carga (janela 0.15s) nos prédios afetados ou sob sobrecarga
+	for _, building in pairs(buildingsById) do
+		local hasActiveOverload = false
+		for _, timer in pairs(building.OverloadTimers) do
+			if timer > 0 then
+				hasActiveOverload = true
+				break
+			end
+		end
+		if not building.NeedsSupportEval and not hasActiveOverload then
+			continue
+		end
+
+		if building.PortsDirty then
+			building.Ports = SupportGraph.BuildContactPorts(building.Members)
+			building.PortsDirty = false
+		end
+
+		local eval = SupportGraph.EvaluateBuilding(
+			building.Members,
+			building.Ports,
+			building.BrokenMembers,
+			building.OverloadTimers,
+			dt
+		)
+		building.NeedsSupportEval = #eval.OverloadedIds > 0
+
+		if #eval.DisconnectedIds > 0 then
+			collapseMemberIsland(building, eval.DisconnectedIds, "Disconnected")
+		end
+		if #eval.FailedOverloadIds > 0 then
+			collapseMemberIsland(building, eval.FailedOverloadIds, "Overload")
+			building.NeedsSupportEval = true
+		end
+	end
 end
 
 local function handleClientDamageRequest(player: Player, rawPayload: unknown)
-	if isShuttingDown or type(rawPayload) ~= "table" then
+	if type(rawPayload) ~= "table" then
 		return
 	end
-
 	local payload = rawPayload :: { [string]: unknown }
-	local targetPartId = payload["targetPartId"]
 	local toolType = payload["toolType"]
 	local impactPos = payload["impactPos"]
-
-	if type(targetPartId) ~= "string" or type(toolType) ~= "string" or typeof(impactPos) ~= "Vector3" then
-		return
-	end
-	if not isFiniteVector3(impactPos) then
+	local targetPartId = payload["targetPartId"]
+	if type(toolType) ~= "string" or typeof(impactPos) ~= "Vector3" then
 		return
 	end
 
 	local character = player.Character
-	if character == nil then
-		return
-	end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local rootPart = character:FindFirstChild("HumanoidRootPart")
-	if humanoid == nil or humanoid.Health <= 0 or rootPart == nil or not rootPart:IsA("BasePart") then
-		return
-	end
-
-	local targetPart = resolveTargetPart(targetPartId, impactPos)
-	if targetPart == nil or targetPart.Parent == nil then
+	local root = if character ~= nil then character:FindFirstChild("HumanoidRootPart") else nil
+	if root == nil or not root:IsA("BasePart") then
 		return
 	end
 
 	local now = os.clock()
-	local userId = player.UserId
-	local damage = 0
-
 	if toolType == "Sledgehammer" then
-		local lastSwing = sledgehammerCooldowns[userId]
-		if lastSwing ~= nil and (now - lastSwing) < SLEDGEHAMMER_COOLDOWN_SECONDS then
+		if (sledgeCooldowns[player.UserId] or 0) > now then
 			return
 		end
-
-		local distToPart = getDistanceToPartSurface(targetPart, rootPart.Position)
-		local distToImpact = (impactPos - rootPart.Position).Magnitude
-		if
-			distToPart > SLEDGEHAMMER_MAX_PART_DISTANCE
-			or distToImpact > SLEDGEHAMMER_MAX_IMPACT_DISTANCE
-			or getDistanceToPartSurface(targetPart, impactPos) > 1.5
-		then
+		if (root.Position - (impactPos :: Vector3)).Magnitude > SLEDGEHAMMER_MAX_DISTANCE then
 			return
 		end
-
-		sledgehammerCooldowns[userId] = now
-
-		if isImmuneToRam(targetPart) then
-			return
-		end
-
-		local maxHP = getPartMaxHP(targetPart)
-		damage = math.ceil(maxHP / 3)
-	elseif toolType == "Ram" then
-		local lastUse = explosiveCooldowns[userId]
-		if lastUse ~= nil and (now - lastUse) < EXPLOSIVE_COOLDOWN_SECONDS then
-			return
-		end
-
-		if getDistanceToPartSurface(targetPart, rootPart.Position) > RAM_MAX_DISTANCE then
-			return
-		end
-
-		if isImmuneToRam(targetPart) or isPartInsideBuilding(targetPart) then
-			return
-		end
-
-		explosiveCooldowns[userId] = now
-		damage = TOOL_BASE_DAMAGE["Ram"]
-	elseif EXPLOSIVE_TOOLS[toolType] then
-		if isStructuralColumn(targetPart) then
-			return
-		end
-		local lastUse = explosiveCooldowns[userId]
-		if lastUse and now - lastUse < EXPLOSIVE_COOLDOWN_SECONDS then
-			return
-		end
-		if
-			(rootPart.Position - impactPos).Magnitude > EXPLOSIVE_MAX_DISTANCE
-			or getDistanceToPartSurface(targetPart, impactPos) > EXPLOSIVE_MAX_PART_OFFSET
-		then
-			return
-		end
-		explosiveCooldowns[userId] = now
-		damage = TOOL_BASE_DAMAGE[toolType] or TOOL_BASE_DAMAGE.Explosive
+		sledgeCooldowns[player.UserId] = now + SLEDGEHAMMER_COOLDOWN
 	else
+		if (explosiveCooldowns[player.UserId] or 0) > now then
+			return
+		end
+		explosiveCooldowns[player.UserId] = now + EXPLOSIVE_COOLDOWN
+	end
+
+	if toolType == "Explosive" or toolType == "C4" or toolType == "RPG" or toolType == "TankCannon" then
+		DestructionService.ApplyExplosion(impactPos :: Vector3, 6.0, 180, player, toolType)
 		return
 	end
-	applyDamage(targetPart, damage, toolType, player, impactPos)
+
+	if type(targetPartId) == "string" then
+		local overlap = OverlapParams.new()
+		local hitParts = Workspace:GetPartBoundsInRadius(impactPos :: Vector3, 3.0, overlap)
+		for _, part in ipairs(hitParts) do
+			if partToMemberRecord[part] ~= nil then
+				DestructionService.ApplyAuthoritativeDamage(part, 55, toolType, player, impactPos :: Vector3)
+				break
+			end
+		end
+	end
+end
+
+function DestructionService.RunSelfTests(): (boolean, string)
+	local okG, msgG = GreedyBoxes.RunRegressionTest()
+	if not okG then
+		return false, msgG
+	end
+	local okS, msgS = SupportGraph.RunSelfTest()
+	if not okS then
+		return false, msgS
+	end
+	return true, msgG .. " | " .. msgS
 end
 
 function DestructionService.Init()
 	if isInitialized then
 		return
 	end
-
 	isShuttingDown = false
 	serviceTrove = newTrove()
 	destructionRemote = Remotes.GetRemoteEvent("Destruction_Damage")
@@ -1229,7 +974,6 @@ function DestructionService.Start()
 	if isStarted then
 		return
 	end
-
 	if not isInitialized then
 		DestructionService.Init()
 	end
@@ -1239,27 +983,44 @@ function DestructionService.Start()
 	if trove == nil or remote == nil then
 		error("[DestructionService] Serviço não inicializado corretamente.")
 	end
-
 	isStarted = true
 
-	scanExistingFolders()
+	for _, folderName in ipairs({
+		Constants.WORKSPACE_FOLDERS.DestructibleHouses,
+		Constants.WORKSPACE_FOLDERS.DestructibleBuildings,
+		FORTIFICATIONS_FOLDER_NAME,
+	}) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder ~= nil then
+			watchManagedFolder(folder)
+		end
+	end
 
 	trove:Connect(Workspace.ChildAdded, function(childObj: unknown)
 		local child = childObj :: Instance
-		if isManagedFolderName(child.Name) then
-			watchManagedFolder(child, child.Name)
+		if
+			child.Name == Constants.WORKSPACE_FOLDERS.DestructibleHouses
+			or child.Name == Constants.WORKSPACE_FOLDERS.DestructibleBuildings
+			or child.Name == FORTIFICATIONS_FOLDER_NAME
+		then
+			watchManagedFolder(child)
 		end
 	end)
 
 	trove:Connect(remote.OnServerEvent, function(playerObj: unknown, rawPayload: unknown)
-		handleClientDamageRequest(playerObj :: Player, rawPayload)
+		if typeof(playerObj) == "Instance" and (playerObj :: Instance):IsA("Player") then
+			handleClientDamageRequest(playerObj :: Player, rawPayload)
+		end
 	end)
 
 	trove:Connect(Players.PlayerRemoving, function(playerObj: unknown)
 		local player = playerObj :: Player
-		local userId = player.UserId
-		sledgehammerCooldowns[userId] = nil
-		explosiveCooldowns[userId] = nil
+		sledgeCooldowns[player.UserId] = nil
+		explosiveCooldowns[player.UserId] = nil
+	end)
+
+	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
+		stepSupportAndPublish(dtObj :: number)
 	end)
 end
 
@@ -1269,21 +1030,15 @@ function DestructionService.Shutdown()
 	end
 	isShuttingDown = true
 
-	for part, conn in pairs(partDestroyingConns) do
-		if conn.Connected then
-			conn:Disconnect()
-		end
-		partDestroyingConns[part] = nil
-	end
-
-	table.clear(partsById)
-	table.clear(partToId)
-	table.clear(partToStructure)
-	table.clear(structuresByModel)
+	table.clear(buildingsById)
+	table.clear(buildingsByModel)
+	table.clear(membersById)
+	table.clear(partToMemberRecord)
 	table.clear(watchedFolders)
-	table.clear(watchedModels)
-	table.clear(hammerZones)
-	table.clear(sledgehammerCooldowns)
+	table.clear(bakedParts)
+	table.clear(pendingPublishes)
+	table.clear(pendingPublishSet)
+	table.clear(sledgeCooldowns)
 	table.clear(explosiveCooldowns)
 
 	local trove = serviceTrove
@@ -1291,7 +1046,6 @@ function DestructionService.Shutdown()
 		serviceTrove = nil
 		trove:Destroy()
 	end
-
 	destructionRemote = nil
 	isStarted = false
 	isInitialized = false
