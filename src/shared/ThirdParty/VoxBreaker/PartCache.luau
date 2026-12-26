@@ -20,7 +20,8 @@
 	
 	Look at the bottom of my thread for an API! https://devforum.roblox.com/t/partcache-for-all-your-quick-part-creation-needs/246641
 --]]
-local table = require(script:WaitForChild("Table"))
+-- BloxWars local fix: Table.luau is a sibling of PartCache.luau under Rojo.
+local table = require(script.Parent:WaitForChild("Table"))
 
 -----------------------------------------------------------
 -------------------- MODULE DEFINITION --------------------

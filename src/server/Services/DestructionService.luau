@@ -1169,18 +1169,27 @@ function DestructionService.ApplyAuthoritativeDamage(
 				elseif toolType == "TankCannon" then Vector3.new(10.0, 10.0, 10.0)
 				else Vector3.new(6.0, 6.0, 6.0)
 			local ok = pcall(function()
-				local voxels = createHitbox(size, CFrame.new(impactPos), Enum.PartType.Ball, 2, 0)
+				local voxels = createHitbox(size, CFrame.new(impactPos), Enum.PartType.Ball, 2, -1)
 				if type(voxels) == "table" then
 					for _, voxel in ipairs(voxels) do
 						if typeof(voxel) == "Instance" and voxel:IsA("BasePart") then
-							voxel.Anchored = false
-							voxel.CanCollide = false
-							voxel.AssemblyLinearVelocity = Vector3.new(
+							local pooledVoxel = voxel
+							pooledVoxel.Anchored = false
+							pooledVoxel.CanCollide = false
+							pooledVoxel.AssemblyLinearVelocity = Vector3.new(
 								(math.random() - 0.5) * 24,
 								math.random() * 14 + 4,
 								(math.random() - 0.5) * 24
 							)
-							game:GetService("Debris"):AddItem(voxel, 1.8)
+							-- Nunca chamar Debris:AddItem em instâncias pertencentes ao pool PartCache do VoxBreaker.
+							task.delay(1.8, function()
+								if pooledVoxel.Parent ~= nil then
+									pooledVoxel.Anchored = true
+									pooledVoxel.Transparency = 1
+									pooledVoxel.CanQuery = false
+									pooledVoxel.CFrame = CFrame.new(0, -10000, 0)
+								end
+							end)
 						end
 					end
 				end
