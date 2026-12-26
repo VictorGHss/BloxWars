@@ -520,6 +520,16 @@ local function blast(
 	gadget: boolean?,
 	sourceType: string?
 )
+	for _, recipient in ipairs(Players:GetPlayers()) do
+		local root = if recipient.Character then recipient.Character:FindFirstChild("HumanoidRootPart") else nil
+		if root and root:IsA("BasePart") and (root.Position - position).Magnitude < 120 then
+			Remotes.GetRemoteEvent("Destruction_Damage"):FireClient(recipient, {
+				Action = "SourceAudio",
+				SourceType = "Explosive",
+				Position = position,
+			})
+		end
+	end
 	if teamName then
 		nearbyPlayers(position, radius, function(target: Player, hum: Humanoid)
 			if target.Team and target.Team.Name ~= teamName and hum.Health > 0 then
@@ -552,24 +562,12 @@ local function blast(
 				)
 			end
 		end
-		if part:GetAttribute("DestructibleChunk") == true and not gadget and sourceType == nil then
-			Destruction.ApplyAuthoritativeDamage(part, damage * 2, "Explosive", player, part.Position)
-		end
 	end
-	if sourceType ~= nil then
-		Destruction.ApplyExplosion(position, radius, damage * 2, player, sourceType)
-	elseif gadget then
-		local applyExplosion = (Destruction :: { [string]: unknown }).ApplyExplosion
-		if type(applyExplosion) == "function" then
-			local apply = applyExplosion :: (Vector3, number, number, Player, string) -> ()
-			apply(position, 7, 180, player, "Explosive")
-		else
-			for _, part in ipairs(workspace:GetPartBoundsInRadius(position, 7, params)) do
-				if part:GetAttribute("DestructibleChunk") == true or part:GetAttribute("StructuralColumn") == true then
-					Destruction.ApplyAuthoritativeDamage(part, 180, "Explosive", player, part.Position)
-				end
-			end
-		end
+	-- One structural query per detonation. The destruction service deduplicates members.
+	if gadget and sourceType == nil then
+		Destruction.ApplyExplosion(position, 7, 180, player, "Explosive")
+	else
+		Destruction.ApplyExplosion(position, radius, damage * 2, player, sourceType or "Explosive")
 	end
 	for part in pairs(deployed) do
 		if

@@ -80,6 +80,8 @@ type VehicleRecord = {
 	RamCooldownUntil: number,
 	RamVelocity: Vector3,
 	RamMotionAt: number,
+	RamContactUntil: number,
+	RamContactActive: boolean,
 	RamSamplePosition: Vector3,
 	RamSampleAt: number,
 	RamDiagnosticAt: number,
@@ -572,6 +574,8 @@ local function spawnVehicle(spawnSpec: SpawnPointSpec)
 		RamCooldownUntil = 0,
 		RamVelocity = Vector3.zero,
 		RamMotionAt = -math.huge,
+		RamContactUntil = 0,
+		RamContactActive = false,
 		RamSamplePosition = chassis.Position,
 		RamSampleAt = os.clock(),
 		RamDiagnosticAt = -math.huge,
@@ -620,7 +624,6 @@ local function destroyVehicle(record: VehicleRecord, attacker: Player?)
 					setPlayerVehicleState(occupantPlayer, "OnFoot", false)
 				end
 			end
-			hum:TakeDamage(60)
 		end
 	end
 
@@ -949,6 +952,19 @@ local function handleCountermeasure(player: Player)
 	end
 end
 
+local function broadcastSourceAudio(position: Vector3, source: string)
+	for _, recipient in ipairs(Players:GetPlayers()) do
+		local root = if recipient.Character then recipient.Character:FindFirstChild("HumanoidRootPart") else nil
+		if root and root:IsA("BasePart") and (root.Position - position).Magnitude < 120 then
+			Remotes.GetRemoteEvent("Destruction_Damage"):FireClient(recipient, {
+				Action = "SourceAudio",
+				SourceType = source,
+				Position = position,
+			})
+		end
+	end
+end
+
 local function applyExplosiveDamageAt(
 	attacker: Player,
 	shooterRecord: VehicleRecord,
@@ -958,6 +974,7 @@ local function applyExplosiveDamageAt(
 	unitDir: Vector3
 )
 	local radius = weaponSpec.ExplosionRadius
+	broadcastSourceAudio(hitPos, "Explosive")
 	-- Protege o atirador e todos os ocupantes atualmente sentados no mesmo veículo contra auto-dano AOE
 	local protectedPlayers: { [Player]: boolean } = { [attacker] = true }
 	for _, desc in ipairs(shooterRecord.Model:GetDescendants()) do
@@ -1145,6 +1162,9 @@ local function stepVehicles(dt: number)
 			record.Model:SetAttribute("Health", math.round(record.Health))
 		end
 
+		if nowLocal >= record.RamContactUntil then
+			record.RamContactActive = false
+		end
 		if record.Config.CanRamDestructibleHouses then
 			local chassis = record.Chassis
 			local elapsed = nowLocal - record.RamSampleAt
@@ -1192,20 +1212,23 @@ local function stepVehicles(dt: number)
 			and destruction ~= nil
 			and destruction.ApplyAuthoritativeDamage ~= nil
 			and nowLocal >= record.RamCooldownUntil
-			and nowLocal - record.RamMotionAt <= 1.2
+			and (
+				nowLocal - record.RamMotionAt <= 1.2 or (record.RamContactActive and nowLocal < record.RamContactUntil)
+			)
 		then
 			record.RamCooldownUntil = nowLocal + 0.15
 			local chassis = record.Chassis
 			local cf = chassis.CFrame
 			local half = chassis.Size * 0.5
+			local contactFound = false
 			local front = cf:PointToWorldSpace(Vector3.new(0, 0, -half.Z))
 			local overlap = OverlapParams.new()
 			overlap.FilterType = Enum.RaycastFilterType.Exclude
 			overlap.FilterDescendantsInstances = { record.Model }
 			overlap.RespectCanCollide = true
 			local candidates = Workspace:GetPartBoundsInBox(
-				cf * CFrame.new(0, 0, -half.Z),
-				Vector3.new(chassis.Size.X, chassis.Size.Y * 0.8, 0.7),
+				cf * CFrame.new(0, 0, -half.Z - 0.7),
+				Vector3.new(chassis.Size.X, chassis.Size.Y * 0.8, 2.1),
 				overlap
 			)
 			local params = RaycastParams.new()
@@ -1231,7 +1254,12 @@ local function stepVehicles(dt: number)
 				end
 				local point = part:GetClosestPointOnSurface(front)
 				local p = cf:PointToObjectSpace(point)
-				if math.abs(p.X) > half.X + 0.1 or math.abs(p.Y) > half.Y or math.abs(p.Z + half.Z) > 0.4 then
+				if
+					math.abs(p.X) > half.X + 0.1
+					or math.abs(p.Y) > half.Y
+					or p.Z + half.Z > 0.4
+					or p.Z + half.Z < (if record.RamContactActive then -0.4 else -1.7)
+				then
 					ramDiagnostic("outside frontal contact", part, point, nil)
 					continue
 				end
@@ -1250,18 +1278,24 @@ local function stepVehicles(dt: number)
 						break
 					end
 				end
-				if destruction.ApplyExplosion ~= nil then
-					destruction.ApplyExplosion(hit.Position, 5.5, 220, driver, "VehicleRam")
-					ramDiagnostic("explosion dispatched; API returns no result", part, hit.Position, nil)
-					record.RamCooldownUntil = nowLocal + 0.35
-					break
+				if driver == nil then
+					continue
 				end
 				local damaged = destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, hit.Position, hit.Normal)
 				ramDiagnostic("direct damage result", part, hit.Position, damaged)
 				if damaged then
-					record.RamCooldownUntil = nowLocal + 0.35
+					contactFound = true
+					if not record.RamContactActive then
+						record.RamContactUntil = nowLocal + 3
+						broadcastSourceAudio(hit.Position, "VehicleImpact")
+					end
+					record.RamContactActive = true
+					record.RamCooldownUntil = nowLocal + 0.85
 					break
 				end
+			end
+			if not contactFound then
+				record.RamContactActive = false
 			end
 		end
 	end
