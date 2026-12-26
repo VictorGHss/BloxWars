@@ -51,6 +51,7 @@ type MemberRecord = {
 	Container: Instance,
 	ChunkParts: { [ChunkKey]: { [string]: BasePart } },
 	Broken: boolean,
+	LastDamageTool: string?,
 }
 
 type BuildingRecord = {
@@ -646,6 +647,7 @@ local function registerStandalonePart(folder: Instance, sourcePart: BasePart)
 			},
 		},
 		Broken = false,
+		LastDamageTool = nil,
 	}
 
 	local building: BuildingRecord = {
@@ -833,11 +835,36 @@ local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxS
 	})
 end
 
+local function isRamToolBlocked(toolType: string?, immuneToRam: boolean): boolean
+	return immuneToRam and (toolType == "Ram" or toolType == "VehicleRam")
+end
+
+-- Vincula política de esmagamento estritamente à ilha (nunca a estado global do prédio).
+local function shouldIslandCrush(
+	hasSubstantialSlab: boolean,
+	totalSolidCells: number,
+	memberTools: { string? }
+): boolean
+	if hasSubstantialSlab then
+		return true
+	end
+	if totalSolidCells < LETHAL_COLLAPSE_MIN_CELLS then
+		return false
+	end
+	for _, tool in ipairs(memberTools) do
+		if tool ~= "Sledgehammer" then
+			return true
+		end
+	end
+	return false
+end
+
 -- P0-01 + P0-02: colapso por ilha física independente (suporta remoção parcial dentro do mesmo membro)
 -- e confirmação de letalidade contra as caixas realmente sólidas da ilha (ignorando buracos).
 local function collapseDisconnectedIsland(building: BuildingRecord, island: Types.DisconnectedIsland)
 	local removedBoxes: { RemovedBoxSnapshot } = {}
 	local solidBoxesForSweep: { { CFrame: CFrame, Size: Vector3 } } = {}
+	local islandMemberTools: { string? } = {}
 	local fullMemberSet: { [MemberId]: boolean } = {}
 	for _, mId in ipairs(island.FullMemberIds) do
 		fullMemberSet[mId] = true
@@ -851,6 +878,7 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 		if rec == nil or rec.Broken then
 			continue
 		end
+		table.insert(islandMemberTools, rec.LastDamageTool)
 		local member = rec.Data
 		if firstColor == nil then
 			firstColor = member.Color
@@ -927,15 +955,17 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 	local boundsCenter = (island.WorldMin + island.WorldMax) * 0.5
 	local boundsSize = island.WorldMax - island.WorldMin + Vector3.new(2, LETHAL_DROP_SWEEP_STUDS, 2)
 
-	-- P0-02: limiar letal aplicado INDIVIDUALMENTE à ilha física, confirmando contra caixas realmente sólidas
-	if island.HasSubstantialSlab or island.TotalSolidCells >= LETHAL_COLLAPSE_MIN_CELLS then
+	-- P0-02: esmagamento decidido por ilha (laje substancial sempre preserva política; marretadas comuns em paredes nunca matam).
+	local allowLethalCrush = shouldIslandCrush(island.HasSubstantialSlab, island.TotalSolidCells, islandMemberTools)
+	if allowLethalCrush then
 		local broadCenter = boundsCenter - Vector3.new(0, LETHAL_DROP_SWEEP_STUDS * 0.5, 0)
 		local broadHitParts = Workspace:GetPartBoundsInBox(CFrame.new(broadCenter), boundsSize)
 		local candidateHumanoids: { [Humanoid]: Model } = {}
 		for _, part in ipairs(broadHitParts) do
 			local model = part:FindFirstAncestorOfClass("Model")
 			local hum = if model then model:FindFirstChildOfClass("Humanoid") else nil
-			if hum and hum.Health > 0 then
+			local hrp = if model then model:FindFirstChild("HumanoidRootPart") else nil
+			if hum and hum.Health > 0 and hrp and hrp:IsA("BasePart") and hrp.Position.Y <= island.WorldMax.Y then
 				candidateHumanoids[hum] = model :: Model
 			end
 		end
@@ -1068,9 +1098,11 @@ function DestructionService.ApplyAuthoritativeDamage(
 	if member.IsFoundation then
 		return false
 	end
-	if toolType == "Ram" and member.ImmuneToRam then
+	if isRamToolBlocked(toolType, member.ImmuneToRam) then
 		return false
 	end
+
+	memberRec.LastDamageTool = toolType
 
 	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
 	local effectiveDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
@@ -1118,7 +1150,7 @@ function DestructionService.ApplyExplosion(
 	radius: number,
 	damage: number,
 	attacker: Player?,
-	_sourceType: string?
+	sourceType: string?
 )
 	local effectiveRadius = math.max(1.0, radius)
 	local overlap = OverlapParams.new()
@@ -1146,7 +1178,11 @@ function DestructionService.ApplyExplosion(
 		if memberRec == nil or memberRec.Broken or touchedMembers[memberRec.Data.MemberId] then
 			continue
 		end
+		if isRamToolBlocked(sourceType, memberRec.Data.ImmuneToRam) then
+			continue
+		end
 		touchedMembers[memberRec.Data.MemberId] = true
+		memberRec.LastDamageTool = sourceType or "Explosion"
 		local localCenter = memberRec.Data.OriginCFrame:PointToObjectSpace(origin)
 		applyCarveToMember(memberRec, {
 			Kind = "Sphere",
@@ -1274,7 +1310,23 @@ function DestructionService.RunSelfTests(): (boolean, string)
 	if not okS then
 		return false, msgS
 	end
-	return true, msgG .. " | " .. msgS
+	-- Regressões BLOX-HOTFIX-B-R1: esmagamento por ilha e imunidade ImmuneToRam
+	if shouldIslandCrush(false, 20, { "Sledgehammer" }) then
+		return false, "Marretada comum em parede não deve acionar esmagamento."
+	end
+	if not shouldIslandCrush(true, 16, { "Sledgehammer" }) then
+		return false, "Colapso real de laje substancial deve preservar esmagamento mesmo com marretada."
+	end
+	if not shouldIslandCrush(false, 16, { "Sledgehammer", "Explosion" }) then
+		return false, "Explosão simultânea com marretada deve manter esmagamento na ilha explodida."
+	end
+	if not isRamToolBlocked("Ram", true) or not isRamToolBlocked("VehicleRam", true) then
+		return false, "Ram e VehicleRam devem respeitar ImmuneToRam = true."
+	end
+	if isRamToolBlocked("Ram", false) or isRamToolBlocked("VehicleRam", false) then
+		return false, "Ram e VehicleRam devem destruir paredes sem ImmuneToRam."
+	end
+	return true, msgG .. " | " .. msgS .. " | CrushPolicy+ImmuneToRam OK"
 end
 
 function DestructionService.Init()
