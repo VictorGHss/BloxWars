@@ -44,7 +44,6 @@ local feedback = ""
 local feedbackUntil = 0
 local anchorFeedback = ""
 local hookActionSeq = 0
-local spawnEpoch = 1
 
 local function showFeedback(message: string)
 	feedback = message
@@ -207,6 +206,7 @@ local function openMenu(respawn: boolean)
 	menuScope = Trove.new() :: Cleanup
 	menuOpen = true
 	heldSlot = nil
+	player:SetAttribute("PlusMenuOpen", false)
 	player:SetAttribute("GadgetMenuOpen", true)
 	player:SetAttribute("CursorUnlocked", true)
 
@@ -583,10 +583,18 @@ function Controller.Start()
 			showFeedback("Sem âncora no alcance")
 		elseif data.kind == "ZipHookRelease" then
 			local reason = if type(data.reason) == "string" then data.reason else ""
-			MovementController.OnZipHookRelease(reason)
+			MovementController.OnZipHookRelease(
+				reason,
+				if type(data.actionSeq) == "number" then data.actionSeq else nil,
+				if type(data.spawnEpoch) == "number" then data.spawnEpoch else nil
+			)
 			if reason == "AnchorDestroyed" then
 				showFeedback("Âncora destruída!")
 			end
+		elseif data.kind == "RailEnded" and type(data.railId) == "string" then
+			MovementController.OnRailEnded(data.railId)
+		elseif data.kind == "EnemyPullEnded" and type(data.pullId) == "string" then
+			MovementController.OnEnemyPullEnded(data.pullId)
 		elseif data.kind == "EnemyPullApplied" then
 			MovementController.OnEnemyPullApplied(data)
 			showFeedback("Puxado por Zip-Hook!")
@@ -615,6 +623,11 @@ function Controller.Start()
 			elseif key == Enum.KeyCode.G then 3
 			else nil
 	end
+	trove:Connect(player:GetAttributeChangedSignal("GadgetMenuOpen"), function()
+		if player:GetAttribute("GadgetMenuOpen") == false and menuOpen then
+			closeMenu()
+		end
+	end)
 	trove:Connect(player:GetAttributeChangedSignal("PlusMenuOpen"), function()
 		if player:GetAttribute("PlusMenuOpen") == true then
 			closeMenu()
@@ -673,17 +686,24 @@ function Controller.Start()
 			if slot == 1 and gadgetId == "ZipHook" then
 				if MovementController.IsHookActive() then
 					MovementController.CancelZipHook()
-					ew("ZipHookRelease", Vector3.zero)
+					local seq, epoch = hookActionSeq, player:GetAttribute("MovementSpawnEpoch")
+					ew("ZipHookRelease", Vector3.zero, { actionSeq = seq, spawnEpoch = epoch })
 					showFeedback("Zip-Hook solto")
 				else
 					local camera = workspace.CurrentCamera
 					if camera then
+						local epoch = player:GetAttribute("MovementSpawnEpoch")
+						if type(epoch) ~= "number" then
+							return
+						end
 						hookActionSeq += 1
 						local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
-						MovementController.RequestZipHook(ray.Origin, ray.Direction, hookActionSeq)
+						if not MovementController.RequestZipHook(ray.Origin, ray.Direction, hookActionSeq, epoch) then
+							return
+						end
 						ew("ZipHookIntent", cameraAim(), {
 							actionSeq = hookActionSeq,
-							spawnEpoch = spawnEpoch,
+							spawnEpoch = epoch,
 							origin = ray.Origin,
 							direction = ray.Direction,
 						})
@@ -735,7 +755,6 @@ function Controller.Start()
 		end
 	end)
 	trove:Connect(player.CharacterAdded, function(char: unknown)
-		spawnEpoch += 1
 		bindCharacter(char :: Model)
 	end)
 	trove:Connect(player.CharacterRemoving, function()
