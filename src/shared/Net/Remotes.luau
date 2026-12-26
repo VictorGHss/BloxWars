@@ -188,7 +188,9 @@ function Remotes.InitServer(): Folder
 	local folder: Folder
 	if existing ~= nil then
 		if not existing:IsA("Folder") then
-			error(string.format("[Remotes] '%s' já existe em ReplicatedStorage mas não é Folder.", REMOTES_FOLDER_NAME))
+			error(
+				string.format("[Remotes] '%s' já existe em ReplicatedStorage mas não é Folder.", REMOTES_FOLDER_NAME)
+			)
 		end
 		folder = existing
 	else

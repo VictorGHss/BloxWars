@@ -80,13 +80,7 @@ local function createPart(
 	return part
 end
 
-local function createGroundMarker(
-	name: string,
-	text: string,
-	position: Vector3,
-	color: Color3,
-	parent: Instance
-): Part
+local function createGroundMarker(name: string, text: string, position: Vector3, color: Color3, parent: Instance): Part
 	local marker = createPart(
 		name,
 		Vector3.new(18, 0.25, 5),
@@ -116,13 +110,7 @@ local function createGroundMarker(
 	return marker
 end
 
-local function createNoBuildZone(
-	name: string,
-	size: Vector3,
-	cframe: CFrame,
-	reason: string,
-	parent: Instance
-): Part
+local function createNoBuildZone(name: string, size: Vector3, cframe: CFrame, reason: string, parent: Instance): Part
 	local zone = Instance.new("Part")
 	zone.Name = name
 	zone.Size = size
@@ -467,11 +455,8 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	building:SetAttribute("TotalStructuralColumns", #columnOffsets)
 	building.Parent = parent
 
-	local entranceCFrame = CFrame.new(
-		position.X,
-		floor1BaseY + floorHeight * 0.5,
-		position.Z + (depth - wallThickness) * 0.5
-	)
+	local entranceCFrame =
+		CFrame.new(position.X, floor1BaseY + floorHeight * 0.5, position.Z + (depth - wallThickness) * 0.5)
 	return building, entranceCFrame
 end
 
@@ -555,13 +540,7 @@ function TestRangeBuilder.Build(options: BuildOptions?): BuildResult
 	markGenerated(spawnLocation)
 	spawnLocation.Parent = testRangeFolder
 
-	createNoBuildZone(
-		"NoBuild_HouseDoorway",
-		Vector3.new(14, 10, 8),
-		houseDoorwayCFrame,
-		"Doorway",
-		noBuildZonesFolder
-	)
+	createNoBuildZone("NoBuild_HouseDoorway", Vector3.new(14, 10, 8), houseDoorwayCFrame, "Doorway", noBuildZonesFolder)
 	createNoBuildZone(
 		"NoBuild_BuildingDoorway",
 		Vector3.new(16, 12, 8),

@@ -47,10 +47,7 @@ type ProfileStoreHandleLike = {
 }
 
 type ProfileStoreModuleLike = {
-	New: (
-		storeName: string,
-		template: PlayerProfile
-	) -> ProfileStoreHandleLike & { Mock: ProfileStoreHandleLike },
+	New: (storeName: string, template: PlayerProfile) -> ProfileStoreHandleLike & { Mock: ProfileStoreHandleLike },
 }
 
 local PROFILE_STORE_NAME = "BloxWars_PlayerProfiles_v1"

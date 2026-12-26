@@ -113,8 +113,7 @@ function DirectionalDamage.CalculateDirectionalHit(
 			rearMult = customMultipliers.Rear
 		else
 			local alpha = math.clamp((dot - REAR_DOT_THRESHOLD) / (1 - REAR_DOT_THRESHOLD), 0, 1)
-			rearMult = DEFAULT_MULTIPLIERS.RearMin
-				+ (DEFAULT_MULTIPLIERS.RearMax - DEFAULT_MULTIPLIERS.RearMin) * alpha
+			rearMult = DEFAULT_MULTIPLIERS.RearMin + (DEFAULT_MULTIPLIERS.RearMax - DEFAULT_MULTIPLIERS.RearMin) * alpha
 		end
 		return makeResult("Rear", rearMult, true, dot)
 	end
