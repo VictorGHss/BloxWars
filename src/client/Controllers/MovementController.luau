@@ -43,7 +43,6 @@ type TroveLike = {
 type PoseJoint = Motor6D | AnimationConstraint
 
 local SYNC_INTERVAL_SECONDS = 1 / 15
-local GROUND_SENSOR_DISTANCE = 3.2
 local CEILING_STAND_DIST = 3.4
 local CEILING_CROUCH_DIST = 1.9
 local CLEARANCE_RAY_DIST = 60
@@ -321,7 +320,6 @@ local function setupCharacter(character: Model)
 	-- Sensor de solo
 	local sensor = trove:Add(Instance.new("ControllerPartSensor"))
 	sensor.Name = "BloxWarsGroundSensor"
-	sensor.SearchDistance = GROUND_SENSOR_DISTANCE
 	sensor.SensorMode = Enum.SensorMode.Floor
 	sensor.Parent = rootPart
 	partSensor = sensor
@@ -338,8 +336,10 @@ local function setupCharacter(character: Model)
 	groundCtrl.AccelerationTime = Tuning.AccelerationTime
 	groundCtrl.DecelerationTime = Tuning.DecelerationTime
 	groundCtrl.MoveSpeedFactor = 1
-	standingGroundOffset = math.max(rootPart.Size.Y / 2 + humanoid.HipHeight, rootPart.Size.Y / 2 + 0.2)
+	standingGroundOffset = humanoid.HipHeight + (rootPart.Size.Y * 0.5)
 	groundCtrl.GroundOffset = standingGroundOffset
+	groundCtrl.BalanceSpeed = 100
+	sensor.SearchDistance = standingGroundOffset + 0.6
 	defaultGroundFriction = groundCtrl.Friction
 	groundCtrl.Parent = manager
 
@@ -1125,9 +1125,9 @@ local function stepSimulation(dt: number)
 	local sliding = motorState.Mode == "Slide" or motorState.Mode == "LandingSlide"
 	manager.ActiveController = if output.UseAirController then airCtrl else groundCtrl
 	groundCtrl.Friction = if sliding then 0 else defaultGroundFriction
-	local postureDrop = if motorState.Posture == "Prone" then 1.5 elseif motorState.Posture == "Crouch" then 0.75 else 0
-	local targetGroundOffset = math.max(rootPart.Size.Y / 2 + 0.2, standingGroundOffset - postureDrop)
-	groundCtrl.GroundOffset += (targetGroundOffset - groundCtrl.GroundOffset) * (1 - math.exp(-dt / 0.1))
+	standingGroundOffset = humanoid.HipHeight + (rootPart.Size.Y * 0.5)
+	groundCtrl.GroundOffset = standingGroundOffset
+	sensor.SearchDistance = standingGroundOffset + 0.6
 	airCtrl.MaintainLinearMomentum = output.MaintainLinearMomentum
 	manager.MovingDirection = output.MovingDirection
 	manager.FacingDirection = if output.FacingDirection.Magnitude > 1e-4
