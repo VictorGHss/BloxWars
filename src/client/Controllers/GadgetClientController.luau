@@ -56,7 +56,7 @@ local function cursorUnlocked(): boolean
 end
 
 local menuScope: Cleanup? = nil
-local SLOT_KEYS = { "Q", "E", "G" }
+local SLOT_KEYS = { "Q", "X", "G" }
 local tactical = { "FragM67", "MedStim", "ThrowingKnife" }
 local extraClass: { [string]: { string } } = { Engineer = { "MBTLAW", "VehicleSupply" } }
 local variants: { [string]: { string } } = {
@@ -375,10 +375,10 @@ local function updatePreview()
 		return
 	end
 	local aim = cameraAim() - root.Position
-	local result = RaycastUtil.ValidateZiplineAnchors(root.Position, aim, 80, 8, 55, { char, part })
+	local result = RaycastUtil.ValidateZiplineAnchors(root.Position, aim, 130, 6, 78, { char, part })
 	anchorFeedback = if result.Valid
 		then "Tirolesa · solte a tecla para instalar"
-		else "Tirolesa · buscando duas ancoragens"
+		else "Tirolesa · " .. (result.Reason or "buscando ancoragens")
 	if result.StartPosition and result.EndPosition then
 		local a, b = result.StartPosition, result.EndPosition
 		part.Size = Vector3.new(0.15, 0.15, math.max(0.1, (b - a).Magnitude))
@@ -496,13 +496,13 @@ local function updateHud()
 					.. tostring(player:GetAttribute("GadgetCharges" .. slot) or 0)
 					.. ")"
 			end
-			info.Text = "  Q "
+			info.Text = "  [Q] "
 				.. slotText(1)
-				.. "  |  E "
+				.. "  |  [X] "
 				.. slotText(2)
-				.. "\n  G "
+				.. "\n  [G] "
 				.. slotText(3)
-				.. "  |  V: spot · Shift+V: ordem · P: trocar gadgets"
+				.. "  |  [E] Interagir · [P] Menu"
 		end
 		local message = if anchorFeedback ~= ""
 			then anchorFeedback
@@ -611,7 +611,7 @@ function Controller.Start()
 	local function slotForKey(key: Enum.KeyCode): number?
 		return if key == Enum.KeyCode.Q
 			then 1
-			elseif key == Enum.KeyCode.E then 2
+			elseif key == Enum.KeyCode.X then 2
 			elseif key == Enum.KeyCode.G then 3
 			else nil
 	end
@@ -690,7 +690,28 @@ function Controller.Start()
 					end
 				end
 			elseif gadgetId == "BidirectionalZipline" then
-				heldSlot = slot
+				local aimedZipline = false
+				local camera = workspace.CurrentCamera
+				if camera then
+					local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+					local ignore: { Instance } = {}
+					if player.Character then
+						table.insert(ignore, player.Character)
+					end
+					if preview then
+						table.insert(ignore, preview)
+					end
+					local hit = workspace:Raycast(ray.Origin, ray.Direction * 14, RaycastUtil.CreateParams(ignore))
+					if hit and CollectionService:HasTag(hit.Instance, "Zipline") then
+						aimedZipline = true
+					end
+				end
+				if aimedZipline then
+					ew("TraverseZipline", cameraAim())
+					showFeedback("Tirolesa engatada")
+				else
+					heldSlot = slot
+				end
 			else
 				activate(slot)
 				if type(gadgetId) == "string" and gadgetId ~= "" then

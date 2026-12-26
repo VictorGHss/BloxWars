@@ -289,16 +289,17 @@ local function buildUI(trove: TroveLike)
 	moveBadge.Parent = gui
 	moveStateBadge = moveBadge
 
-	-- Dicas curtas de controles de movimentação (rodapé central)
+	-- Dicas curtas de controles (rodapé central)
 	local hints = Instance.new("TextLabel")
-	hints.Size = UDim2.fromOffset(560, 18)
-	hints.Position = UDim2.new(0.5, -280, 1, -24)
+	hints.Size = UDim2.fromOffset(720, 18)
+	hints.Position = UDim2.new(0.5, -360, 1, -24)
 	hints.BackgroundTransparency = 1
 	hints.Font = Enum.Font.GothamMedium
 	hints.TextSize = 11
 	hints.TextTransparency = 0.25
 	hints.TextColor3 = Color3.fromRGB(225, 232, 240)
-	hints.Text = "Shift: Correr  |  C/Ctrl: Slide  |  Slide+Shift/Espaço: Cancel  |  Alt: Dolphin Dive"
+	hints.Text =
+		"[Q] Gadget 1  |  [X] Gadget 2  |  [G] Tático  |  [E] Interagir (Veículos/Tirolesa)  |  [F] Sair  |  [P] Menu"
 	hints.Parent = gui
 
 	-- Painel de arma / munição (inferior direita)
@@ -411,25 +412,32 @@ local function stepHUD()
 	end
 
 	if moveStateBadge ~= nil then
-		local moveState = MovementController.GetState()
-		if moveState == "Run" then
-			moveStateBadge.Text = "WALK"
-			moveStateBadge.TextColor3 = Color3.fromRGB(210, 220, 230)
-		elseif moveState == "Sprint" then
-			moveStateBadge.Text = "SPRINT"
-			moveStateBadge.TextColor3 = Color3.fromRGB(120, 225, 155)
-		elseif moveState == "Slide" or moveState == "SlideCancel" then
-			moveStateBadge.Text = "SLIDE"
-			moveStateBadge.TextColor3 = Color3.fromRGB(120, 200, 255)
-		elseif moveState == "DolphinDive" then
-			moveStateBadge.Text = "DIVE"
-			moveStateBadge.TextColor3 = Color3.fromRGB(255, 185, 90)
-		elseif moveState == "Vault" then
-			moveStateBadge.Text = "VAULT"
-			moveStateBadge.TextColor3 = Color3.fromRGB(235, 210, 115)
+		local feedbackText = localPlayer:GetAttribute("MovementFeedback")
+		local feedbackTime = localPlayer:GetAttribute("MovementFeedbackTime")
+		if type(feedbackText) == "string" and type(feedbackTime) == "number" and os.clock() - feedbackTime <= 0.9 then
+			moveStateBadge.Text = feedbackText
+			moveStateBadge.TextColor3 = Color3.fromRGB(255, 230, 110)
 		else
-			moveStateBadge.Text = "IDLE"
-			moveStateBadge.TextColor3 = Color3.fromRGB(175, 185, 198)
+			local moveState = MovementController.GetState()
+			if moveState == "Run" then
+				moveStateBadge.Text = "WALK"
+				moveStateBadge.TextColor3 = Color3.fromRGB(210, 220, 230)
+			elseif moveState == "Sprint" then
+				moveStateBadge.Text = "SPRINT"
+				moveStateBadge.TextColor3 = Color3.fromRGB(120, 225, 155)
+			elseif moveState == "Slide" or moveState == "SlideCancel" then
+				moveStateBadge.Text = "SLIDE"
+				moveStateBadge.TextColor3 = Color3.fromRGB(120, 200, 255)
+			elseif moveState == "DolphinDive" then
+				moveStateBadge.Text = "DIVE"
+				moveStateBadge.TextColor3 = Color3.fromRGB(255, 185, 90)
+			elseif moveState == "Vault" then
+				moveStateBadge.Text = "VAULT"
+				moveStateBadge.TextColor3 = Color3.fromRGB(235, 210, 115)
+			else
+				moveStateBadge.Text = "IDLE"
+				moveStateBadge.TextColor3 = Color3.fromRGB(175, 185, 198)
+			end
 		end
 	end
 
