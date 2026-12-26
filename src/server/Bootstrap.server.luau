@@ -21,8 +21,8 @@ local SERVICE_LOAD_ORDER: { string } = {
 	"ProfileDataService",
 	"MatchModeService",
 	"SquadSpotService",
-	"CombatService",
 	"LoadoutPlusService",
+	"CombatService",
 	"DestructionService",
 	"TerrainDigService",
 	"FortificationService",
@@ -32,6 +32,34 @@ local SERVICE_LOAD_ORDER: { string } = {
 	"ScorestreakService",
 	"ProgressionService",
 }
+
+local function collectOrderedModules(folder: Instance, preferredOrder: { string }): { ModuleScript }
+	local ordered: { ModuleScript } = {}
+	local seen: { [string]: boolean } = {}
+
+	for _, name in ipairs(preferredOrder) do
+		local child = folder:FindFirstChild(name)
+		if child ~= nil and child:IsA("ModuleScript") then
+			table.insert(ordered, child)
+			seen[name] = true
+		end
+	end
+
+	local extras: { ModuleScript } = {}
+	for _, child in ipairs(folder:GetChildren()) do
+		if child:IsA("ModuleScript") and not seen[child.Name] then
+			table.insert(extras, child)
+		end
+	end
+	table.sort(extras, function(a: ModuleScript, b: ModuleScript): boolean
+		return a.Name < b.Name
+	end)
+	for _, extra in ipairs(extras) do
+		table.insert(ordered, extra)
+	end
+
+	return ordered
+end
 
 local function createBootstrapTrove(): TroveLike
 	local packages = ReplicatedStorage:FindFirstChild("Packages")
@@ -85,50 +113,44 @@ local function bootstrapServer()
 	local bootstrapTrove = createBootstrapTrove()
 	local loadedServices: { { Name: string, Module: ServiceModule } } = {}
 
-	-- Fase 1: Require + Init na ordem determinística
-	for _, serviceName in ipairs(SERVICE_LOAD_ORDER) do
-		local moduleScript = servicesFolder:FindFirstChild(serviceName)
-		if moduleScript ~= nil and moduleScript:IsA("ModuleScript") then
-			local okRequire, requireResult = xpcall(function()
-				return require(moduleScript)
-			end, errorHandler)
+	-- Fase 1: Require + Init na ordem determinística (+ descoberta segura de módulos extras)
+	for _, moduleScript in ipairs(collectOrderedModules(servicesFolder, SERVICE_LOAD_ORDER)) do
+		local serviceName = moduleScript.Name
+		local okRequire, requireResult = xpcall(function()
+			return require(moduleScript)
+		end, errorHandler)
 
-			if not okRequire then
-				warn(string.format("[ServerBootstrap] Falha ao carregar '%s':\n%s", serviceName, requireResult))
-			elseif type(requireResult) == "table" then
-				local service = requireResult :: ServiceModule
-				local initOk = true
+		if not okRequire then
+			warn(string.format("[ServerBootstrap] Falha ao carregar '%s':\n%s", serviceName, requireResult))
+		elseif type(requireResult) == "table" then
+			local service = requireResult :: ServiceModule
+			local initOk = true
 
-				if type(service.Init) == "function" then
-					local initFn = service.Init
-					local okInit, initErr = xpcall(function()
-						initFn()
-					end, errorHandler)
-					if not okInit then
-						initOk = false
-						warn(string.format("[ServerBootstrap] Falha em %s.Init():\n%s", serviceName, initErr))
-					end
+			if type(service.Init) == "function" then
+				local initFn = service.Init
+				local okInit, initErr = xpcall(function()
+					initFn()
+				end, errorHandler)
+				if not okInit then
+					initOk = false
+					warn(string.format("[ServerBootstrap] Falha em %s.Init():\n%s", serviceName, initErr))
 				end
+			end
 
-				if initOk then
-					table.insert(loadedServices, { Name = serviceName, Module = service })
-					if type(service.Shutdown) == "function" then
-						local shutdownFn = service.Shutdown
-						bootstrapTrove:Add(function()
-							local okShutdown, shutdownErr = xpcall(function()
-								shutdownFn()
-							end, errorHandler)
-							if not okShutdown then
-								warn(
-									string.format(
-										"[ServerBootstrap] Falha em %s.Shutdown():\n%s",
-										serviceName,
-										shutdownErr
-									)
-								)
-							end
-						end)
-					end
+			if initOk then
+				table.insert(loadedServices, { Name = serviceName, Module = service })
+				if type(service.Shutdown) == "function" then
+					local shutdownFn = service.Shutdown
+					bootstrapTrove:Add(function()
+						local okShutdown, shutdownErr = xpcall(function()
+							shutdownFn()
+						end, errorHandler)
+						if not okShutdown then
+							warn(
+								string.format("[ServerBootstrap] Falha em %s.Shutdown():\n%s", serviceName, shutdownErr)
+							)
+						end
+					end)
 				end
 			end
 		end

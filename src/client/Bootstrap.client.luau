@@ -22,11 +22,40 @@ local CONTROLLER_LOAD_ORDER: { string } = {
 	"CameraRecoilController",
 	"WeaponClientController",
 	"PlusMenuController",
+	"HUDController",
 	"GadgetClientController",
 	"VehicleClientController",
 	"DestructionVFXController",
-	"HUDController",
+	"WorldToolsClientController",
 }
+
+local function collectOrderedModules(folder: Instance, preferredOrder: { string }): { ModuleScript }
+	local ordered: { ModuleScript } = {}
+	local seen: { [string]: boolean } = {}
+
+	for _, name in ipairs(preferredOrder) do
+		local child = folder:FindFirstChild(name)
+		if child ~= nil and child:IsA("ModuleScript") then
+			table.insert(ordered, child)
+			seen[name] = true
+		end
+	end
+
+	local extras: { ModuleScript } = {}
+	for _, child in ipairs(folder:GetChildren()) do
+		if child:IsA("ModuleScript") and not seen[child.Name] then
+			table.insert(extras, child)
+		end
+	end
+	table.sort(extras, function(a: ModuleScript, b: ModuleScript): boolean
+		return a.Name < b.Name
+	end)
+	for _, extra in ipairs(extras) do
+		table.insert(ordered, extra)
+	end
+
+	return ordered
+end
 
 local function createBootstrapTrove(): TroveLike
 	local packages = ReplicatedStorage:FindFirstChild("Packages")
@@ -80,39 +109,37 @@ local function bootstrapClient()
 	local bootstrapTrove = createBootstrapTrove()
 	local loadedControllers: { { Name: string, Module: ControllerModule } } = {}
 
-	-- Fase 1: Require + Init na ordem determinística
-	for _, controllerName in ipairs(CONTROLLER_LOAD_ORDER) do
-		local moduleScript = controllersFolder:FindFirstChild(controllerName)
-		if moduleScript ~= nil and moduleScript:IsA("ModuleScript") then
-			local okRequire, requireResult = xpcall(function()
-				return require(moduleScript)
-			end, errorHandler)
+	-- Fase 1: Require + Init na ordem determinística (+ descoberta segura de módulos extras)
+	for _, moduleScript in ipairs(collectOrderedModules(controllersFolder, CONTROLLER_LOAD_ORDER)) do
+		local controllerName = moduleScript.Name
+		local okRequire, requireResult = xpcall(function()
+			return require(moduleScript)
+		end, errorHandler)
 
-			if not okRequire then
-				warn(string.format("[ClientBootstrap] Falha ao carregar '%s':\n%s", controllerName, requireResult))
-			elseif type(requireResult) == "table" then
-				local controller = requireResult :: ControllerModule
-				local initOk = true
+		if not okRequire then
+			warn(string.format("[ClientBootstrap] Falha ao carregar '%s':\n%s", controllerName, requireResult))
+		elseif type(requireResult) == "table" then
+			local controller = requireResult :: ControllerModule
+			local initOk = true
 
-				if type(controller.Init) == "function" then
-					local initFn = controller.Init
-					local okInit, initErr = xpcall(function()
-						initFn()
-					end, errorHandler)
-					if not okInit then
-						initOk = false
-						warn(string.format("[ClientBootstrap] Falha em %s.Init():\n%s", controllerName, initErr))
-					end
+			if type(controller.Init) == "function" then
+				local initFn = controller.Init
+				local okInit, initErr = xpcall(function()
+					initFn()
+				end, errorHandler)
+				if not okInit then
+					initOk = false
+					warn(string.format("[ClientBootstrap] Falha em %s.Init():\n%s", controllerName, initErr))
 				end
+			end
 
-				if initOk then
-					table.insert(loadedControllers, { Name = controllerName, Module = controller })
-					if type(controller.Destroy) == "function" then
-						local destroyFn = controller.Destroy
-						bootstrapTrove:Add(function()
-							destroyFn()
-						end)
-					end
+			if initOk then
+				table.insert(loadedControllers, { Name = controllerName, Module = controller })
+				if type(controller.Destroy) == "function" then
+					local destroyFn = controller.Destroy
+					bootstrapTrove:Add(function()
+						destroyFn()
+					end)
 				end
 			end
 		end
@@ -131,7 +158,9 @@ local function bootstrapClient()
 		end
 	end
 
-	print(string.format("[ClientBootstrap] Inicialização concluída (%d controller(s) ativo(s)).", #loadedControllers))
+	print(
+		string.format("[ClientBootstrap] Inicialização concluída (%d controller(s) ativo(s)).", #loadedControllers)
+	)
 end
 
 bootstrapClient()
