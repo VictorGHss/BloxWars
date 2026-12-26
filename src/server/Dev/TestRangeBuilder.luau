@@ -46,6 +46,15 @@ local function markGenerated(instance: Instance)
 	instance:SetAttribute(GENERATED_ATTR, true)
 end
 
+local function markVoxel(part: BasePart, role: string)
+	part:SetAttribute("Destructible", true)
+	part:SetAttribute("DestructibleChunk", true)
+	part:SetAttribute("VoxelRole", role)
+	if role == "Slab" then
+		part:SetAttribute("DestructibleSlab", true)
+	end
+end
+
 local function ensureFolder(parent: Instance, name: string): Folder
 	local existing = parent:FindFirstChild(name)
 	if existing ~= nil and existing:IsA("Folder") then
@@ -193,7 +202,7 @@ local function buildDestructibleHouse(position: Vector3, parent: Folder): (Model
 	local width = 24
 	local depth = 24
 	local wallHeight = 12
-	local wallThickness = 1.5
+	local wallThickness = 2
 	local foundationHeight = 1
 	local floorTopY = position.Y + foundationHeight
 	local chunkHeight = wallHeight / 3
@@ -224,7 +233,7 @@ local function buildDestructibleHouse(position: Vector3, parent: Folder): (Model
 			Enum.Material.Brick,
 			wallsFolder
 		)
-		wall:SetAttribute("DestructibleChunk", true)
+		markVoxel(wall, "Wall")
 		wall:SetAttribute("MaxHP", 100)
 		wall:SetAttribute("HP", 100)
 		wall:SetAttribute("StructureType", "House")
@@ -260,18 +269,39 @@ local function buildDestructibleHouse(position: Vector3, parent: Folder): (Model
 		Vector3.new(halfW, wallHeight / 2, 0)
 	)
 
+	local slabs = ensureFolder(house, "Slabs")
 	local roof = createPart(
-		"Roof",
+		"Roof_Slab",
 		Vector3.new(width + 2, 1, depth + 2),
 		CFrame.new(position.X, floorTopY + wallHeight + 0.5, position.Z),
 		Color3.fromRGB(82, 74, 70),
 		Enum.Material.Slate,
-		house
+		slabs
 	)
-	roof:SetAttribute("DestructibleChunk", true)
+	markVoxel(roof, "Slab")
 	roof:SetAttribute("MaxHP", 100)
 	roof:SetAttribute("HP", 100)
 
+	local columns = ensureFolder(house, "Columns")
+	for _, x in ipairs({ -width / 2 + 4, width / 2 - 4 }) do
+		for _, z in ipairs({ -depth / 2 + 4, depth / 2 - 4 }) do
+			local column = createPart(
+				"StructuralColumn",
+				Vector3.new(4, wallHeight, 4),
+				CFrame.new(position.X + x, floorTopY + wallHeight / 2, position.Z + z),
+				Color3.fromRGB(115, 118, 122),
+				Enum.Material.Concrete,
+				columns
+			)
+			CollectionService:AddTag(column, "StructuralColumn")
+			markVoxel(column, "Pillar")
+			column:SetAttribute("ImmuneToRam", true)
+			column:SetAttribute("IsStructuralColumn", true)
+			column:SetAttribute("MaxHP", 500)
+			column:SetAttribute("HP", 500)
+		end
+	end
+	house:SetAttribute("TotalStructuralColumns", 4)
 	house.Parent = parent
 
 	local doorwayCFrame = CFrame.new(position.X, floorTopY + chunkHeight, position.Z + halfD)
@@ -289,8 +319,8 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	local width = 36
 	local depth = 24
 	local floorHeight = 12
-	local slabThickness = 1.5
-	local wallThickness = 1.5
+	local slabThickness = 1
+	local wallThickness = 2
 	local foundationHeight = 1
 	local floors = 2
 
@@ -312,15 +342,16 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	foundation:SetAttribute("Destructible", false)
 	building.PrimaryPart = foundation
 
+	local slabs = ensureFolder(building, "Slabs")
 	local floor2Slab = createPart(
 		"Floor_02_Slab",
 		Vector3.new(width, slabThickness, depth),
 		CFrame.new(position.X, floor2SlabY, position.Z),
 		Color3.fromRGB(128, 132, 138),
 		Enum.Material.Concrete,
-		building
+		slabs
 	)
-	floor2Slab:SetAttribute("DestructibleChunk", true)
+	markVoxel(floor2Slab, "Slab")
 	floor2Slab:SetAttribute("MaxHP", 150)
 	floor2Slab:SetAttribute("HP", 150)
 	floor2Slab:SetAttribute("StructureType", "BuildingWall")
@@ -331,9 +362,9 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		CFrame.new(position.X, roofY, position.Z),
 		Color3.fromRGB(92, 96, 102),
 		Enum.Material.Concrete,
-		building
+		slabs
 	)
-	roofSlab:SetAttribute("DestructibleChunk", true)
+	markVoxel(roofSlab, "Slab")
 	roofSlab:SetAttribute("MaxHP", 150)
 	roofSlab:SetAttribute("HP", 150)
 	roofSlab:SetAttribute("StructureType", "BuildingWall")
@@ -359,7 +390,7 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 				Enum.Material.Concrete,
 				wallsFolder
 			)
-			wall:SetAttribute("DestructibleChunk", true)
+			markVoxel(wall, "Wall")
 			wall:SetAttribute("MaxHP", 150)
 			wall:SetAttribute("HP", 150)
 			wall:SetAttribute("StructureType", "BuildingWall")
@@ -403,14 +434,14 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	addFloorWalls(1, floor1BaseY)
 	addFloorWalls(2, floor2BaseY)
 
-	local colHalfW = width * 0.5 - 1.5
-	local colHalfD = depth * 0.5 - 1.5
+	local colHalfW = width * 0.5 - 4
+	local colHalfD = depth * 0.5 - 4
 	local columnOffsets = {
 		{ Name = "Column_FL", X = -colHalfW, Z = colHalfD },
 		{ Name = "Column_FR", X = colHalfW, Z = colHalfD },
 		{ Name = "Column_BL", X = -colHalfW, Z = -colHalfD },
 		{ Name = "Column_BR", X = colHalfW, Z = -colHalfD },
-		{ Name = "Column_MidFront", X = 0, Z = colHalfD },
+		{ Name = "Column_MidFront", X = -width / 4, Z = colHalfD },
 		{ Name = "Column_MidBack", X = 0, Z = -colHalfD },
 	}
 
@@ -418,13 +449,14 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	for _, info in ipairs(columnOffsets) do
 		local column = createPart(
 			info.Name,
-			Vector3.new(2.5, totalColumnHeight, 2.5),
+			Vector3.new(4, totalColumnHeight, 4),
 			CFrame.new(position.X + info.X, columnCenterY, position.Z + info.Z),
 			Color3.fromRGB(84, 88, 94),
 			Enum.Material.Metal,
 			columnsFolder
 		)
 		CollectionService:AddTag(column, "StructuralColumn")
+		markVoxel(column, "Pillar")
 		column:SetAttribute("ImmuneToRam", true)
 		column:SetAttribute("MaxHP", 500)
 		column:SetAttribute("HP", 500)
@@ -437,6 +469,23 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	local entranceCFrame =
 		CFrame.new(position.X, floor1BaseY + floorHeight * 0.5, position.Z + (depth - wallThickness) * 0.5)
 	return building, entranceCFrame
+end
+
+local function buildTraversalCourse(origin: Vector3, parent: Folder)
+	local course = ensureFolder(parent, "TraversalCourse")
+	markGenerated(course)
+	local color = Color3.fromRGB(77, 116, 139)
+	local accent = Color3.fromRGB(230, 173, 65)
+	local function obstacle(name: string, size: Vector3, frame: CFrame, tint: Color3)
+		local part = createPart(name, size, frame, tint, Enum.Material.Concrete, course)
+		part:SetAttribute("Destructible", false)
+	end
+	obstacle("Slingshot_Wingsuit_Tower", Vector3.new(8, 40, 8), CFrame.new(origin + Vector3.new(0, 20, -72)), color)
+	obstacle("WallBounce_Wall", Vector3.new(2, 16, 24), CFrame.new(origin + Vector3.new(0, 8, -36)), color)
+	obstacle("Mantle_Superglide_Ledge", Vector3.new(2, 5, 12), CFrame.new(origin + Vector3.new(0, 2.5, 54)), accent)
+	local angle = math.rad(15)
+	local rampCenter = origin + Vector3.new(0, 24 * math.sin(angle) + 0.5 * math.cos(angle), 8)
+	obstacle("MomentumSlide_Ramp", Vector3.new(8, 1, 48), CFrame.new(rampCenter) * CFrame.Angles(angle, 0, 0), accent)
 end
 
 function TestRangeBuilder.Clear(clearTerrain: boolean?)
@@ -501,6 +550,8 @@ function TestRangeBuilder.Build(options: BuildOptions?): BuildResult
 	local leftEdgeX = origin.X - (TOTAL_TERRAIN_WIDTH * 0.5)
 	local grassCenterX = leftEdgeX + (GRASS_WIDTH * 0.5)
 	local asphaltCenterX = leftEdgeX + GRASS_WIDTH + SAND_WIDTH + (ASPHALT_WIDTH * 0.5)
+
+	buildTraversalCourse(Vector3.new(grassCenterX - 52, origin.Y, origin.Z), testRangeFolder)
 
 	local housePosition = Vector3.new(grassCenterX - 28, origin.Y, origin.Z - 18)
 	local house, houseDoorwayCFrame = buildDestructibleHouse(housePosition, housesFolder)
