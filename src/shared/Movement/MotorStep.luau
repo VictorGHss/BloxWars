@@ -102,7 +102,7 @@ function MotorStep.Step(
 		targetHorizVel = input.MoveWorldDir * moveSpeed
 		movingDir = input.MoveWorldDir
 		facingDir = state.LastYawForward
-	elseif mode == "Air" or mode == "WallBounce" or mode == "Superglide" or mode == "HookFlight" then
+	elseif mode == "Air" or mode == "WallBounce" or mode == "Superglide" or mode == "HookPending" then
 		useAirController = true
 		maintainLinearMomentum = true
 		moveSpeed = Tuning.WalkSpeed * math.max(input.SpeedModifier, 0)
@@ -122,7 +122,7 @@ function MotorStep.Step(
 			state.Posture = if input.CrouchHeld or sensors.CeilingBlockedStand then "Crouch" else "Stand"
 		end
 	elseif mode == "LandingSlide" then
-		local slideVel, finished = TraversalPhysics.StepLandingSlide(state, input, dt)
+		local slideVel, finished = TraversalPhysics.StepLandingSlide(state, input, dt, sensors.GroundVelocity)
 		targetHorizVel = slideVel
 		movingDir = state.LandingSlideDir
 		facingDir = state.LandingSlideDir
@@ -153,7 +153,7 @@ function MotorStep.Step(
 		moveSpeed = Tuning.ProneSpeed * math.max(input.SpeedModifier, 0)
 		targetHorizVel = input.MoveWorldDir * moveSpeed
 		movingDir = input.MoveWorldDir
-		facingDir = if state.IsSupine then -state.ProneBodyForward else state.ProneBodyForward
+		facingDir = state.ProneBodyForward
 	elseif mode == "Mantle" then
 		useAirController = true
 		disableControllerMoveForce = true
@@ -168,31 +168,11 @@ function MotorStep.Step(
 		useAirController = true
 		disableControllerMoveForce = true
 		maintainLinearMomentum = true
-		gravityScale = 0
-		local accel, shouldRelease, releaseReason =
+		gravityScale = GrapplePhysics.GetGravityScale(state.Hook, sensors.Position)
+		local accel, shouldRelease, _releaseReason =
 			GrapplePhysics.StepGrapple(state.Hook, input, sensors.Position, sensors.Velocity, dt)
 		if shouldRelease then
-			local anchorPos = state.Hook.AnchorPosition
-			local initDir = state.Hook.InitialHorizDir
-			state.Hook.Active = false
-			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
-			state.Mode = if sensors.Grounded then "Ground" else "Air"
-			state.ModeElapsed = 0
-			table.insert(events, "HookReleased")
-			if releaseReason == "LedgeHop" then
-				local toAnchorHoriz = Vector3.new(anchorPos.X - sensors.Position.X, 0, anchorPos.Z - sensors.Position.Z)
-				local fwd = if toAnchorHoriz.Magnitude > 1e-4
-					then toAnchorHoriz.Unit
-					elseif initDir.Magnitude > 1e-4 then Vector3.new(initDir.X, 0, initDir.Z).Unit
-					else state.LastYawForward
-				local curHoriz = Vector3.new(sensors.Velocity.X, 0, sensors.Velocity.Z)
-				local fwdSpeed = math.max(curHoriz:Dot(fwd), Tuning.HookLedgeHopForwardSpeed)
-				local perpHoriz = curHoriz - fwd * curHoriz:Dot(fwd)
-				local targetVel = fwd * fwdSpeed
-					+ perpHoriz
-					+ Vector3.new(0, math.max(sensors.Velocity.Y, Tuning.HookLedgeHopUpSpeed), 0)
-				impulse = addImpulse(impulse, targetVel - sensors.Velocity)
-			end
+			StateReducer.ReleaseHook(state, sensors.Grounded, events)
 		else
 			force = accel * mass
 		end
@@ -226,11 +206,16 @@ function MotorStep.Step(
 	end
 
 	-- EnemyPull: soma impulso controlado sem apagar mira/defesa
+	if state.EnemyPull.Active and (state.Mode == "Rail" or state.Mode == "Mantle" or state.Mode == "Wingsuit") then
+		state.EnemyPull.Active = false
+		table.insert(events, "EnemyPullEnded")
+	end
 	if state.EnemyPull.Active then
 		local pullDelta, shouldStop =
 			GrapplePhysics.StepEnemyPull(state.EnemyPull, sensors.Position, sensors.Velocity, dt)
 		if shouldStop then
 			state.EnemyPull.Active = false
+			table.insert(events, "EnemyPullEnded")
 		elseif pullDelta.Magnitude > 1e-4 then
 			impulse = addImpulse(impulse, pullDelta)
 		end

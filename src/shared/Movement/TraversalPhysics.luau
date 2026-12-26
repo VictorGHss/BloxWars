@@ -44,7 +44,7 @@ function TraversalPhysics.CanStartLandingSlide(
 	input: Types.InputCommand,
 	sensors: Types.SensorSnapshot
 ): (boolean, Vector3, number)
-	if state.SimTime > state.LandingSlideAuthUntil then
+	if state.LandingSlideAuthUntil <= 0 or state.SimTime > state.LandingSlideAuthUntil then
 		return false, Vector3.zero, 0
 	end
 
@@ -57,7 +57,8 @@ function TraversalPhysics.CanStartLandingSlide(
 	end
 
 	local groundNormal = if sensors.GroundNormal.Magnitude > 1e-4 then sensors.GroundNormal.Unit else Vector3.yAxis
-	local vPlano = sensors.Velocity - groundNormal * sensors.Velocity:Dot(groundNormal)
+	local relativeVelocity = sensors.Velocity - sensors.GroundVelocity
+	local vPlano = relativeVelocity - groundNormal * relativeVelocity:Dot(groundNormal)
 	local planeSpeed = vPlano.Magnitude
 	if planeSpeed < Tuning.LandingSlideMinSpeed then
 		return false, Vector3.zero, 0
@@ -70,7 +71,8 @@ end
 function TraversalPhysics.StepLandingSlide(
 	state: Types.MotorState,
 	input: Types.InputCommand,
-	dt: number
+	dt: number,
+	groundVelocity: Vector3
 ): (Vector3, boolean)
 	state.LandingSlideSpeed = math.max(0, state.LandingSlideSpeed - Tuning.LandingSlideDecel * dt)
 	state.LandingSlideDir =
@@ -78,7 +80,7 @@ function TraversalPhysics.StepLandingSlide(
 
 	local finished = state.ModeElapsed >= Tuning.LandingSlideMaxDuration
 		or state.LandingSlideSpeed < Tuning.LandingSlideEndSpeed
-	return state.LandingSlideDir * state.LandingSlideSpeed, finished
+	return state.LandingSlideDir * state.LandingSlideSpeed + groundVelocity, finished
 end
 
 function TraversalPhysics.StepNormalSlide(
@@ -125,7 +127,11 @@ function TraversalPhysics.TryWallBounce(
 		return false, nil
 	end
 
-	if sensors.WallContact.PartId ~= nil and sensors.WallContact.PartId == state.LastWallPartId then
+	if
+		state.WallContactActive
+		and sensors.WallContact.PartId ~= nil
+		and sensors.WallContact.PartId == state.LastWallPartId
+	then
 		return false, nil
 	end
 
@@ -166,8 +172,12 @@ function TraversalPhysics.TryWallBounce(
 	return true, Vector3.new(outHoriz.X, Tuning.WallBounceUpSpeed, outHoriz.Z)
 end
 
-function TraversalPhysics.TrySuperglide(state: Types.MotorState, input: Types.InputCommand): (boolean, Vector3?)
-	if state.Mode ~= "Mantle" or not state.Mantle.Active then
+function TraversalPhysics.TrySuperglide(
+	state: Types.MotorState,
+	input: Types.InputCommand,
+	sensors: Types.SensorSnapshot
+): (boolean, Vector3?)
+	if state.Mode ~= "Mantle" or not state.Mantle.Active or not sensors.MantleStillValid then
 		return false, nil
 	end
 
