@@ -7,6 +7,7 @@ local ContextActionService = game:GetService("ContextActionService")
 local RunService = game:GetService("RunService")
 local Debris = game:GetService("Debris")
 local CollectionService = game:GetService("CollectionService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Remotes = require(Shared:WaitForChild("Net"):WaitForChild("Remotes"))
@@ -48,6 +49,43 @@ local hookActionSeq = 0
 local function showFeedback(message: string)
 	feedback = message
 	feedbackUntil = os.clock() + 2
+end
+
+local visibleVehiclePrompts: { [ProximityPrompt]: boolean } = {}
+
+local function aimedCable(): Vector3?
+	local camera = workspace.CurrentCamera
+	local character = player.Character
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	if not camera or not root or not root:IsA("BasePart") then
+		return nil
+	end
+	local center = camera.ViewportSize * 0.5
+	local best: Vector3? = nil
+	local bestDistance = 30
+	for _, instance in ipairs(CollectionService:GetTagged("Zipline")) do
+		if not instance:IsA("BasePart") or instance:GetAttribute("RailId") == nil then
+			continue
+		end
+		local half = instance.Size.Z * 0.5
+		local a = instance.CFrame:PointToWorldSpace(Vector3.new(0, 0, -half))
+		local b = instance.CFrame:PointToWorldSpace(Vector3.new(0, 0, half))
+		local sa, va = camera:WorldToViewportPoint(a)
+		local sb, vb = camera:WorldToViewportPoint(b)
+		if not va and not vb then
+			continue
+		end
+		local start = Vector2.new(sa.X, sa.Y)
+		local span = Vector2.new(sb.X, sb.Y) - start
+		local t = if span:Dot(span) > 0.01 then math.clamp((center - start):Dot(span) / span:Dot(span), 0, 1) else 0
+		local point = a:Lerp(b, t)
+		local distance = (start + span * t - center).Magnitude
+		if distance < bestDistance and (point - root.Position).Magnitude <= 14 then
+			bestDistance = distance
+			best = point
+		end
+	end
+	return best
 end
 
 local function cursorUnlocked(): boolean
@@ -643,6 +681,15 @@ function Controller.Start()
 		heldSlot = nil
 		closeMenu()
 	end)
+	trove:Connect(ProximityPromptService.PromptShown, function(promptObj: unknown)
+		local prompt = promptObj :: ProximityPrompt
+		if prompt.Name == "VehicleEnterPrompt" then
+			visibleVehiclePrompts[prompt] = true
+		end
+	end)
+	trove:Connect(ProximityPromptService.PromptHidden, function(promptObj: unknown)
+		visibleVehiclePrompts[promptObj :: ProximityPrompt] = nil
+	end)
 	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processed: unknown)
 		local input = inputObj :: InputObject
 		local key = input.KeyCode
@@ -654,6 +701,20 @@ function Controller.Start()
 				stopDrone()
 			end
 			return
+		end
+		if
+			key == Enum.KeyCode.E
+			and not drone
+			and not cursorUnlocked()
+			and player:GetAttribute("InVehicleControl") ~= true
+			and not UserInputService:GetFocusedTextBox()
+			and next(visibleVehiclePrompts) == nil
+		then
+			local point = aimedCable()
+			if point then
+				ew("TraverseZipline", point)
+				return
+			end
 		end
 		if processed == true or UserInputService:GetFocusedTextBox() then
 			return
@@ -676,25 +737,6 @@ function Controller.Start()
 			return
 		end
 		if cursorUnlocked() or player:GetAttribute("InVehicleControl") == true then
-			return
-		end
-		if key == Enum.KeyCode.E then
-			local camera = workspace.CurrentCamera
-			if camera then
-				local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
-				local ignore: { Instance } = {}
-				if player.Character then
-					table.insert(ignore, player.Character)
-				end
-				if preview then
-					table.insert(ignore, preview)
-				end
-				local hit = workspace:Raycast(ray.Origin, ray.Direction * 14, RaycastUtil.CreateParams(ignore))
-				-- Pins already have an E proximity prompt.
-				if hit and hit.Instance.Name == "Zipline" and CollectionService:HasTag(hit.Instance, "Zipline") then
-					ew("TraverseZipline", hit.Position)
-				end
-			end
 			return
 		end
 		local slot = slotForKey(key)
