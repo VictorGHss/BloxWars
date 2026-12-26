@@ -168,14 +168,31 @@ function MotorStep.Step(
 		useAirController = true
 		disableControllerMoveForce = true
 		maintainLinearMomentum = true
-		local accel, shouldRelease, _releaseReason =
+		gravityScale = 0
+		local accel, shouldRelease, releaseReason =
 			GrapplePhysics.StepGrapple(state.Hook, input, sensors.Position, sensors.Velocity, dt)
 		if shouldRelease then
+			local anchorPos = state.Hook.AnchorPosition
+			local initDir = state.Hook.InitialHorizDir
 			state.Hook.Active = false
 			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
 			state.Mode = if sensors.Grounded then "Ground" else "Air"
 			state.ModeElapsed = 0
 			table.insert(events, "HookReleased")
+			if releaseReason == "LedgeHop" then
+				local toAnchorHoriz = Vector3.new(anchorPos.X - sensors.Position.X, 0, anchorPos.Z - sensors.Position.Z)
+				local fwd = if toAnchorHoriz.Magnitude > 1e-4
+					then toAnchorHoriz.Unit
+					elseif initDir.Magnitude > 1e-4 then Vector3.new(initDir.X, 0, initDir.Z).Unit
+					else state.LastYawForward
+				local curHoriz = Vector3.new(sensors.Velocity.X, 0, sensors.Velocity.Z)
+				local fwdSpeed = math.max(curHoriz:Dot(fwd), Tuning.HookLedgeHopForwardSpeed)
+				local perpHoriz = curHoriz - fwd * curHoriz:Dot(fwd)
+				local targetVel = fwd * fwdSpeed
+					+ perpHoriz
+					+ Vector3.new(0, math.max(sensors.Velocity.Y, Tuning.HookLedgeHopUpSpeed), 0)
+				impulse = addImpulse(impulse, targetVel - sensors.Velocity)
+			end
 		else
 			force = accel * mass
 		end

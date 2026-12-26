@@ -47,7 +47,7 @@ local GROUND_SENSOR_DISTANCE = 3.2
 local CEILING_STAND_DIST = 3.4
 local CEILING_CROUCH_DIST = 1.9
 local CLEARANCE_RAY_DIST = 60
-local WALL_RAY_DIST = 2.6
+local WALL_RAY_DIST = 3.5
 local MANTLE_FRONT_DIST = 3.0
 local MANTLE_TOP_CLEAR_Y = 3.6
 local MANTLE_MIN_HEIGHT = 0.4
@@ -432,7 +432,16 @@ local function collectSensors(
 		Position = Vector3.zero,
 	}
 	if not grounded then
-		local probeDirs = { camForward, camRight, -camRight, -camForward }
+		local probeDirs = {
+			camForward,
+			camRight,
+			-camRight,
+			-camForward,
+			(camForward + camRight).Unit,
+			(camForward - camRight).Unit,
+			(-camForward + camRight).Unit,
+			(-camForward - camRight).Unit,
+		}
 		local bestDist = math.huge
 		for _, dir in ipairs(probeDirs) do
 			local wallHit = workspace:Raycast(position, dir * WALL_RAY_DIST, params)
@@ -798,6 +807,7 @@ local function stepSimulation(dt: number)
 	if localPlayer:GetAttribute("InVehicleControl") == true or humanoid.SeatPart ~= nil then
 		manager.ActiveController = nil
 		vForce.Force = Vector3.zero
+		humanoid.EvaluateStateMachine = true
 		restoreFlight()
 		if motorState.Hook.Active or motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
 			motorState.Hook.Active = false
@@ -817,6 +827,7 @@ local function stepSimulation(dt: number)
 		return
 	elseif vehicleSuspended then
 		vehicleSuspended = false
+		humanoid.EvaluateStateMachine = false
 		manager.ActiveController = groundCtrl
 	end
 
@@ -840,6 +851,9 @@ local function stepSimulation(dt: number)
 	for _, ev in ipairs(output.Events) do
 		if ev == "DiveLanded" then
 			diveImpactPending = true
+		elseif ev == "WallBounced" then
+			localPlayer:SetAttribute("MovementFeedback", "WALL BOUNCE")
+			localPlayer:SetAttribute("MovementFeedbackTime", os.clock())
 		elseif ev == "HookReleased" then
 			hideHookVisuals()
 			if ewRemote ~= nil then

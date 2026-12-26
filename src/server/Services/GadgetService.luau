@@ -684,15 +684,49 @@ local function projectile(player: Player, position: Vector3, kind: string)
 	end)
 end
 
+local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector3, toPos: Vector3)
+	local cable = cables[part]
+	local _, hum, root = characterParts(player)
+	if
+		not cable
+		or not hum
+		or not root
+		or hum.Health <= 0
+		or player:GetAttribute("InVehicleControl") == true
+		or hum.SeatPart ~= nil
+	then
+		return
+	end
+	local sameTeam = player.Team ~= nil and cable.Owner.Team ~= nil and player.Team == cable.Owner.Team
+	if
+		player ~= cable.Owner
+		and classOf(player) ~= "Recon"
+		and not Squad.SameSquad(player, cable.Owner)
+		and not sameTeam
+	then
+		return
+	end
+	local railId = tostring(part:GetAttribute("EntityId") or part:GetFullName())
+	Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
+		kind = "ZiplineCommit",
+		startPos = fromPos,
+		endPos = toPos,
+		railId = railId,
+	})
+end
+
 local function makeCable(player: Player, start: Vector3, finish: Vector3, a: BasePart, b: BasePart): boolean
-	local count = 0
-	for _, cable in pairs(cables) do
+	local owned: { BasePart } = {}
+	for cablePart, cable in pairs(cables) do
 		if cable.Owner == player then
-			count += 1
+			table.insert(owned, cablePart)
 		end
 	end
-	if count >= 2 then
-		return false
+	if #owned >= 2 then
+		local oldest = owned[1]
+		if oldest.Parent then
+			oldest:Destroy()
+		end
 	end
 	local length = (finish - start).Magnitude
 	if length < 1 then
@@ -710,14 +744,57 @@ local function makeCable(player: Player, start: Vector3, finish: Vector3, a: Bas
 	local beam = Instance.new("Beam")
 	beam.Attachment0 = attachmentA
 	beam.Attachment1 = attachmentB
-	beam.Width0 = 0.12
-	beam.Width1 = 0.12
+	beam.Width0 = 0.16
+	beam.Width1 = 0.16
+	beam.Color = ColorSequence.new(Color3.fromRGB(235, 200, 75))
 	beam.FaceCamera = true
 	beam.Parent = part
+
+	local function makePin(name: string, pos: Vector3): (BasePart, ProximityPrompt)
+		local pin = Instance.new("Part")
+		pin.Name = name
+		pin.Size = Vector3.new(0.8, 1.4, 0.8)
+		pin.Color = Color3.fromRGB(235, 190, 55)
+		pin.Material = Enum.Material.Metal
+		pin.Anchored = true
+		pin.CanCollide = false
+		pin.CanQuery = true
+		pin.CanTouch = false
+		pin.Position = pos
+		pin:SetAttribute("ZiplineCable", part.Name)
+		pin.Parent = part
+		CollectionService:AddTag(pin, "Zipline")
+
+		local prompt = Instance.new("ProximityPrompt")
+		prompt.ActionText = "Usar Tirolesa"
+		prompt.ObjectText = "Tirolesa [E]"
+		prompt.KeyboardKeyCode = Enum.KeyCode.E
+		prompt.HoldDuration = 0
+		prompt.RequiresLineOfSight = false
+		prompt.MaxActivationDistance = 10
+		prompt.Parent = pin
+		return pin, prompt
+	end
+
+	local pinStart, promptStart = makePin("PinStart", start)
+	local pinEnd, promptEnd = makePin("PinEnd", finish)
+
 	CollectionService:AddTag(part, "Zipline")
 	local child = Trove.new() :: Cleanup
 	cables[part] = { Part = part, Start = a, Finish = b, Owner = player, Health = 100, Scope = child }
 	child:Add(part)
+	child:Add(pinStart)
+	child:Add(pinEnd)
+	child:Connect(promptStart.Triggered, function(triggerPlayer: unknown)
+		if typeof(triggerPlayer) == "Instance" and triggerPlayer:IsA("Player") then
+			traverseEndpoints(triggerPlayer, part, start, finish)
+		end
+	end)
+	child:Connect(promptEnd.Triggered, function(triggerPlayer: unknown)
+		if typeof(triggerPlayer) == "Instance" and triggerPlayer:IsA("Player") then
+			traverseEndpoints(triggerPlayer, part, finish, start)
+		end
+	end)
 	child:Connect(part.Destroying, function()
 		cables[part] = nil
 		task.defer(function()
@@ -759,7 +836,11 @@ local function computeZiplineSpan(part: BasePart, refPos: Vector3): (Vector3, Ve
 end
 
 local function traverse(player: Player, part: BasePart)
-	local cable = cables[part]
+	local targetCable = part
+	if not cables[targetCable] and targetCable.Parent and targetCable.Parent:IsA("BasePart") then
+		targetCable = targetCable.Parent
+	end
+	local cable = cables[targetCable]
 	local _, hum, root = characterParts(player)
 	if
 		not cable
@@ -771,20 +852,20 @@ local function traverse(player: Player, part: BasePart)
 	then
 		return
 	end
-	if classOf(player) ~= "Recon" and not Squad.SameSquad(player, cable.Owner) then
+	local sameTeam = player.Team ~= nil and cable.Owner.Team ~= nil and player.Team == cable.Owner.Team
+	if
+		player ~= cable.Owner
+		and classOf(player) ~= "Recon"
+		and not Squad.SameSquad(player, cable.Owner)
+		and not sameTeam
+	then
 		return
 	end
-	local closest, destination = computeZiplineSpan(part, root.Position)
-	if (root.Position - closest).Magnitude > 12 then
+	local closest, destination = computeZiplineSpan(targetCable, root.Position)
+	if (root.Position - closest).Magnitude > 14 then
 		return
 	end
-	local railId = tostring(part:GetAttribute("EntityId") or part:GetFullName())
-	Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
-		kind = "ZiplineCommit",
-		startPos = closest,
-		endPos = destination,
-		railId = railId,
-	})
+	traverseEndpoints(player, targetCable, closest, destination)
 end
 
 local function resolveZipHook(player: Player, state: Loadout, position: Vector3, raw: { [string]: unknown }?)
@@ -1103,7 +1184,7 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 		return
 	elseif id == "BidirectionalZipline" then
 		local validation =
-			RaycastUtil.ValidateZiplineAnchors(root.Position, position - root.Position, 80, 8, 55, { char, instances })
+			RaycastUtil.ValidateZiplineAnchors(root.Position, position - root.Position, 130, 6, 78, { char, instances })
 		if
 			not validation.Valid
 			or not validation.StartPosition
@@ -1111,7 +1192,7 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 			or not validation.StartInstance
 			or not validation.EndInstance
 		then
-			feedback(player, "Tirolesa: faltam ancoragens válidas")
+			feedback(player, "Tirolesa: " .. (validation.Reason or "ancoragem invalida"))
 			return
 		end
 		if
@@ -1459,9 +1540,26 @@ local function handle(player: Player, raw: { [string]: unknown })
 		clearHookAnchor(player)
 		return
 	elseif action == "TraverseZipline" then
-		local hit = hitAt(player, pos, 12)
-		if hit and hit.Instance:IsA("BasePart") then
+		local hit = hitAt(player, pos, 14)
+		if hit and hit.Instance:IsA("BasePart") and CollectionService:HasTag(hit.Instance, "Zipline") then
 			traverse(player, hit.Instance)
+		else
+			local _, _, root = characterParts(player)
+			if root then
+				local bestCable: BasePart? = nil
+				local bestDist = 14
+				for cablePart in pairs(cables) do
+					local closest = computeZiplineSpan(cablePart, root.Position)
+					local d = (root.Position - closest).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestCable = cablePart
+					end
+				end
+				if bestCable then
+					traverse(player, bestCable)
+				end
+			end
 		end
 		return
 	elseif action == "DroneMove" then

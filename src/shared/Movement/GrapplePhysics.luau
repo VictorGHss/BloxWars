@@ -27,6 +27,9 @@ function GrapplePhysics.StepGrapple(
 
 	local r = hook.AnchorPosition - position
 	local d = r.Magnitude
+	if d <= Tuning.HookLedgeHopDistance and hook.AnchorPosition.Y > position.Y - 1.5 then
+		return Vector3.zero, true, "LedgeHop"
+	end
 	if d <= Tuning.HookMinLength or d < 1e-4 then
 		return Vector3.zero, true, "ReachedAnchor"
 	end
@@ -58,8 +61,9 @@ function GrapplePhysics.StepGrapple(
 		latAccel = w * (addSpeed / math.max(dt, 1e-4))
 	end
 
+	-- Apenas solta em SlingshotPass para cabos horizontais; nunca durante rapel vertical
 	local initHoriz = Vector3.new(hook.InitialHorizDir.X, 0, hook.InitialHorizDir.Z)
-	if initHoriz.Magnitude > 1e-4 then
+	if r.Y < 3 and initHoriz.Magnitude > 1e-4 then
 		local initUnit = initHoriz.Unit
 		local horizPosOffset = Vector3.new(hook.AnchorPosition.X - position.X, 0, hook.AnchorPosition.Z - position.Z)
 		local horizVel = Vector3.new(relVel.X, 0, relVel.Z)

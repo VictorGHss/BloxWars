@@ -357,6 +357,22 @@ function StateReducer.Reduce(
 		end
 
 		local distToAnchor = (state.Hook.AnchorPosition - sensors.Position).Magnitude
+		if distToAnchor <= Tuning.HookLedgeHopDistance and state.Hook.AnchorPosition.Y > sensors.Position.Y - 1.5 then
+			local fwd = flatUnit(state.Hook.AnchorPosition - sensors.Position, state.Hook.InitialHorizDir)
+			local curHoriz = Vector3.new(sensors.Velocity.X, 0, sensors.Velocity.Z)
+			local fwdSpeed = math.max(curHoriz:Dot(fwd), Tuning.HookLedgeHopForwardSpeed)
+			local perpHoriz = curHoriz - fwd * curHoriz:Dot(fwd)
+			local targetVel = fwd * fwdSpeed
+				+ perpHoriz
+				+ Vector3.new(0, math.max(sensors.Velocity.Y, Tuning.HookLedgeHopUpSpeed), 0)
+			state.Hook.Active = false
+			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
+			state.Posture = "Stand"
+			setMode(state, "Air")
+			table.insert(events, "HookReleased")
+			return events, targetVel - sensors.Velocity
+		end
+
 		if
 			not state.Hook.Active
 			or input.HookCancelPressed

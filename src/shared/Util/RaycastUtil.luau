@@ -76,15 +76,19 @@ end
 function RaycastUtil.ValidateZiplineAnchors(
 	origin: Vector3,
 	aimDirection: Vector3,
-	maxRange: number,
-	minRange: number,
-	maxSlopeDegrees: number,
+	maxRange: number?,
+	minRange: number?,
+	maxSlopeDegrees: number?,
 	ignoreList: { Instance }?
 ): ZiplineValidationResult
+	local range = maxRange or 130
+	local minDist = minRange or 6
+	local maxSlope = maxSlopeDegrees or 78
+
 	if aimDirection.Magnitude <= 0.001 then
 		return {
 			Valid = false,
-			Reason = "InvalidAimDirection",
+			Reason = "Direcao invalida",
 			StartPosition = nil,
 			EndPosition = nil,
 			StartInstance = nil,
@@ -97,12 +101,12 @@ function RaycastUtil.ValidateZiplineAnchors(
 	local unitDir = aimDirection.Unit
 	local params = RaycastUtil.CreateParams(ignoreList, Enum.RaycastFilterType.Exclude, true, nil)
 
-	-- Forward raycast to locate the distal anchor
-	local endHit = RaycastUtil.CastFiltered(origin, unitDir * maxRange, params)
+	-- Raycast frontal para encontrar a superfície de destino (até 130 studs)
+	local endHit = RaycastUtil.CastFiltered(origin, unitDir * range, params)
 	if endHit == nil or not endHit.Instance:IsA("BasePart") then
 		return {
 			Valid = false,
-			Reason = "NoEndAnchor",
+			Reason = "Sem superficie de destino (ate 130m)",
 			StartPosition = nil,
 			EndPosition = nil,
 			StartInstance = nil,
@@ -111,45 +115,58 @@ function RaycastUtil.ValidateZiplineAnchors(
 			SlopeDegrees = 0,
 		}
 	end
+	local endPos = endHit.Position + endHit.Normal * 0.5
+	local endInstance = endHit.Instance
 
-	-- Reverse raycast from origin to locate the proximal anchor
-	local startHit = RaycastUtil.CastFiltered(origin, -unitDir * maxRange, params)
-	if startHit == nil or not startHit.Instance:IsA("BasePart") then
-		return {
-			Valid = false,
-			Reason = "NoStartAnchor",
-			StartPosition = nil,
-			EndPosition = endHit.Position,
-			StartInstance = nil,
-			EndInstance = endHit.Instance,
-			Distance = 0,
-			SlopeDegrees = 0,
-		}
+	-- Origem: tenta parede atrás (estilo Arkham, 12 studs); se não houver, ancora pino no chão/telhado abaixo
+	local startPos: Vector3
+	local startInstance: BasePart
+	local backHit = RaycastUtil.CastFiltered(origin, -unitDir * 12, params)
+	if backHit ~= nil and backHit.Instance:IsA("BasePart") then
+		startPos = backHit.Position + backHit.Normal * 0.5
+		startInstance = backHit.Instance
+	else
+		local downHit = RaycastUtil.CastFiltered(origin, Vector3.new(0, -12, 0), params)
+		if downHit ~= nil and downHit.Instance:IsA("BasePart") then
+			startPos = downHit.Position + Vector3.new(0, 2.5, 0)
+			startInstance = downHit.Instance
+		else
+			return {
+				Valid = false,
+				Reason = "Sem apoio atras ou abaixo",
+				StartPosition = nil,
+				EndPosition = endPos,
+				StartInstance = nil,
+				EndInstance = endInstance,
+				Distance = 0,
+				SlopeDegrees = 0,
+			}
+		end
 	end
 
-	local span = endHit.Position - startHit.Position
+	local span = endPos - startPos
 	local distance = span.Magnitude
-	if distance < minRange then
+	if distance < minDist then
 		return {
 			Valid = false,
-			Reason = "TooClose",
-			StartPosition = startHit.Position,
-			EndPosition = endHit.Position,
-			StartInstance = startHit.Instance,
-			EndInstance = endHit.Instance,
+			Reason = "Distancia muito curta",
+			StartPosition = startPos,
+			EndPosition = endPos,
+			StartInstance = startInstance,
+			EndInstance = endInstance,
 			Distance = distance,
 			SlopeDegrees = 0,
 		}
 	end
 
-	if distance > maxRange then
+	if distance > range then
 		return {
 			Valid = false,
-			Reason = "TooFar",
-			StartPosition = startHit.Position,
-			EndPosition = endHit.Position,
-			StartInstance = startHit.Instance,
-			EndInstance = endHit.Instance,
+			Reason = "Distancia acima do limite",
+			StartPosition = startPos,
+			EndPosition = endPos,
+			StartInstance = startInstance,
+			EndInstance = endInstance,
 			Distance = distance,
 			SlopeDegrees = 0,
 		}
@@ -158,26 +175,52 @@ function RaycastUtil.ValidateZiplineAnchors(
 	local spanUnit = span.Unit
 	local horizontalLength = Vector3.new(spanUnit.X, 0, spanUnit.Z).Magnitude
 	local slopeDegrees = math.deg(math.atan2(math.abs(spanUnit.Y), horizontalLength))
-	if slopeDegrees > maxSlopeDegrees then
+	if slopeDegrees > maxSlope then
 		return {
 			Valid = false,
-			Reason = "SlopeTooSteep",
-			StartPosition = startHit.Position,
-			EndPosition = endHit.Position,
-			StartInstance = startHit.Instance,
-			EndInstance = endHit.Instance,
+			Reason = "Inclinacao muito vertical",
+			StartPosition = startPos,
+			EndPosition = endPos,
+			StartInstance = startInstance,
+			EndInstance = endInstance,
 			Distance = distance,
 			SlopeDegrees = slopeDegrees,
 		}
 	end
 
+	-- Verifica linha de visão livre entre os pinos (margem de 0.6 studs nas pontas)
+	if distance > 1.5 then
+		local losIgnore: { Instance } = {}
+		if ignoreList ~= nil then
+			for _, inst in ipairs(ignoreList) do
+				table.insert(losIgnore, inst)
+			end
+		end
+		table.insert(losIgnore, startInstance)
+		table.insert(losIgnore, endInstance)
+		local losParams = RaycastUtil.CreateParams(losIgnore, Enum.RaycastFilterType.Exclude, true, nil)
+		local losHit = RaycastUtil.CastFiltered(startPos + spanUnit * 0.6, spanUnit * (distance - 1.2), losParams)
+		if losHit ~= nil then
+			return {
+				Valid = false,
+				Reason = "Linha obstruida",
+				StartPosition = startPos,
+				EndPosition = endPos,
+				StartInstance = startInstance,
+				EndInstance = endInstance,
+				Distance = distance,
+				SlopeDegrees = slopeDegrees,
+			}
+		end
+	end
+
 	return {
 		Valid = true,
 		Reason = nil,
-		StartPosition = startHit.Position,
-		EndPosition = endHit.Position,
-		StartInstance = startHit.Instance,
-		EndInstance = endHit.Instance,
+		StartPosition = startPos,
+		EndPosition = endPos,
+		StartInstance = startInstance,
+		EndInstance = endInstance,
 		Distance = distance,
 		SlopeDegrees = slopeDegrees,
 	}
