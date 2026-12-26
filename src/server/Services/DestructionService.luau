@@ -83,6 +83,35 @@ local LETHAL_DROP_SWEEP_STUDS = 12
 local MAX_VFX_DISTANCE = 200
 local MAX_VFX_BOXES = 10
 local FORTIFICATIONS_FOLDER_NAME = "Fortifications"
+local engineMode: "Legacy" | "VoxBreaker" = "Legacy"
+local cachedVoxBreaker: { [string]: unknown }? = nil
+
+local function getEffectiveEngineMode(): "Legacy" | "VoxBreaker"
+	local attr = Workspace:GetAttribute("DestructionEngineMode")
+	if attr == "VoxBreaker" then
+		return "VoxBreaker"
+	elseif attr == "Legacy" then
+		return "Legacy"
+	end
+	return engineMode
+end
+
+local function loadVoxBreaker(): { [string]: unknown }?
+	if cachedVoxBreaker ~= nil then
+		return cachedVoxBreaker
+	end
+	local thirdParty = Shared:FindFirstChild("ThirdParty")
+	local vbModule = if thirdParty ~= nil then thirdParty:FindFirstChild("VoxBreaker") else nil
+	if vbModule == nil or not vbModule:IsA("ModuleScript") then
+		return nil
+	end
+	local ok, result = pcall(require, vbModule)
+	if ok and type(result) == "table" then
+		cachedVoxBreaker = result :: { [string]: unknown }
+		return cachedVoxBreaker
+	end
+	return nil
+end
 local debugLoggingEnabled = false
 local lastDebugLogAt = 0
 
@@ -1068,6 +1097,15 @@ function DestructionService.SetDebugLogging(enabled: boolean)
 	debugLoggingEnabled = enabled
 end
 
+function DestructionService.SetEngineMode(mode: "Legacy" | "VoxBreaker")
+	engineMode = mode
+	Workspace:SetAttribute("DestructionEngineMode", mode)
+end
+
+function DestructionService.GetEngineMode(): "Legacy" | "VoxBreaker"
+	return getEffectiveEngineMode()
+end
+
 function DestructionService.IsWorldAnchorSolid(memberId: string, cellId: number): boolean
 	local memberRec = membersById[memberId]
 	if memberRec == nil or memberRec.Broken then
@@ -1114,6 +1152,45 @@ function DestructionService.ApplyAuthoritativeDamage(
 	end
 
 	memberRec.LastDamageTool = toolType
+
+	-- Modo experimental OSS (VoxBreaker): evita duas engines destruindo a mesma geometria.
+	if getEffectiveEngineMode() == "VoxBreaker" then
+		local vb = loadVoxBreaker()
+		if vb ~= nil and type(vb.CreateHitbox) == "function" then
+			local createHitbox = vb.CreateHitbox :: (
+				size: Vector3,
+				cframe: CFrame,
+				shape: Enum.PartType?,
+				voxelSize: number?,
+				resetTime: number?
+			) -> { BasePart }
+			local size = if toolType == "Sledgehammer"
+				then Vector3.new(3.0, 3.0, 3.0)
+				elseif toolType == "TankCannon" then Vector3.new(10.0, 10.0, 10.0)
+				else Vector3.new(6.0, 6.0, 6.0)
+			local ok = pcall(function()
+				local voxels = createHitbox(size, CFrame.new(impactPos), Enum.PartType.Ball, 2, 0)
+				if type(voxels) == "table" then
+					for _, voxel in ipairs(voxels) do
+						if typeof(voxel) == "Instance" and voxel:IsA("BasePart") then
+							voxel.Anchored = false
+							voxel.CanCollide = false
+							voxel.AssemblyLinearVelocity = Vector3.new(
+								(math.random() - 0.5) * 24,
+								math.random() * 14 + 4,
+								(math.random() - 0.5) * 24
+							)
+							game:GetService("Debris"):AddItem(voxel, 1.8)
+						end
+					end
+				end
+			end)
+			if ok then
+				broadcastHitVFX(member, impactPos)
+				return true
+			end
+		end
+	end
 
 	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
 	local effectiveDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
