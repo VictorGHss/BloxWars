@@ -509,8 +509,11 @@ end
 local function getImpactPosition(payload: { [string]: unknown }): Vector3?
 	local position = extractVector3(payload, "ImpactPos")
 		or extractVector3(payload, "impactPos")
-		or extractVector3(payload, "position")
+		or extractVector3(payload, "Center")
+		or extractVector3(payload, "Origin")
 		or extractVector3(payload, "center")
+		or extractVector3(payload, "origin")
+		or extractVector3(payload, "position")
 	if position ~= nil then
 		return position
 	end
@@ -552,7 +555,7 @@ local function handleChunkDamaged(payload: { [string]: unknown })
 		return
 	end
 	local size = extractVector3(payload, "size") or (if part then part.Size else Vector3.new(4, 4, 4))
-	local color = extractColor(payload, "color", Color3.fromRGB(165, 155, 140))
+	local color = extractColor(payload, "Color", extractColor(payload, "color", Color3.fromRGB(165, 155, 140)))
 	local anchor, scale = createImpactEffects(payload, position, size, color, false)
 	attachSound(anchor, "SledgehammerHit", 0.6, rng:NextNumber(0.9, 1.15))
 	startCameraShake(position, 0.14, 0.15 * scale)
@@ -726,8 +729,8 @@ local function handleChunkDestroyed(payload: { [string]: unknown })
 	if position == nil then
 		return
 	end
-	local color = extractColor(payload, "color", Color3.fromRGB(145, 138, 128))
-	local material = extractMaterial(payload, "material", Enum.Material.Concrete)
+	local color = extractColor(payload, "Color", extractColor(payload, "color", Color3.fromRGB(145, 138, 128)))
+	local material = extractMaterial(payload, "Material", extractMaterial(payload, "material", Enum.Material.Concrete))
 	local size = extractVector3(payload, "size") or Vector3.new(4, 4, 4)
 	local anchor, scale, normal = createImpactEffects(payload, position, size, color, true)
 	attachSound(anchor, "ChunkRupture", 0.75, rng:NextNumber(0.85, 1.05))
