@@ -1,5 +1,6 @@
 --!strict
 
+local Carve = require(script.Parent:WaitForChild("Carve"))
 local GridCodec = require(script.Parent:WaitForChild("GridCodec"))
 local Types = require(script.Parent:WaitForChild("Types"))
 
@@ -199,23 +200,87 @@ function GreedyBoxes.RunRegressionTest(): (boolean, string)
 		Chunks = GridCodec.CreateMemberChunks(gridX, gridY, gridZ),
 	}
 
-	local function countBoxesAndVerifyCoverage(): (number, boolean)
-		local boxes = GreedyBoxes.MeshMember(member)
-		local coveredCells = 0
+	local function verifyExactCellCoverage(target: MemberData, boxes: { BoxSpec }): (boolean, string)
+		local marked: { [number]: boolean } = {}
+		local markedCount = 0
+
 		for _, box in ipairs(boxes) do
-			coveredCells += (box.MaxX - box.MinX) * (box.MaxY - box.MinY) * (box.MaxZ - box.MinZ)
+			if
+				box.MinX < 0
+				or box.MinY < 0
+				or box.MinZ < 0
+				or box.MaxX > target.GridX
+				or box.MaxY > target.GridY
+				or box.MaxZ > target.GridZ
+				or box.MinX >= box.MaxX
+				or box.MinY >= box.MaxY
+				or box.MinZ >= box.MaxZ
+			then
+				return false, "Caixa fora dos limites da grade: " .. box.Key
+			end
+
+			if
+				math.floor(box.MinX / CHUNK_SIZE) ~= math.floor((box.MaxX - 1) / CHUNK_SIZE)
+				or math.floor(box.MinY / CHUNK_SIZE) ~= math.floor((box.MaxY - 1) / CHUNK_SIZE)
+				or math.floor(box.MinZ / CHUNK_SIZE) ~= math.floor((box.MaxZ - 1) / CHUNK_SIZE)
+			then
+				return false, "Caixa atravessou fronteira de chunk: " .. box.Key
+			end
+
+			for gz = box.MinZ, box.MaxZ - 1 do
+				for gy = box.MinY, box.MaxY - 1 do
+					for gx = box.MinX, box.MaxX - 1 do
+						local cid = GridCodec.PackCellId(target, gx, gy, gz)
+						if marked[cid] then
+							return false, string.format("Sobreposição detectada na célula (%d,%d,%d).", gx, gy, gz)
+						end
+						if not GridCodec.IsMemberCellSolid(target, gx, gy, gz) then
+							return false, string.format("Falso sólido coberto na célula (%d,%d,%d).", gx, gy, gz)
+						end
+						marked[cid] = true
+						markedCount += 1
+					end
+				end
+			end
 		end
+
 		local solidTotal = 0
-		for _, chunk in pairs(member.Chunks) do
-			solidTotal += chunk.SolidCount
+		for gz = 0, target.GridZ - 1 do
+			for gy = 0, target.GridY - 1 do
+				for gx = 0, target.GridX - 1 do
+					if GridCodec.IsMemberCellSolid(target, gx, gy, gz) then
+						solidTotal += 1
+						local cid = GridCodec.PackCellId(target, gx, gy, gz)
+						if not marked[cid] then
+							return false, string.format("Buraco mascarado na célula (%d,%d,%d).", gx, gy, gz)
+						end
+					end
+				end
+			end
 		end
-		return #boxes, coveredCells == solidTotal
+
+		if markedCount ~= solidTotal then
+			return false, string.format("Contagem divergente: marcado=%d, sólido=%d.", markedCount, solidTotal)
+		end
+
+		return true, ""
 	end
 
-	local intactCount, intactOK = countBoxesAndVerifyCoverage()
+	local function countBoxesAndVerifyCoverage(): (number, boolean, string)
+		local boxes = GreedyBoxes.MeshMember(member)
+		local ok, err = verifyExactCellCoverage(member, boxes)
+		return #boxes, ok, err
+	end
+
+	local intactCount, intactOK, intactErr = countBoxesAndVerifyCoverage()
 	if not intactOK or intactCount ~= 2 then
 		return false,
-			string.format("Intacto inválido: esperado 2 caixas, obtido %d (ok=%s).", intactCount, tostring(intactOK))
+			string.format(
+				"Intacto inválido: esperado 2 caixas, obtido %d (ok=%s, err=%s).",
+				intactCount,
+				tostring(intactOK),
+				intactErr
+			)
 	end
 
 	-- LCG determinístico da Seção 2.5 do Doc 11
@@ -267,21 +332,21 @@ function GreedyBoxes.RunRegressionTest(): (boolean, string)
 		local y = 2 + (nextHi() % 21)
 		applySphericalCut(x, y, 1.5, 2.5)
 		if sample == 8 then
-			local c, ok = countBoxesAndVerifyCoverage()
+			local c, ok, err = countBoxesAndVerifyCoverage()
 			if not ok then
-				return false, "Falha de cobertura após 8 cortes."
+				return false, "Falha de cobertura após 8 cortes: " .. err
 			end
 			count8 = c
 		elseif sample == 32 then
-			local c, ok = countBoxesAndVerifyCoverage()
+			local c, ok, err = countBoxesAndVerifyCoverage()
 			if not ok then
-				return false, "Falha de cobertura após 32 cortes."
+				return false, "Falha de cobertura após 32 cortes: " .. err
 			end
 			count32 = c
 		elseif sample == 64 then
-			local c, ok = countBoxesAndVerifyCoverage()
+			local c, ok, err = countBoxesAndVerifyCoverage()
 			if not ok then
-				return false, "Falha de cobertura após 64 cortes."
+				return false, "Falha de cobertura após 64 cortes: " .. err
 			end
 			count64 = c
 		end
@@ -332,11 +397,81 @@ function GreedyBoxes.RunRegressionTest(): (boolean, string)
 		end
 	end
 	local checkerBoxes = GreedyBoxes.MeshMember(checkerMember)
-	if #checkerBoxes ~= 288 then
-		return false, string.format("Xadrez 3D inválido: esperado 288 caixas, obtido %d.", #checkerBoxes)
+	local checkerOK, checkerErr = verifyExactCellCoverage(checkerMember, checkerBoxes)
+	if not checkerOK or #checkerBoxes ~= 288 then
+		return false,
+			string.format(
+				"Xadrez 3D inválido: esperado 288 caixas, obtido %d (ok=%s, err=%s).",
+				#checkerBoxes,
+				tostring(checkerOK),
+				checkerErr
+			)
 	end
 
-	return true, "GreedyBoxes regressão 48x24x3 OK (2/20/35/37 e xadrez 288)."
+	-- Chunks parciais (19×17×3 com pitch 2×2×1) + cortes reais via Carve (Capsule, Sphere, OrientedBox)
+	local partialExt = Vector3.new(38, 34, 3)
+	local partialPitch = Vector3.new(2, 2, 1)
+	local partialGX = math.ceil(partialExt.X / partialPitch.X) -- 19
+	local partialGY = math.ceil(partialExt.Y / partialPitch.Y) -- 17
+	local partialGZ = math.ceil(partialExt.Z / partialPitch.Z) -- 3
+	local partialMember: MemberData = {
+		BuildingId = "Test",
+		MemberId = "Partial19x17x3",
+		Role = "Wall",
+		OriginCFrame = CFrame.identity,
+		Extents = partialExt,
+		CellPitch = partialPitch,
+		GridX = partialGX,
+		GridY = partialGY,
+		GridZ = partialGZ,
+		MaxCellHP = 100,
+		Color = Color3.new(1, 1, 1),
+		Material = Enum.Material.Concrete,
+		MaterialVariant = "",
+		IsFoundation = false,
+		ImmuneToRam = false,
+		IntactCapacity = 100,
+		SelfWeight = 10,
+		Chunks = GridCodec.CreateMemberChunks(partialGX, partialGY, partialGZ),
+	}
+
+	Carve.ApplyShape(partialMember, {
+		Kind = "Capsule",
+		StartLocal = Vector3.new(12, 12, -1),
+		EndLocal = Vector3.new(12, 12, 1),
+		Radius = 1.35,
+		Damage = 120,
+		FirstCell = nil,
+	})
+	local capOK, capErr = verifyExactCellCoverage(partialMember, GreedyBoxes.MeshMember(partialMember))
+	if not capOK then
+		return false, "Chunk parcial após Capsule falhou: " .. capErr
+	end
+
+	Carve.ApplyShape(partialMember, {
+		Kind = "Sphere",
+		CenterLocal = Vector3.new(13, 14, 0),
+		Radius = 4.0,
+		Damage = 180,
+		MinDamageFactor = 0.5,
+	})
+	local sphOK, sphErr = verifyExactCellCoverage(partialMember, GreedyBoxes.MeshMember(partialMember))
+	if not sphOK then
+		return false, "Chunk parcial após Sphere falhou: " .. sphErr
+	end
+
+	Carve.ApplyShape(partialMember, {
+		Kind = "OrientedBox",
+		LocalCFrame = CFrame.new(0, 0, 0) * CFrame.Angles(0, 0, math.rad(15)),
+		HalfExtents = Vector3.new(3, 3, 2),
+		Damage = 200,
+	})
+	local boxOK, boxErr = verifyExactCellCoverage(partialMember, GreedyBoxes.MeshMember(partialMember))
+	if not boxOK then
+		return false, "Chunk parcial após OrientedBox falhou: " .. boxErr
+	end
+
+	return true, "GreedyBoxes regressão 48x24x3 OK (2/20/35/37, xadrez 288 e chunks parciais via Carve)."
 end
 
 return table.freeze(GreedyBoxes)

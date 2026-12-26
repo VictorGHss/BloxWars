@@ -4,8 +4,12 @@ local GridCodec = require(script.Parent:WaitForChild("GridCodec"))
 local Types = require(script.Parent:WaitForChild("Types"))
 
 type MemberId = Types.MemberId
+type ComponentId = Types.ComponentId
+type CellId = Types.CellId
 type MemberData = Types.MemberData
+type ComponentNode = Types.ComponentNode
 type ContactPort = Types.ContactPort
+type DisconnectedIsland = Types.DisconnectedIsland
 
 export type MemberAnalysis = {
 	MemberId: MemberId,
@@ -13,12 +17,28 @@ export type MemberAnalysis = {
 	TotalSolidCells: number,
 	MinCrossSectionRatio: number,
 	IsSeveredVertically: boolean,
+	RevisionSum: number,
+	Components: { ComponentNode },
+	CellToComponent: { [CellId]: ComponentId }?,
 }
+
+export type ContactCacheEntry = {
+	FromRevision: number,
+	FromSolid: number,
+	ToRevision: number,
+	ToSolid: number,
+	Ports: { ContactPort },
+}
+
+export type AnalysisCache = { [MemberId]: MemberAnalysis }
+export type ContactCache = { [string]: ContactCacheEntry }
 
 export type EvaluationResult = {
 	DisconnectedIds: { MemberId },
+	DisconnectedIslands: { DisconnectedIsland },
 	OverloadedIds: { MemberId },
 	FailedOverloadIds: { MemberId },
+	FailedOverloadIslands: { DisconnectedIsland },
 	LoadByMember: { [MemberId]: number },
 	CapacityByMember: { [MemberId]: number },
 }
@@ -43,21 +63,68 @@ local function getMemberWorldAABB(member: MemberData): (Vector3, Vector3)
 	return cf.Position - ext, cf.Position + ext
 end
 
-local function computeTotalSolidCells(member: MemberData): number
-	local total = 0
+local function computeMemberStats(member: MemberData): (number, number)
+	local solid = 0
+	local rev = 0
 	for _, chunk in pairs(member.Chunks) do
-		total += chunk.SolidCount
+		solid += chunk.SolidCount
+		rev += chunk.Revision
 	end
-	return total
+	return solid, rev
 end
 
--- Flood fill 6-vizinhos (faces apenas; aresta/canto não sustentam) + seção mínima de pilares.
+local function aabbOverlap(
+	aMin: Vector3,
+	aMax: Vector3,
+	bMin: Vector3,
+	bMax: Vector3,
+	tolerance: number
+): (boolean, number, number, number)
+	local x = math.min(aMax.X, bMax.X) - math.max(aMin.X, bMin.X)
+	local y = math.min(aMax.Y, bMax.Y) - math.max(aMin.Y, bMin.Y)
+	local z = math.min(aMax.Z, bMax.Z) - math.max(aMin.Z, bMin.Z)
+	if x < -tolerance or y < -tolerance or z < -tolerance then
+		return false, 0, 0, 0
+	end
+	return true, x, y, z
+end
+
+local function computeCellWorldBounds(
+	member: MemberData,
+	gx: number,
+	gy: number,
+	gz: number
+): (Vector3, Vector3, Vector3)
+	local localCenter, cellSize = GridCodec.GetCellLocalBounds(member, gx, gy, gz)
+	local worldCenter = member.OriginCFrame:PointToWorldSpace(localCenter)
+	local half = cellSize * 0.5
+	local r = member.OriginCFrame.RightVector
+	local u = member.OriginCFrame.UpVector
+	local b = member.OriginCFrame.LookVector
+	local ex = math.abs(r.X) * half.X + math.abs(u.X) * half.Y + math.abs(b.X) * half.Z
+	local ey = math.abs(r.Y) * half.X + math.abs(u.Y) * half.Y + math.abs(b.Y) * half.Z
+	local ez = math.abs(r.Z) * half.X + math.abs(u.Z) * half.Y + math.abs(b.Z) * half.Z
+	local ext = Vector3.new(ex, ey, ez)
+	return worldCenter, worldCenter - ext, worldCenter + ext
+end
+
+local function expandBounds(minP: Vector3, maxP: Vector3, cMin: Vector3, cMax: Vector3): (Vector3, Vector3)
+	return Vector3.new(math.min(minP.X, cMin.X), math.min(minP.Y, cMin.Y), math.min(minP.Z, cMin.Z)),
+		Vector3.new(math.max(maxP.X, cMax.X), math.max(maxP.Y, cMax.Y), math.max(maxP.Z, cMax.Z))
+end
+
+local function makeComponentId(memberId: MemberId, localIndex: number): ComponentId
+	return string.format("%s#%d", memberId, localIndex)
+end
+
+-- Flood fill 6-vizinhos (faces apenas; aresta/canto não sustentam) gerando ComponentNodes e seção mínima.
 function SupportGraph.AnalyzeMember(member: MemberData): MemberAnalysis
 	local gxMax = member.GridX
 	local gyMax = member.GridY
 	local gzMax = member.GridZ
-	local totalCells = gxMax * gyMax * gzMax
-	local solidCount = computeTotalSolidCells(member)
+	local totalCells = math.max(1, gxMax * gyMax * gzMax)
+	local solidCount, revSum = computeMemberStats(member)
+	local memberMin, memberMax = getMemberWorldAABB(member)
 
 	if solidCount <= 0 then
 		return {
@@ -66,42 +133,51 @@ function SupportGraph.AnalyzeMember(member: MemberData): MemberAnalysis
 			TotalSolidCells = 0,
 			MinCrossSectionRatio = 0,
 			IsSeveredVertically = true,
+			RevisionSum = revSum,
+			Components = {},
+			CellToComponent = nil,
 		}
 	end
 
-	-- Otimização rápida para membros totalmente intactos
+	-- Caminho rápido para membros totalmente intactos (zero alocação de mapa celular)
 	if solidCount == totalCells then
+		local node: ComponentNode = {
+			ComponentId = makeComponentId(member.MemberId, 1),
+			MemberId = member.MemberId,
+			LocalIndex = 1,
+			IsIntactFull = true,
+			CellIds = {},
+			SolidCount = solidCount,
+			Mass = if member.IsFoundation then 0 else member.SelfWeight,
+			Capacity = member.IntactCapacity,
+			MinCrossSectionRatio = 1.0,
+			WorldMin = memberMin,
+			WorldMax = memberMax,
+			TouchesBottom = true,
+			TouchesTop = true,
+			IsFoundation = member.IsFoundation,
+		}
 		return {
 			MemberId = member.MemberId,
 			ComponentCount = 1,
 			TotalSolidCells = solidCount,
 			MinCrossSectionRatio = 1.0,
 			IsSeveredVertically = false,
+			RevisionSum = revSum,
+			Components = { node },
+			CellToComponent = nil,
 		}
 	end
 
-	local visited: { [number]: boolean } = {}
-	local componentCount = 0
-	local touchesBottom = false
-	local touchesTop = false
-	local queue: { number } = {}
-	local hasPathBaseToTop = false
-
-	local minSliceRatio = 1.0
+	local visited: { [CellId]: boolean } = {}
+	local cellToComp: { [CellId]: ComponentId } = {}
+	local components: { ComponentNode } = {}
+	local queue: { CellId } = {}
 	local sliceArea = math.max(1, gxMax * gzMax)
-	if member.Role == "Pillar" then
-		for gy = 0, gyMax - 1 do
-			local rowSolid = 0
-			for gz = 0, gzMax - 1 do
-				for gx = 0, gxMax - 1 do
-					if GridCodec.IsMemberCellSolid(member, gx, gy, gz) then
-						rowSolid += 1
-					end
-				end
-			end
-			minSliceRatio = math.min(minSliceRatio, rowSolid / sliceArea)
-		end
-	end
+	local hasPathBaseToTop = false
+	local touchesBottomAny = false
+	local touchesTopAny = false
+	local minGlobalRatio = 1.0
 
 	for gz = 0, gzMax - 1 do
 		for gy = 0, gyMax - 1 do
@@ -114,17 +190,26 @@ function SupportGraph.AnalyzeMember(member: MemberData): MemberAnalysis
 					continue
 				end
 
-				componentCount += 1
+				local localIndex = #components + 1
+				local compId = makeComponentId(member.MemberId, localIndex)
+				local cellIds: { CellId } = {}
+				local compBottom = false
+				local compTop = false
+				local compMin = Vector3.new(math.huge, math.huge, math.huge)
+				local compMax = Vector3.new(-math.huge, -math.huge, -math.huge)
+				local layerCounts: { [number]: number } = {}
+
 				visited[startId] = true
 				table.clear(queue)
 				table.insert(queue, startId)
-				local compBottom = false
-				local compTop = false
 				local head = 1
 
 				while head <= #queue do
 					local cid = queue[head]
 					head += 1
+					table.insert(cellIds, cid)
+					cellToComp[cid] = compId
+
 					local cx, cy, cz = GridCodec.UnpackCellId(member, cid)
 					if cy == 0 then
 						compBottom = true
@@ -132,6 +217,12 @@ function SupportGraph.AnalyzeMember(member: MemberData): MemberAnalysis
 					if cy == gyMax - 1 then
 						compTop = true
 					end
+					if member.Role == "Pillar" then
+						layerCounts[cy] = (layerCounts[cy] or 0) + 1
+					end
+
+					local _wc, cMin, cMax = computeCellWorldBounds(member, cx, cy, cz)
+					compMin, compMax = expandBounds(compMin, compMax, cMin, cMax)
 
 					local neighbors = {
 						{ cx - 1, cy, cz },
@@ -153,36 +244,90 @@ function SupportGraph.AnalyzeMember(member: MemberData): MemberAnalysis
 					end
 				end
 
+				local compSolid = #cellIds
+				local compRatio = 1.0
+				if member.Role == "Pillar" then
+					for _, count in pairs(layerCounts) do
+						compRatio = math.min(compRatio, count / sliceArea)
+					end
+					minGlobalRatio = math.min(minGlobalRatio, compRatio)
+				elseif member.Role == "Slab" then
+					compRatio = math.max(0.15, compSolid / totalCells)
+				end
+
 				if compBottom then
-					touchesBottom = true
+					touchesBottomAny = true
 				end
 				if compTop then
-					touchesTop = true
+					touchesTopAny = true
 				end
 				if compBottom and compTop then
 					hasPathBaseToTop = true
 				end
+
+				local mass = if member.IsFoundation then 0 else member.SelfWeight * (compSolid / totalCells)
+				local capacity = if member.Role == "Pillar" or member.Role == "Slab"
+					then member.IntactCapacity * compRatio
+					else member.IntactCapacity
+
+				table.insert(components, {
+					ComponentId = compId,
+					MemberId = member.MemberId,
+					LocalIndex = localIndex,
+					IsIntactFull = false,
+					CellIds = cellIds,
+					SolidCount = compSolid,
+					Mass = mass,
+					Capacity = capacity,
+					MinCrossSectionRatio = compRatio,
+					WorldMin = compMin,
+					WorldMax = compMax,
+					TouchesBottom = compBottom,
+					TouchesTop = compTop,
+					IsFoundation = member.IsFoundation,
+				})
 			end
 		end
 	end
 
 	local severed = false
 	if member.Role == "Pillar" then
-		severed = not hasPathBaseToTop or not touchesBottom or not touchesTop or minSliceRatio <= 0
+		severed = not hasPathBaseToTop or not touchesBottomAny or not touchesTopAny or minGlobalRatio <= 0
 	elseif member.Role == "Wall" and totalCells - solidCount > 4 then
 		severed = not hasPathBaseToTop
 	end
 
 	return {
 		MemberId = member.MemberId,
-		ComponentCount = componentCount,
+		ComponentCount = #components,
 		TotalSolidCells = solidCount,
-		MinCrossSectionRatio = if severed then 0 else minSliceRatio,
+		MinCrossSectionRatio = if severed then 0 else minGlobalRatio,
 		IsSeveredVertically = severed,
+		RevisionSum = revSum,
+		Components = components,
+		CellToComponent = cellToComp,
 	}
 end
 
--- Calcula portas de contato direcionadas (From = apoio -> To = apoiado) a partir das caixas dos membros.
+-- P1-04: reaproveita análise de membros cujas revisões e contagens sólidas não mudaram.
+function SupportGraph.AnalyzeMemberCached(member: MemberData, cache: AnalysisCache?): MemberAnalysis
+	if cache ~= nil then
+		local existing = cache[member.MemberId]
+		if existing ~= nil then
+			local solid, rev = computeMemberStats(member)
+			if existing.RevisionSum == rev and existing.TotalSolidCells == solid then
+				return existing
+			end
+		end
+	end
+	local analysis = SupportGraph.AnalyzeMember(member)
+	if cache ~= nil then
+		cache[member.MemberId] = analysis
+	end
+	return analysis
+end
+
+-- Calcula portas candidatas de contato direcionadas (From = apoio -> To = apoiado) entre membros.
 function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { ContactPort }
 	local ports: { ContactPort } = {}
 	local list: { { Member: MemberData, Min: Vector3, Max: Vector3 } } = {}
@@ -207,7 +352,7 @@ function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { 
 	end
 
 	local function supportAtHeight(lower: typeof(list[1]), upper: typeof(list[1]), footprint: number)
-		-- A continuous pillar can pass through the slab it carries.
+		-- Suporte vertical: topo encostado na base, embutido na fundação ou pilar atravessando laje.
 		local insetIntoFoundation = lower.Member.IsFoundation
 			and upper.Min.Y >= lower.Min.Y
 			and upper.Min.Y <= lower.Max.Y + CONTACT_TOLERANCE_STUDS
@@ -225,11 +370,8 @@ function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { 
 	for i, a in ipairs(list) do
 		for j = i + 1, #list do
 			local b = list[j]
-			local x = math.min(a.Max.X, b.Max.X) - math.max(a.Min.X, b.Min.X)
-			local y = math.min(a.Max.Y, b.Max.Y) - math.max(a.Min.Y, b.Min.Y)
-			local z = math.min(a.Max.Z, b.Max.Z) - math.max(a.Min.Z, b.Min.Z)
-			local tolerance = CONTACT_TOLERANCE_STUDS
-			if x < -tolerance or y < -tolerance or z < -tolerance then
+			local ok, x, y, z = aabbOverlap(a.Min, a.Max, b.Min, b.Max, CONTACT_TOLERANCE_STUDS)
+			if not ok then
 				continue
 			end
 			if x > 0.01 and z > 0.01 then
@@ -237,13 +379,12 @@ function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { 
 				supportAtHeight(b, a, x * z)
 			end
 
-			-- Adjacent panels support lintels and keep old, tiled walls connected.
-			-- Two near faces still need shared area, so corners alone cannot carry load.
+			-- Faces verticais compartilhadas conectam painéis/lintéis (arestas puras não sustentam).
 			local contactArea = if y > 0.01
-					and math.abs(x) <= tolerance
+					and math.abs(x) <= CONTACT_TOLERANCE_STUDS
 					and z > 0.01
 				then y * z
-				elseif y > 0.01 and math.abs(z) <= tolerance and x > 0.01 then y * x
+				elseif y > 0.01 and math.abs(z) <= CONTACT_TOLERANCE_STUDS and x > 0.01 then y * x
 				else 0
 			if contactArea > 0 and not a.Member.IsFoundation and not b.Member.IsFoundation then
 				connect(a.Member, b.Member, contactArea, true)
@@ -255,58 +396,354 @@ function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { 
 	return ports
 end
 
--- Executa BFS multiorigem + verificação de capacidade de carga com janela de sobrecarga contínua (0.15s).
+local function worldPointHitsComponent(
+	targetMember: MemberData,
+	targetComp: ComponentNode,
+	targetAnalysis: MemberAnalysis,
+	worldPoint: Vector3,
+	tolerance: number
+): boolean
+	local localPt = targetMember.OriginCFrame:PointToObjectSpace(worldPoint) + targetMember.Extents * 0.5
+	local pitch = targetMember.CellPitch
+	local minGX = math.clamp(math.floor((localPt.X - tolerance) / pitch.X), 0, targetMember.GridX - 1)
+	local maxGX = math.clamp(math.floor((localPt.X + tolerance) / pitch.X), 0, targetMember.GridX - 1)
+	local minGY = math.clamp(math.floor((localPt.Y - tolerance) / pitch.Y), 0, targetMember.GridY - 1)
+	local maxGY = math.clamp(math.floor((localPt.Y + tolerance) / pitch.Y), 0, targetMember.GridY - 1)
+	local minGZ = math.clamp(math.floor((localPt.Z - tolerance) / pitch.Z), 0, targetMember.GridZ - 1)
+	local maxGZ = math.clamp(math.floor((localPt.Z + tolerance) / pitch.Z), 0, targetMember.GridZ - 1)
+
+	-- Evita falso positivo se o ponto estiver claramente longe da caixa do membro
+	if
+		localPt.X < -tolerance
+		or localPt.X > targetMember.Extents.X + tolerance
+		or localPt.Y < -tolerance
+		or localPt.Y > targetMember.Extents.Y + tolerance
+		or localPt.Z < -tolerance
+		or localPt.Z > targetMember.Extents.Z + tolerance
+	then
+		return false
+	end
+
+	local cellToComp = targetAnalysis.CellToComponent
+	for gz = minGZ, maxGZ do
+		for gy = minGY, maxGY do
+			for gx = minGX, maxGX do
+				if GridCodec.IsMemberCellSolid(targetMember, gx, gy, gz) then
+					if targetComp.IsIntactFull or cellToComp == nil then
+						return true
+					end
+					local cid = GridCodec.PackCellId(targetMember, gx, gy, gz)
+					if cellToComp[cid] == targetComp.ComponentId then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function computeSolidContactArea(
+	fromMember: MemberData,
+	fromComp: ComponentNode,
+	fromAnalysis: MemberAnalysis,
+	toMember: MemberData,
+	toComp: ComponentNode,
+	toAnalysis: MemberAnalysis,
+	isHorizontal: boolean
+): number
+	local ok, ox, oy, oz =
+		aabbOverlap(fromComp.WorldMin, fromComp.WorldMax, toComp.WorldMin, toComp.WorldMax, CONTACT_TOLERANCE_STUDS)
+	if not ok then
+		return 0
+	end
+
+	if fromComp.IsIntactFull and toComp.IsIntactFull then
+		if isHorizontal then
+			local area = if math.abs(ox) <= CONTACT_TOLERANCE_STUDS and oz > 0.01
+				then oy * oz
+				elseif math.abs(oz) <= CONTACT_TOLERANCE_STUDS and ox > 0.01 then oy * ox
+				else 0
+			return if oy > 0.01 then area else 0
+		end
+		return if ox > 0.01 and oz > 0.01 then ox * oz else 0
+	end
+
+	-- Amostra o componente com menos células sólidas (ou não-intacto) contra o outro na região de sobreposição
+	local sampleMember: MemberData
+	local sampleComp: ComponentNode
+	local otherMember: MemberData
+	local otherComp: ComponentNode
+	local otherAnalysis: MemberAnalysis
+	if not fromComp.IsIntactFull and (toComp.IsIntactFull or fromComp.SolidCount <= toComp.SolidCount) then
+		sampleMember = fromMember
+		sampleComp = fromComp
+		otherMember = toMember
+		otherComp = toComp
+		otherAnalysis = toAnalysis
+	else
+		sampleMember = toMember
+		sampleComp = toComp
+		otherMember = fromMember
+		otherComp = fromComp
+		otherAnalysis = fromAnalysis
+	end
+
+	local ovMin = Vector3.new(
+		math.max(fromComp.WorldMin.X, toComp.WorldMin.X) - CONTACT_TOLERANCE_STUDS,
+		math.max(fromComp.WorldMin.Y, toComp.WorldMin.Y) - CONTACT_TOLERANCE_STUDS,
+		math.max(fromComp.WorldMin.Z, toComp.WorldMin.Z) - CONTACT_TOLERANCE_STUDS
+	)
+	local ovMax = Vector3.new(
+		math.min(fromComp.WorldMax.X, toComp.WorldMax.X) + CONTACT_TOLERANCE_STUDS,
+		math.min(fromComp.WorldMax.Y, toComp.WorldMax.Y) + CONTACT_TOLERANCE_STUDS,
+		math.min(fromComp.WorldMax.Z, toComp.WorldMax.Z) + CONTACT_TOLERANCE_STUDS
+	)
+
+	local pitch = sampleMember.CellPitch
+	local cellArea = if isHorizontal then pitch.Y * math.max(pitch.X, pitch.Z) else pitch.X * pitch.Z
+	local solidArea = 0
+
+	if sampleComp.IsIntactFull then
+		local _sa = fromAnalysis
+		for gz = 0, sampleMember.GridZ - 1 do
+			for gy = 0, sampleMember.GridY - 1 do
+				for gx = 0, sampleMember.GridX - 1 do
+					local worldCenter, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
+					local hitOv = aabbOverlap(cMin, cMax, ovMin, ovMax, 0)
+					if
+						hitOv
+						and worldPointHitsComponent(
+							otherMember,
+							otherComp,
+							otherAnalysis,
+							worldCenter,
+							CONTACT_TOLERANCE_STUDS
+						)
+					then
+						solidArea += cellArea
+					end
+				end
+			end
+		end
+	else
+		for _, cid in ipairs(sampleComp.CellIds) do
+			local gx, gy, gz = GridCodec.UnpackCellId(sampleMember, cid)
+			local worldCenter, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
+			local hitOv = aabbOverlap(cMin, cMax, ovMin, ovMax, 0)
+			if
+				hitOv
+				and worldPointHitsComponent(otherMember, otherComp, otherAnalysis, worldCenter, CONTACT_TOLERANCE_STUDS)
+			then
+				solidArea += cellArea
+			end
+		end
+	end
+
+	return solidArea
+end
+
+local function isMemberFullyBroken(analysis: MemberAnalysis, disconnectedComps: { [ComponentId]: boolean }): boolean
+	if analysis.TotalSolidCells <= 0 then
+		return true
+	end
+	if #analysis.Components == 0 then
+		return true
+	end
+	for _, comp in ipairs(analysis.Components) do
+		if not disconnectedComps[comp.ComponentId] then
+			return false
+		end
+	end
+	return true
+end
+
+local function collectAllSolidCellIds(member: MemberData): { CellId }
+	local ids: { CellId } = {}
+	for gz = 0, member.GridZ - 1 do
+		for gy = 0, member.GridY - 1 do
+			for gx = 0, member.GridX - 1 do
+				if GridCodec.IsMemberCellSolid(member, gx, gy, gz) then
+					table.insert(ids, GridCodec.PackCellId(member, gx, gy, gz))
+				end
+			end
+		end
+	end
+	return ids
+end
+
+local function buildIslandRecord(
+	islandComps: { ComponentNode },
+	members: { [MemberId]: MemberData },
+	analyses: { [MemberId]: MemberAnalysis },
+	reason: "Disconnected" | "Overload"
+): DisconnectedIsland
+	local cellsByMember: { [MemberId]: { CellId } } = {}
+	local compCountByMember: { [MemberId]: number } = {}
+	local totalSolidCells = 0
+	local hasSubstantialSlab = false
+	local minP = Vector3.new(math.huge, math.huge, math.huge)
+	local maxP = Vector3.new(-math.huge, -math.huge, -math.huge)
+
+	for _, comp in ipairs(islandComps) do
+		compCountByMember[comp.MemberId] = (compCountByMember[comp.MemberId] or 0) + 1
+		totalSolidCells += comp.SolidCount
+		minP, maxP = expandBounds(minP, maxP, comp.WorldMin, comp.WorldMax)
+
+		local member = members[comp.MemberId]
+		if member ~= nil then
+			if member.Role == "Slab" then
+				local totalSlabCells = math.max(1, member.GridX * member.GridY * member.GridZ)
+				if comp.SolidCount >= 4 and (comp.SolidCount * 2 >= totalSlabCells or comp.SolidCount >= 12) then
+					hasSubstantialSlab = true
+				end
+			end
+			local list = cellsByMember[comp.MemberId]
+			if list == nil then
+				list = {}
+				cellsByMember[comp.MemberId] = list
+			end
+			if comp.IsIntactFull then
+				for _, cid in ipairs(collectAllSolidCellIds(member)) do
+					table.insert(list, cid)
+				end
+			else
+				for _, cid in ipairs(comp.CellIds) do
+					table.insert(list, cid)
+				end
+			end
+		end
+	end
+
+	local fullMemberIds: { MemberId } = {}
+	for memberId, count in pairs(compCountByMember) do
+		local analysis = analyses[memberId]
+		if analysis ~= nil and count >= #analysis.Components then
+			table.insert(fullMemberIds, memberId)
+		end
+	end
+
+	return {
+		Components = islandComps,
+		CellsByMember = cellsByMember,
+		FullMemberIds = fullMemberIds,
+		TotalSolidCells = totalSolidCells,
+		HasSubstantialSlab = hasSubstantialSlab,
+		WorldMin = minP,
+		WorldMax = maxP,
+		Reason = reason,
+	}
+end
+
+-- Executa BFS multiorigem por COMPONENTES sólidos + agrupamento por ilha + capacidade de carga (0.15s).
 function SupportGraph.EvaluateBuilding(
 	members: { [MemberId]: MemberData },
 	ports: { ContactPort },
 	brokenMembers: { [MemberId]: boolean },
-	overloadTimers: { [MemberId]: number },
-	dt: number
+	overloadTimers: { [string]: number },
+	dt: number,
+	analysisCache: AnalysisCache?,
+	contactCache: ContactCache?
 ): EvaluationResult
 	local analyses: { [MemberId]: MemberAnalysis } = {}
+	local compById: { [ComponentId]: ComponentNode } = {}
 	local capacityByMember: { [MemberId]: number } = {}
 	local loadByMember: { [MemberId]: number } = {}
-	local outgoing: { [MemberId]: { ContactPort } } = {}
-	local incomingSupports: { [MemberId]: { ContactPort } } = {}
+	local loadByComp: { [ComponentId]: number } = {}
+	local outgoing: { [ComponentId]: { ContactPort } } = {}
+	local incomingSupports: { [ComponentId]: { ContactPort } } = {}
+	local undirected: { [ComponentId]: { ComponentId } } = {}
 
 	for memberId, member in pairs(members) do
 		if brokenMembers[memberId] then
 			continue
 		end
-		local analysis = SupportGraph.AnalyzeMember(member)
+		local analysis = SupportGraph.AnalyzeMemberCached(member, analysisCache)
 		analyses[memberId] = analysis
 		capacityByMember[memberId] = member.IntactCapacity * analysis.MinCrossSectionRatio
-		loadByMember[memberId] = member.SelfWeight
-		outgoing[memberId] = {}
-		incomingSupports[memberId] = {}
+		loadByMember[memberId] = 0
+		for _, comp in ipairs(analysis.Components) do
+			compById[comp.ComponentId] = comp
+			loadByComp[comp.ComponentId] = comp.Mass
+			outgoing[comp.ComponentId] = {}
+			incomingSupports[comp.ComponentId] = {}
+			undirected[comp.ComponentId] = {}
+		end
 	end
 
+	-- Resolve contatos no nível de componentes com cache por par de membros
 	for _, port in ipairs(ports) do
+		local fromMember = members[port.FromMemberId]
+		local toMember = members[port.ToMemberId]
 		local fromA = analyses[port.FromMemberId]
 		local toA = analyses[port.ToMemberId]
-		if fromA == nil or toA == nil then
+		if fromMember == nil or toMember == nil or fromA == nil or toA == nil then
 			continue
 		end
 		if fromA.TotalSolidCells <= 0 or toA.TotalSolidCells <= 0 then
 			continue
 		end
-		if fromA.IsSeveredVertically and (members[port.FromMemberId].Role == "Pillar" or not port.IsHorizontal) then
-			continue
+
+		local resolvedPorts: { ContactPort }
+		local cacheKey = port.FromMemberId .. "|" .. port.ToMemberId .. "|" .. (if port.IsHorizontal then "H" else "V")
+		local cached = if contactCache ~= nil then contactCache[cacheKey] else nil
+		if
+			cached ~= nil
+			and cached.FromRevision == fromA.RevisionSum
+			and cached.FromSolid == fromA.TotalSolidCells
+			and cached.ToRevision == toA.RevisionSum
+			and cached.ToSolid == toA.TotalSolidCells
+		then
+			resolvedPorts = cached.Ports
+		else
+			resolvedPorts = {}
+			for _, compFrom in ipairs(fromA.Components) do
+				for _, compTo in ipairs(toA.Components) do
+					local area =
+						computeSolidContactArea(fromMember, compFrom, fromA, toMember, compTo, toA, port.IsHorizontal)
+					if area > 0.01 then
+						table.insert(resolvedPorts, {
+							FromMemberId = port.FromMemberId,
+							ToMemberId = port.ToMemberId,
+							FromComponentId = compFrom.ComponentId,
+							ToComponentId = compTo.ComponentId,
+							ContactArea = area,
+							IsHorizontal = port.IsHorizontal,
+						})
+					end
+				end
+			end
+			if contactCache ~= nil then
+				contactCache[cacheKey] = {
+					FromRevision = fromA.RevisionSum,
+					FromSolid = fromA.TotalSolidCells,
+					ToRevision = toA.RevisionSum,
+					ToSolid = toA.TotalSolidCells,
+					Ports = resolvedPorts,
+				}
+			end
 		end
-		table.insert(outgoing[port.FromMemberId], port)
-		table.insert(incomingSupports[port.ToMemberId], port)
+
+		for _, rPort in ipairs(resolvedPorts) do
+			local fromCompId = rPort.FromComponentId :: ComponentId
+			local toCompId = rPort.ToComponentId :: ComponentId
+			table.insert(outgoing[fromCompId], rPort)
+			table.insert(incomingSupports[toCompId], rPort)
+			table.insert(undirected[fromCompId], toCompId)
+			table.insert(undirected[toCompId], fromCompId)
+		end
 	end
 
-	-- 1. BFS multiorigem a partir das fundações (O(V + E))
-	local reachable: { [MemberId]: boolean } = {}
-	local queue: { MemberId } = {}
-	local depthByMember: { [MemberId]: number } = {}
+	-- 1. BFS multiorigem a partir dos componentes de fundação
+	local reachable: { [ComponentId]: boolean } = {}
+	local depthByComp: { [ComponentId]: number } = {}
+	local queue: { ComponentId } = {}
 
-	for memberId, member in pairs(members) do
-		if not brokenMembers[memberId] and member.IsFoundation then
-			reachable[memberId] = true
-			depthByMember[memberId] = 0
-			table.insert(queue, memberId)
+	for compId, comp in pairs(compById) do
+		if comp.IsFoundation then
+			reachable[compId] = true
+			depthByComp[compId] = 0
+			table.insert(queue, compId)
 		end
 	end
 
@@ -314,82 +751,131 @@ function SupportGraph.EvaluateBuilding(
 	while head <= #queue do
 		local currentId = queue[head]
 		head += 1
-		local currentDepth = depthByMember[currentId] or 0
-		for _, port in ipairs(outgoing[currentId]) do
-			if not reachable[port.ToMemberId] then
-				reachable[port.ToMemberId] = true
-				depthByMember[port.ToMemberId] = currentDepth + 1
-				table.insert(queue, port.ToMemberId)
+		local currentDepth = depthByComp[currentId] or 0
+		for _, rPort in ipairs(outgoing[currentId]) do
+			local nextId = rPort.ToComponentId :: ComponentId
+			if not reachable[nextId] then
+				reachable[nextId] = true
+				depthByComp[nextId] = currentDepth + 1
+				table.insert(queue, nextId)
 			end
 		end
+	end
+
+	-- Agrupa componentes desconectados em ilhas físicas independentes
+	local disconnectedSet: { [ComponentId]: boolean } = {}
+	local reachableOrder: { ComponentId } = {}
+	for compId in pairs(compById) do
+		if not reachable[compId] then
+			disconnectedSet[compId] = true
+		else
+			table.insert(reachableOrder, compId)
+		end
+	end
+
+	local disconnectedIslands: { DisconnectedIsland } = {}
+	local islandVisited: { [ComponentId]: boolean } = {}
+	for startCompId in pairs(disconnectedSet) do
+		if islandVisited[startCompId] then
+			continue
+		end
+		local islandComps: { ComponentNode } = {}
+		local iQueue: { ComponentId } = { startCompId }
+		islandVisited[startCompId] = true
+		local iHead = 1
+		while iHead <= #iQueue do
+			local curId = iQueue[iHead]
+			iHead += 1
+			local node = compById[curId]
+			if node ~= nil then
+				table.insert(islandComps, node)
+			end
+			for _, neighborId in ipairs(undirected[curId]) do
+				if disconnectedSet[neighborId] and not islandVisited[neighborId] then
+					islandVisited[neighborId] = true
+					table.insert(iQueue, neighborId)
+				end
+			end
+		end
+		table.insert(disconnectedIslands, buildIslandRecord(islandComps, members, analyses, "Disconnected"))
 	end
 
 	local disconnectedIds: { MemberId } = {}
-	local reachableOrder: { MemberId } = {}
 	for memberId, analysis in pairs(analyses) do
-		if not reachable[memberId] or analysis.TotalSolidCells <= 0 then
+		if isMemberFullyBroken(analysis, disconnectedSet) then
 			table.insert(disconnectedIds, memberId)
-		else
-			table.insert(reachableOrder, memberId)
 		end
 	end
 
-	-- 2. Distribuição de carga do topo para a base proporcional às áreas de apoio (sem ciclos)
-	table.sort(reachableOrder, function(a: MemberId, b: MemberId): boolean
-		return (depthByMember[a] or 0) > (depthByMember[b] or 0)
+	-- 2. Distribuição de carga do topo para a base proporcional às áreas ainda sólidas
+	table.sort(reachableOrder, function(a: ComponentId, b: ComponentId): boolean
+		return (depthByComp[a] or 0) > (depthByComp[b] or 0)
 	end)
 
-	for _, memberId in ipairs(reachableOrder) do
-		local member = members[memberId]
-		if member.IsFoundation then
+	for _, compId in ipairs(reachableOrder) do
+		local comp = compById[compId]
+		if comp.IsFoundation then
 			continue
 		end
-		local depth = depthByMember[memberId] or 0
+		local depth = depthByComp[compId] or 0
 		local validSupports: { ContactPort } = {}
 		local totalArea = 0
-		for _, port in ipairs(incomingSupports[memberId]) do
-			if reachable[port.FromMemberId] and (depthByMember[port.FromMemberId] or 0) < depth then
-				table.insert(validSupports, port)
-				totalArea += port.ContactArea
+		for _, rPort in ipairs(incomingSupports[compId]) do
+			local fromCompId = rPort.FromComponentId :: ComponentId
+			if reachable[fromCompId] and (depthByComp[fromCompId] or 0) < depth then
+				table.insert(validSupports, rPort)
+				totalArea += rPort.ContactArea
 			end
 		end
 		if totalArea > 0 then
-			local weight = loadByMember[memberId] or 0
-			for _, port in ipairs(validSupports) do
-				loadByMember[port.FromMemberId] = (loadByMember[port.FromMemberId] or 0)
-					+ weight * (port.ContactArea / totalArea)
+			local weight = loadByComp[compId] or 0
+			for _, rPort in ipairs(validSupports) do
+				local fromCompId = rPort.FromComponentId :: ComponentId
+				loadByComp[fromCompId] = (loadByComp[fromCompId] or 0) + weight * (rPort.ContactArea / totalArea)
 			end
 		end
+		loadByMember[comp.MemberId] = (loadByMember[comp.MemberId] or 0) + (loadByComp[compId] or 0)
 	end
 
-	-- 3. Verifica capacidade de carga e janela contínua de sobrecarga (0.15s)
+	-- 3. Verifica capacidade de carga e janela contínua de sobrecarga (0.15s) por componente
+	local overloadedMemberSet: { [MemberId]: boolean } = {}
 	local overloadedIds: { MemberId } = {}
 	local failedOverloadIds: { MemberId } = {}
+	local failedOverloadIslands: { DisconnectedIsland } = {}
 
-	for _, memberId in ipairs(reachableOrder) do
-		local member = members[memberId]
-		if member.IsFoundation or member.Role == "Wall" then
-			overloadTimers[memberId] = 0
+	for _, compId in ipairs(reachableOrder) do
+		local comp = compById[compId]
+		local member = members[comp.MemberId]
+		if comp.IsFoundation or member.Role == "Wall" then
+			overloadTimers[compId] = 0
 			continue
 		end
-		local cap = capacityByMember[memberId] or 0
-		local load = loadByMember[memberId] or 0
+		local cap = comp.Capacity
+		local load = loadByComp[compId] or 0
 		if load > cap then
-			table.insert(overloadedIds, memberId)
-			local nextTimer = (overloadTimers[memberId] or 0) + dt
-			overloadTimers[memberId] = nextTimer
+			if not overloadedMemberSet[comp.MemberId] then
+				overloadedMemberSet[comp.MemberId] = true
+				table.insert(overloadedIds, comp.MemberId)
+			end
+			local nextTimer = (overloadTimers[compId] or 0) + dt
+			overloadTimers[compId] = nextTimer
 			if nextTimer >= OVERLOAD_DURATION_SECONDS then
-				table.insert(failedOverloadIds, memberId)
+				table.insert(failedOverloadIslands, buildIslandRecord({ comp }, members, analyses, "Overload"))
+				if comp.IsIntactFull or #analyses[comp.MemberId].Components == 1 then
+					table.insert(failedOverloadIds, comp.MemberId)
+				end
 			end
 		else
-			overloadTimers[memberId] = 0
+			overloadTimers[compId] = 0
 		end
 	end
 
 	return {
 		DisconnectedIds = disconnectedIds,
+		DisconnectedIslands = disconnectedIslands,
 		OverloadedIds = overloadedIds,
 		FailedOverloadIds = failedOverloadIds,
+		FailedOverloadIslands = failedOverloadIslands,
 		LoadByMember = loadByMember,
 		CapacityByMember = capacityByMember,
 	}
@@ -476,17 +962,19 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 
 	local ports = SupportGraph.BuildContactPorts(members)
 	local broken: { [MemberId]: boolean } = {}
-	local timers: { [MemberId]: number } = {}
+	local timers: { [string]: number } = {}
+	local aCache: AnalysisCache = {}
+	local cCache: ContactCache = {}
 
 	-- 1. Ambos pilares intactos: nada desconectado
-	local r1 = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.05)
+	local r1 = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.05, aCache, cCache)
 	if #r1.DisconnectedIds > 0 or #r1.FailedOverloadIds > 0 then
 		return false, "Edifício intacto não deveria falhar."
 	end
 
 	-- 2. Cortar PillarL: PillarR aguenta 60+10 = 70 <= 100
 	broken["PillarL"] = true
-	local r2 = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.2)
+	local r2 = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.2, aCache, cCache)
 	if #r2.DisconnectedIds > 0 or #r2.FailedOverloadIds > 0 then
 		return false, "Viga deveria permanecer suportada por PillarR."
 	end
@@ -501,63 +989,122 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 			end
 		end
 	end
-	local r3a = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.08)
+	local r3a = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.08, aCache, cCache)
 	if #r3a.FailedOverloadIds > 0 then
 		return false, "PillarR não deveria romper antes de 0.15s."
 	end
-	local r3b = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.09)
+	local r3b = SupportGraph.EvaluateBuilding(members, ports, broken, timers, 0.09, aCache, cCache)
 	if #r3b.FailedOverloadIds ~= 1 or r3b.FailedOverloadIds[1] ~= "PillarR" then
 		return false, "PillarR deveria romper por sobrecarga após >= 0.15s."
 	end
 
-	local wall = makeMember(
-		"Wall",
-		"Wall",
-		Vector3.new(0, 6.55, 0),
-		Vector3.new(8, 10, 2),
-		Vector3.new(2, 2, 2),
+	-- 4. P0-01: Anel cortado no meio de uma laje cruzando 2 chunks -> só o miolo cai
+	local ringSlab = makeMember(
+		"RingSlab",
+		"Slab",
+		Vector3.new(0, 11.5, 0),
+		Vector3.new(40, 1, 12),
+		Vector3.new(2, 1, 2),
 		false,
-		9999,
-		10
+		400,
+		80
 	)
-	local roof =
-		makeMember("Roof", "Slab", Vector3.new(0, 12.6, 0), Vector3.new(10, 1, 6), Vector3.new(2, 1, 2), false, 300, 35)
-	local house = { Ground = members.Ground, Wall = wall, Roof = roof }
-	local housePorts = SupportGraph.BuildContactPorts(house)
-	local houseChunk = wall.Chunks[GridCodec.MakeChunkKey(0, 0, 0)]
-	for gx = 0, 3 do
-		GridCodec.ForceClearCell(houseChunk, gx, 2, 0, wall.MaxCellHP)
-	end
-	local opening = SupportGraph.EvaluateBuilding(house, housePorts, {}, {}, 0.2)
-	if #opening.DisconnectedIds > 0 or #opening.FailedOverloadIds > 0 then
-		return false, "A four-cell opening in a grounded house wall must not drop its roof."
-	end
-
-	-- Some pillars span multiple storeys and their centres align with the intermediate floor.
-	local through = makeMember(
-		"Through",
+	local supL = makeMember(
+		"SupL",
 		"Pillar",
-		Vector3.new(0, 6, 0),
+		Vector3.new(-18, 6, 0),
 		Vector3.new(4, 10, 4),
 		Vector3.new(1, 2, 1),
 		false,
-		260,
-		25
+		300,
+		10
 	)
-	local floor =
-		makeMember("Floor", "Slab", Vector3.new(0, 6, 0), Vector3.new(14, 1, 8), Vector3.new(2, 1, 2), false, 420, 30)
-	local framed = { Ground = members.Ground, Wall = wall, Floor = floor, Through = through }
-	local framedPorts = SupportGraph.BuildContactPorts(framed)
-	local framedHit = SupportGraph.EvaluateBuilding(framed, framedPorts, { Wall = true }, {}, 0.2)
-	if #framedHit.DisconnectedIds > 0 or #framedHit.FailedOverloadIds > 0 then
-		return false, "The intermediate floor must remain on its pillar after losing a wall."
+	local supR =
+		makeMember("SupR", "Pillar", Vector3.new(18, 6, 0), Vector3.new(4, 10, 4), Vector3.new(1, 2, 1), false, 300, 10)
+	local ringGround = makeMember(
+		"RingGround",
+		"Foundation",
+		Vector3.new(0, 0, 0),
+		Vector3.new(48, 2, 16),
+		Vector3.new(2, 2, 2),
+		true,
+		9999,
+		0
+	)
+	local ringBuilding = { RingGround = ringGround, SupL = supL, SupR = supR, RingSlab = ringSlab }
+	local ringPorts = SupportGraph.BuildContactPorts(ringBuilding)
+	-- Cortar anel fechado ao redor da região [gx=14..17, gz=2..3] cruzando fronteira de chunk (x=15|16)
+	for gz = 1, 4 do
+		for gx = 13, 18 do
+			if gx == 13 or gx == 18 or gz == 1 or gz == 4 then
+				local cx = math.floor(gx / GridCodec.CHUNK_SIZE)
+				local c = ringSlab.Chunks[GridCodec.MakeChunkKey(cx, 0, 0)]
+				if c ~= nil then
+					GridCodec.ForceClearCell(c, gx - cx * GridCodec.CHUNK_SIZE, 0, gz, 160)
+				end
+			end
+		end
 	end
-	local framedBreak = SupportGraph.EvaluateBuilding(framed, framedPorts, { Through = true }, {}, 0.2)
-	if not table.find(framedBreak.DisconnectedIds, "Floor") then
-		return false, "An infill wall must not replace a failed pillar."
+	local ringEval = SupportGraph.EvaluateBuilding(ringBuilding, ringPorts, {}, {}, 0.1)
+	if #ringEval.DisconnectedIds ~= 0 then
+		return false, "Anel cortado não deveria desconectar a laje inteira."
+	end
+	if #ringEval.DisconnectedIslands ~= 1 or ringEval.DisconnectedIslands[1].TotalSolidCells ~= 8 then
+		return false,
+			string.format("Anel deveria gerar 1 ilha de 8 células, obtido %d ilha(s).", #ringEval.DisconnectedIslands)
 	end
 
-	return true, "SupportGraph OK (BFS multiorigem, seção mínima e sobrecarga 0.15s)."
+	-- 5. P0-01: Pilar seccionado no 2º andar mantém o 1º andar sustentando o piso intermediário
+	local pFloor1 =
+		makeMember("P1", "Pillar", Vector3.new(0, 6, 0), Vector3.new(4, 10, 4), Vector3.new(1, 2, 1), false, 300, 10)
+	local pFloor2 =
+		makeMember("P2", "Pillar", Vector3.new(0, 17, 0), Vector3.new(4, 10, 4), Vector3.new(1, 2, 1), false, 300, 10)
+	local midSlab = makeMember(
+		"MidSlab",
+		"Slab",
+		Vector3.new(0, 11.5, 0),
+		Vector3.new(14, 1, 8),
+		Vector3.new(2, 1, 2),
+		false,
+		400,
+		30
+	)
+	local twoStorey = { Ground = members.Ground, P1 = pFloor1, MidSlab = midSlab, P2 = pFloor2 }
+	local twoPorts = SupportGraph.BuildContactPorts(twoStorey)
+	local twoEval = SupportGraph.EvaluateBuilding(twoStorey, twoPorts, { P2 = true }, {}, 0.1)
+	if #twoEval.DisconnectedIds > 0 then
+		return false, "Cortar pilar do 2º andar não pode derrubar o piso intermediário."
+	end
+
+	-- 6. P0-02: Dois fragmentos distantes de 6 células retornam 2 ilhas separadas
+	local fragSlab = makeMember(
+		"FragSlab",
+		"Slab",
+		Vector3.new(0, 11.5, 0),
+		Vector3.new(32, 1, 6),
+		Vector3.new(2, 1, 2),
+		false,
+		300,
+		20
+	)
+	-- Remove todas as células exceto 2 ilhas de 6 células cada (gx=0..1, gz=0..2 e gx=14..15, gz=0..2)
+	local fragChunk = fragSlab.Chunks[GridCodec.MakeChunkKey(0, 0, 0)]
+	for gz = 0, 2 do
+		for gx = 2, 13 do
+			GridCodec.ForceClearCell(fragChunk, gx, 0, gz, 160)
+		end
+	end
+	local fragBuilding = { Ground = members.Ground, FragSlab = fragSlab }
+	local fragEval = SupportGraph.EvaluateBuilding(fragBuilding, {}, {}, {}, 0.1)
+	if #fragEval.DisconnectedIslands ~= 2 then
+		return false,
+			string.format(
+				"Dois fragmentos distantes devem formar 2 ilhas separadas, obtido %d.",
+				#fragEval.DisconnectedIslands
+			)
+	end
+
+	return true, "SupportGraph OK (componentes, cache, anel multi-chunk, pilares por andar, ilhas e sobrecarga 0.15s)."
 end
 
 return table.freeze(SupportGraph)

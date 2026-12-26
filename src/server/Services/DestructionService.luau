@@ -55,15 +55,18 @@ type MemberRecord = {
 
 type BuildingRecord = {
 	BuildingId: BuildingId,
-	Model: Model,
+	Model: Instance,
 	Members: { [MemberId]: MemberData },
 	MemberRecords: { [MemberId]: MemberRecord },
 	Ports: { ContactPort },
 	BrokenMembers: { [MemberId]: boolean },
-	OverloadTimers: { [MemberId]: number },
+	OverloadTimers: { [string]: number },
+	AnalysisCache: SupportGraph.AnalysisCache,
+	ContactCache: SupportGraph.ContactCache,
 	PortsDirty: boolean,
 	NeedsSupportEval: boolean,
 	LastAttacker: Player?,
+	IsStandalone: boolean,
 }
 
 type PendingPublish = {
@@ -75,6 +78,9 @@ local MAX_PUBLISH_CHANGES_PER_STEP = 64
 local SLEDGEHAMMER_MAX_DISTANCE = 10
 local SLEDGEHAMMER_COOLDOWN = 0.25
 local LETHAL_COLLAPSE_MIN_CELLS = 12
+local LETHAL_DROP_SWEEP_STUDS = 12
+local MAX_VFX_DISTANCE = 200
+local MAX_VFX_BOXES = 10
 local FORTIFICATIONS_FOLDER_NAME = "Fortifications"
 
 local SLEDGE_DAMAGE_BY_ROLE: { [MemberRole]: number } = {
@@ -276,16 +282,18 @@ local serviceTrove: TroveLike? = nil
 local destructionRemote: RemoteEvent? = nil
 
 local buildingsById: { [BuildingId]: BuildingRecord } = {}
-local buildingsByModel: { [Model]: BuildingRecord } = {}
+local buildingsByModel: { [Instance]: BuildingRecord } = {}
 local membersById: { [MemberId]: MemberRecord } = {}
 local partToMemberRecord: { [BasePart]: MemberRecord } = {}
 local watchedFolders: { [Instance]: boolean } = {}
 local bakedParts: { [BasePart]: boolean } = {}
 
 local pendingPublishes: { PendingPublish } = {}
+local pendingReadHead = 1
 local pendingPublishSet: { [string]: boolean } = {}
 
 local sledgeCooldowns: { [number]: number } = {}
+local vfxSeedCounter = 0
 
 local isInitialized = false
 local isStarted = false
@@ -295,6 +303,15 @@ local nextIdCounter = 0
 local function allocateId(prefix: string): string
 	nextIdCounter += 1
 	return string.format("%s_%d_%s", prefix, nextIdCounter, string.sub(HttpService:GenerateGUID(false), 1, 6))
+end
+
+-- P1-03: remove todas as referências fortes de um proxy antes de destruí-lo.
+local function retirePart(part: BasePart, destroyInstance: boolean?)
+	partToMemberRecord[part] = nil
+	bakedParts[part] = nil
+	if destroyInstance ~= false and part.Parent ~= nil then
+		part:Destroy()
+	end
 end
 
 local function queueChunkPublish(memberRec: MemberRecord, chunkKey: ChunkKey)
@@ -309,11 +326,33 @@ local function queueChunkPublish(memberRec: MemberRecord, chunkKey: ChunkKey)
 	})
 end
 
-local function publishChunkBoxes(memberRec: MemberRecord, chunkKey: ChunkKey, budgetRemaining: number): number
+local function dequeueChunkPublish(): PendingPublish?
+	if pendingReadHead > #pendingPublishes then
+		if #pendingPublishes > 0 then
+			table.clear(pendingPublishes)
+			pendingReadHead = 1
+		end
+		return nil
+	end
+	local job = pendingPublishes[pendingReadHead]
+	pendingReadHead += 1
+	if pendingReadHead > #pendingPublishes then
+		table.clear(pendingPublishes)
+		pendingReadHead = 1
+	end
+	return job
+end
+
+-- P1-01: publicação atômica por chunk — prepara novas Parts fora do Workspace e troca sem yield.
+local function publishChunkBoxes(
+	memberRec: MemberRecord,
+	chunkKey: ChunkKey,
+	budgetRemaining: number
+): (number, boolean)
 	local member = memberRec.Data
 	local chunk = member.Chunks[chunkKey]
 	if chunk == nil or memberRec.Broken then
-		return 0
+		return 0, true
 	end
 
 	local desiredBoxes = GreedyBoxes.MeshChunk(member, chunk)
@@ -328,40 +367,60 @@ local function publishChunkBoxes(memberRec: MemberRecord, chunkKey: ChunkKey, bu
 		memberRec.ChunkParts[chunkKey] = existingMap
 	end
 
-	local changes = 0
-
-	-- Remove caixas obsoletas
-	local toRemove: { string } = {}
-	for key, part in pairs(existingMap) do
+	local toRemoveKeys: { string } = {}
+	for key in pairs(existingMap) do
 		if desiredByKey[key] == nil then
-			table.insert(toRemove, key)
-			partToMemberRecord[part] = nil
-			part:Destroy()
-			changes += 1
+			table.insert(toRemoveKeys, key)
 		end
 	end
-	for _, key in ipairs(toRemove) do
-		existingMap[key] = nil
-	end
 
-	-- Cria apenas caixas novas (reaproveita caixas inalteradas)
+	local toCreateSpecs: { BoxSpec } = {}
 	for key, spec in pairs(desiredByKey) do
 		if existingMap[key] == nil then
-			if changes >= budgetRemaining and budgetRemaining > 0 then
-				-- Adia restante para o próximo frame se orçamento estourou
-				queueChunkPublish(memberRec, chunkKey)
-				break
-			end
-			local part = makeBoxPart(member, spec, memberRec.Container)
-			existingMap[key] = part
-			partToMemberRecord[part] = memberRec
-			bakedParts[part] = true
-			changes += 1
+			table.insert(toCreateSpecs, spec)
+		end
+	end
+
+	local totalOps = #toRemoveKeys + #toCreateSpecs
+	if totalOps == 0 then
+		chunk.Dirty = false
+		return 0, true
+	end
+
+	-- Nunca remove caixas antigas sem orçamento para publicar o lote completo do chunk
+	if budgetRemaining > 0 and budgetRemaining < MAX_PUBLISH_CHANGES_PER_STEP and totalOps > budgetRemaining then
+		queueChunkPublish(memberRec, chunkKey)
+		return 0, false
+	end
+
+	-- 1. Prepara TODAS as novas BaseParts fora do Workspace
+	local stagedNew: { { Key: string, Part: BasePart } } = {}
+	for _, spec in ipairs(toCreateSpecs) do
+		local part = makeBoxPart(member, spec, memberRec.Container)
+		-- makeBoxPart já parenteia em Container; criamos fora desvinculando e re-parentando atomicamente
+		part.Parent = nil
+		table.insert(stagedNew, { Key = spec.Key, Part = part })
+	end
+
+	-- 2. Troca atômica sem yield: publica novas e aposenta antigas
+	local targetParent = memberRec.Container
+	for _, item in ipairs(stagedNew) do
+		item.Part.Parent = targetParent
+		existingMap[item.Key] = item.Part
+		partToMemberRecord[item.Part] = memberRec
+		bakedParts[item.Part] = true
+	end
+
+	for _, key in ipairs(toRemoveKeys) do
+		local oldPart = existingMap[key]
+		existingMap[key] = nil
+		if oldPart ~= nil then
+			retirePart(oldPart, true)
 		end
 	end
 
 	chunk.Dirty = false
-	return changes
+	return totalOps, true
 end
 
 local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePart)
@@ -507,6 +566,125 @@ local function ensureBuildingFoundationRoot(building: BuildingRecord)
 	building.PortsDirty = true
 end
 
+local function cleanupBuildingRecord(building: BuildingRecord)
+	if buildingsById[building.BuildingId] == nil then
+		return
+	end
+	buildingsById[building.BuildingId] = nil
+	buildingsByModel[building.Model] = nil
+
+	for memberId, rec in pairs(building.MemberRecords) do
+		rec.Broken = true
+		membersById[memberId] = nil
+		for _, chunkMap in pairs(rec.ChunkParts) do
+			for _, part in pairs(chunkMap) do
+				retirePart(part, false)
+			end
+		end
+		table.clear(rec.ChunkParts)
+	end
+	table.clear(building.MemberRecords)
+	table.clear(building.Members)
+	table.clear(building.Ports)
+	table.clear(building.BrokenMembers)
+	table.clear(building.OverloadTimers)
+	table.clear(building.AnalysisCache)
+	table.clear(building.ContactCache)
+end
+
+-- P1-03: registra BasePart avulsa (ex.: Workspace.Fortifications) sem destruir a peça original.
+local function registerStandalonePart(folder: Instance, sourcePart: BasePart)
+	if
+		bakedParts[sourcePart]
+		or buildingsByModel[sourcePart] ~= nil
+		or sourcePart:GetAttribute("VoxelBoxKey") ~= nil
+	then
+		return
+	end
+	if sourcePart.Size.Magnitude < 0.5 then
+		return
+	end
+
+	local role = classifyPartRole(sourcePart)
+	local extents = sourcePart.Size
+	local pitch = computeCellPitchForPart(role, extents)
+	local gridX = math.max(1, math.ceil(extents.X / pitch.X))
+	local gridY = math.max(1, math.ceil(extents.Y / pitch.Y))
+	local gridZ = math.max(1, math.ceil(extents.Z / pitch.Z))
+
+	local bId = allocateId("FortBuilding")
+	local memberId = allocateId("Fort_" .. role)
+	local isFoundation = role == "Foundation"
+
+	local memberData: MemberData = {
+		BuildingId = bId,
+		MemberId = memberId,
+		Role = role,
+		OriginCFrame = sourcePart.CFrame,
+		Extents = extents,
+		CellPitch = pitch,
+		GridX = gridX,
+		GridY = gridY,
+		GridZ = gridZ,
+		MaxCellHP = MAX_HP_BY_ROLE[role],
+		Color = sourcePart.Color,
+		Material = sourcePart.Material,
+		MaterialVariant = sourcePart.MaterialVariant,
+		IsFoundation = isFoundation,
+		ImmuneToRam = isFoundation or sourcePart:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) == true,
+		IntactCapacity = 9999,
+		SelfWeight = 0,
+		Chunks = GridCodec.CreateMemberChunks(gridX, gridY, gridZ),
+	}
+
+	local memberRec: MemberRecord = {
+		Data = memberData,
+		Container = folder,
+		ChunkParts = {
+			[GridCodec.MakeChunkKey(0, 0, 0)] = {
+				["INITIAL_" .. memberId] = sourcePart,
+			},
+		},
+		Broken = false,
+	}
+
+	local building: BuildingRecord = {
+		BuildingId = bId,
+		Model = sourcePart,
+		Members = { [memberId] = memberData },
+		MemberRecords = { [memberId] = memberRec },
+		Ports = {},
+		BrokenMembers = {},
+		OverloadTimers = {},
+		AnalysisCache = {},
+		ContactCache = {},
+		PortsDirty = false,
+		NeedsSupportEval = false,
+		LastAttacker = nil,
+		IsStandalone = true,
+	}
+
+	sourcePart:SetAttribute("VoxelMemberId", memberId)
+	sourcePart:SetAttribute("VoxelBuildingId", bId)
+	sourcePart:SetAttribute("VoxelRole", role)
+	sourcePart:SetAttribute("Destructible", not isFoundation)
+	sourcePart:SetAttribute("DestructibleChunk", not isFoundation)
+
+	buildingsById[bId] = building
+	buildingsByModel[sourcePart] = building
+	membersById[memberId] = memberRec
+	partToMemberRecord[sourcePart] = memberRec
+	bakedParts[sourcePart] = true
+
+	local trove = serviceTrove
+	if trove ~= nil then
+		trove:Connect(sourcePart.Destroying, function()
+			retirePart(sourcePart, false)
+			cleanupBuildingRecord(building)
+		end)
+	end
+end
+
 local function registerBuildingModel(model: Model)
 	if buildingsByModel[model] ~= nil then
 		return
@@ -521,9 +699,12 @@ local function registerBuildingModel(model: Model)
 		Ports = {},
 		BrokenMembers = {},
 		OverloadTimers = {},
+		AnalysisCache = {},
+		ContactCache = {},
 		PortsDirty = true,
 		NeedsSupportEval = false,
 		LastAttacker = nil,
+		IsStandalone = false,
 	}
 	buildingsById[bId] = building
 	buildingsByModel[model] = building
@@ -555,6 +736,9 @@ local function registerBuildingModel(model: Model)
 				bakePartIntoBuilding(building, desc)
 			end
 		end)
+		trove:Connect(model.Destroying, function()
+			cleanupBuildingRecord(building)
+		end)
 	end
 end
 
@@ -567,6 +751,8 @@ local function watchManagedFolder(folder: Instance)
 	for _, child in ipairs(folder:GetChildren()) do
 		if child:IsA("Model") then
 			registerBuildingModel(child)
+		elseif child:IsA("BasePart") and folder.Name == FORTIFICATIONS_FOLDER_NAME then
+			registerStandalonePart(folder, child)
 		end
 	end
 
@@ -576,146 +762,217 @@ local function watchManagedFolder(folder: Instance)
 			local child = childObj :: Instance
 			if child:IsA("Model") then
 				registerBuildingModel(child)
+			elseif child:IsA("BasePart") and folder.Name == FORTIFICATIONS_FOLDER_NAME then
+				registerStandalonePart(folder, child)
 			end
 		end)
 	end
 end
 
-local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxSnapshot }, origin: Vector3)
+-- P1-04: amostra limitada e envio apenas para clientes dentro de MAX_VFX_DISTANCE.
+local function sampleBoxSnapshots(boxes: { RemovedBoxSnapshot }, maxCount: number): { RemovedBoxSnapshot }
+	if #boxes <= maxCount then
+		return boxes
+	end
+	local sampled: { RemovedBoxSnapshot } = {}
+	for index = 1, maxCount do
+		local pick = math.min(#boxes, math.floor((index - 0.5) * #boxes / maxCount) + 1)
+		table.insert(sampled, boxes[pick])
+	end
+	return sampled
+end
+
+local function fireNearbyClients(origin: Vector3, payload: { [string]: unknown })
 	local remote = destructionRemote
-	if remote == nil or #removedBoxes == 0 then
+	if remote == nil then
 		return
 	end
-	remote:FireAllClients({
-		Action = "Carve",
-		eventType = "VoxelCarved",
+	for _, player in ipairs(Players:GetPlayers()) do
+		local character = player.Character
+		local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+		if root == nil or not root:IsA("BasePart") or (root.Position - origin).Magnitude <= MAX_VFX_DISTANCE then
+			remote:FireClient(player, payload)
+		end
+	end
+end
+
+local function broadcastHitVFX(member: MemberData, origin: Vector3)
+	vfxSeedCounter += 1
+	fireNearbyClients(origin, {
+		Action = "Hit",
+		eventType = "ChunkDamaged",
 		BuildingId = member.BuildingId,
 		MemberId = member.MemberId,
-		RemovedBoxes = removedBoxes,
-		Boxes = removedBoxes,
+		ImpactPos = origin,
 		Center = origin,
 		Origin = origin,
 		Color = member.Color,
 		Material = member.Material,
+		MaterialVariant = member.MaterialVariant,
+		Seed = vfxSeedCounter,
 	})
 end
 
-local function collapseMemberIsland(
-	building: BuildingRecord,
-	memberIds: { MemberId },
-	reason: "Disconnected" | "Overload"
-)
-	if #memberIds == 0 then
+local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxSnapshot }, origin: Vector3)
+	if #removedBoxes == 0 then
 		return
 	end
+	vfxSeedCounter += 1
+	fireNearbyClients(origin, {
+		Action = "Carve",
+		eventType = "VoxelCarved",
+		BuildingId = member.BuildingId,
+		MemberId = member.MemberId,
+		RemovedBoxes = sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
+		Center = origin,
+		Origin = origin,
+		Color = member.Color,
+		Material = member.Material,
+		MaterialVariant = member.MaterialVariant,
+		Seed = vfxSeedCounter,
+	})
+end
 
+-- P0-01 + P0-02: colapso por ilha física independente (suporta remoção parcial dentro do mesmo membro)
+-- e confirmação de letalidade contra as caixas realmente sólidas da ilha (ignorando buracos).
+local function collapseDisconnectedIsland(building: BuildingRecord, island: Types.DisconnectedIsland)
 	local removedBoxes: { RemovedBoxSnapshot } = {}
-	local fallingMembers: { MemberData } = {}
-	local fallingCells = 0
-	local slabFalling = false
-	local minP = Vector3.new(math.huge, math.huge, math.huge)
-	local maxP = Vector3.new(-math.huge, -math.huge, -math.huge)
+	local solidBoxesForSweep: { { CFrame: CFrame, Size: Vector3 } } = {}
+	local fullMemberSet: { [MemberId]: boolean } = {}
+	for _, mId in ipairs(island.FullMemberIds) do
+		fullMemberSet[mId] = true
+	end
+	local affectedMemberIds: { MemberId } = {}
+	local firstColor: Color3? = nil
+	local firstMaterial: Enum.Material? = nil
 
-	for _, memberId in ipairs(memberIds) do
-		if building.BrokenMembers[memberId] then
-			continue
-		end
-		building.BrokenMembers[memberId] = true
+	for memberId, cellIds in pairs(island.CellsByMember) do
 		local rec = building.MemberRecords[memberId]
 		if rec == nil or rec.Broken then
 			continue
 		end
-		rec.Broken = true
-
 		local member = rec.Data
-		local solidCells = 0
-		for _, chunk in pairs(member.Chunks) do
-			solidCells += chunk.SolidCount
+		if firstColor == nil then
+			firstColor = member.Color
+			firstMaterial = member.Material
 		end
-		if solidCells > 0 then
-			fallingCells += solidCells
-			slabFalling = slabFalling
-				or (
-					member.Role == "Slab"
-					and solidCells >= 4
-					and solidCells * 2 >= member.GridX * member.GridY * member.GridZ
-				)
-			table.insert(fallingMembers, member)
-		end
-		building.OverloadTimers[memberId] = nil
-		local half = member.Extents * 0.5
-		local pos = member.OriginCFrame.Position
-		minP = Vector3.new(
-			math.min(minP.X, pos.X - half.X),
-			math.min(minP.Y, pos.Y - half.Y),
-			math.min(minP.Z, pos.Z - half.Z)
-		)
-		maxP = Vector3.new(
-			math.max(maxP.X, pos.X + half.X),
-			math.max(maxP.Y, pos.Y + half.Y),
-			math.max(maxP.Z, pos.Z + half.Z)
-		)
+		table.insert(affectedMemberIds, memberId)
 
-		for _, chunkMap in pairs(rec.ChunkParts) do
-			for _, part in pairs(chunkMap) do
+		if fullMemberSet[memberId] then
+			building.BrokenMembers[memberId] = true
+			rec.Broken = true
+			building.AnalysisCache[memberId] = nil
+
+			for _, chunkMap in pairs(rec.ChunkParts) do
+				for _, part in pairs(chunkMap) do
+					table.insert(removedBoxes, {
+						CFrame = part.CFrame,
+						Size = part.Size,
+						Color = part.Color,
+						Material = part.Material,
+						MaterialVariant = part.MaterialVariant,
+					})
+					table.insert(solidBoxesForSweep, { CFrame = part.CFrame, Size = part.Size })
+					retirePart(part, true)
+				end
+			end
+			table.clear(rec.ChunkParts)
+			if not building.IsStandalone and rec.Container.Parent ~= nil then
+				rec.Container:Destroy()
+			end
+			onAnchorInvalidatedSignal:Fire(memberId, -1)
+		else
+			-- Colapso parcial: remove apenas as células desconectadas desta ilha e mantém o membro vivo
+			local dirtyChunks: { [ChunkKey]: boolean } = {}
+			for _, cellId in ipairs(cellIds) do
+				local gx, gy, gz = GridCodec.UnpackCellId(member, cellId)
+				local cellCenterLocal, cellSize = GridCodec.GetCellLocalBounds(member, gx, gy, gz)
+				local worldCF = member.OriginCFrame * CFrame.new(cellCenterLocal)
 				table.insert(removedBoxes, {
-					CFrame = part.CFrame,
-					Size = part.Size,
-					Color = part.Color,
-					Material = part.Material,
-					MaterialVariant = part.MaterialVariant,
+					CFrame = worldCF,
+					Size = cellSize,
+					Color = member.Color,
+					Material = member.Material,
+					MaterialVariant = member.MaterialVariant,
 				})
-				partToMemberRecord[part] = nil
-				part:Destroy()
+				table.insert(solidBoxesForSweep, { CFrame = worldCF, Size = cellSize })
+
+				local cx = math.floor(gx / GridCodec.CHUNK_SIZE)
+				local cy = math.floor(gy / GridCodec.CHUNK_SIZE)
+				local cz = math.floor(gz / GridCodec.CHUNK_SIZE)
+				local chunkKey = GridCodec.MakeChunkKey(cx, cy, cz)
+				local chunk = member.Chunks[chunkKey]
+				if chunk ~= nil then
+					GridCodec.ForceClearCell(
+						chunk,
+						gx - cx * GridCodec.CHUNK_SIZE,
+						gy - cy * GridCodec.CHUNK_SIZE,
+						gz - cz * GridCodec.CHUNK_SIZE,
+						member.MaxCellHP
+					)
+					dirtyChunks[chunkKey] = true
+				end
+				onAnchorInvalidatedSignal:Fire(memberId, cellId)
+			end
+			for chunkKey in pairs(dirtyChunks) do
+				queueChunkPublish(rec, chunkKey)
 			end
 		end
-		table.clear(rec.ChunkParts)
-		if rec.Container.Parent ~= nil then
-			rec.Container:Destroy()
-		end
-
-		onAnchorInvalidatedSignal:Fire(memberId, -1)
 	end
 
 	if #removedBoxes == 0 then
 		return
 	end
 
-	local boundsCenter = (minP + maxP) * 0.5
-	local boundsSize = maxP - minP + Vector3.new(2, 6, 2)
+	local boundsCenter = (island.WorldMin + island.WorldMax) * 0.5
+	local boundsSize = island.WorldMax - island.WorldMin + Vector3.new(2, LETHAL_DROP_SWEEP_STUDS, 2)
 
-	if slabFalling or fallingCells >= LETHAL_COLLAPSE_MIN_CELLS then
-		local damagedHumanoids: { [Humanoid]: boolean } = {}
-		for _, member in ipairs(fallingMembers) do
-			local sweptCFrame = member.OriginCFrame - Vector3.yAxis * 2
-			local sweptSize = member.Extents + Vector3.new(0, 4, 0)
-			for _, part in ipairs(Workspace:GetPartBoundsInBox(sweptCFrame, sweptSize)) do
-				local model = part:FindFirstAncestorOfClass("Model")
-				local hum = if model then model:FindFirstChildOfClass("Humanoid") else nil
-				if hum and hum.Health > 0 and not damagedHumanoids[hum] then
-					damagedHumanoids[hum] = true
-					hum:TakeDamage(hum.MaxHealth)
+	-- P0-02: limiar letal aplicado INDIVIDUALMENTE à ilha física, confirmando contra caixas realmente sólidas
+	if island.HasSubstantialSlab or island.TotalSolidCells >= LETHAL_COLLAPSE_MIN_CELLS then
+		local broadCenter = boundsCenter - Vector3.new(0, LETHAL_DROP_SWEEP_STUDS * 0.5, 0)
+		local broadHitParts = Workspace:GetPartBoundsInBox(CFrame.new(broadCenter), boundsSize)
+		local candidateHumanoids: { [Humanoid]: Model } = {}
+		for _, part in ipairs(broadHitParts) do
+			local model = part:FindFirstAncestorOfClass("Model")
+			local hum = if model then model:FindFirstChildOfClass("Humanoid") else nil
+			if hum and hum.Health > 0 then
+				candidateHumanoids[hum] = model :: Model
+			end
+		end
+
+		local killed: { [Humanoid]: boolean } = {}
+		if next(candidateHumanoids) ~= nil then
+			for _, box in ipairs(solidBoxesForSweep) do
+				local sweptCF = box.CFrame - Vector3.new(0, LETHAL_DROP_SWEEP_STUDS * 0.5, 0)
+				local sweptSize = box.Size + Vector3.new(0, LETHAL_DROP_SWEEP_STUDS, 0)
+				for _, part in ipairs(Workspace:GetPartBoundsInBox(sweptCF, sweptSize)) do
+					local model = part:FindFirstAncestorOfClass("Model")
+					local hum = if model then model:FindFirstChildOfClass("Humanoid") else nil
+					if hum and candidateHumanoids[hum] ~= nil and not killed[hum] and hum.Health > 0 then
+						killed[hum] = true
+						hum:TakeDamage(hum.MaxHealth)
+					end
 				end
 			end
 		end
 	end
 
-	local remote = destructionRemote
-	if remote ~= nil then
-		remote:FireAllClients({
-			Action = "Collapse",
-			eventType = "StructureCollapsed",
-			BuildingId = building.BuildingId,
-			MemberIds = memberIds,
-			RemovedBoxes = removedBoxes,
-			Boxes = removedBoxes,
-			Center = boundsCenter,
-			Origin = boundsCenter,
-			WorldBoundsCenter = boundsCenter,
-			WorldBoundsSize = boundsSize,
-			Reason = reason,
-		})
-	end
+	vfxSeedCounter += 1
+	fireNearbyClients(boundsCenter, {
+		Action = "Collapse",
+		eventType = "StructureCollapsed",
+		BuildingId = building.BuildingId,
+		MemberIds = affectedMemberIds,
+		RemovedBoxes = sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
+		Center = boundsCenter,
+		Origin = boundsCenter,
+		Color = firstColor or Color3.fromRGB(130, 122, 112),
+		Material = firstMaterial or Enum.Material.Concrete,
+		WorldBoundsCenter = boundsCenter,
+		WorldBoundsSize = boundsSize,
+		Reason = island.Reason,
+		Seed = vfxSeedCounter,
+	})
 end
 
 local function applyCarveToMember(
@@ -731,7 +988,12 @@ local function applyCarveToMember(
 
 	local carveRes = Carve.ApplyShape(member, shape)
 	if carveRes.RemovedCells <= 0 then
-		return carveRes.DamagedCells > 0
+		-- P2-01: feedback imediato em danos parciais (ex.: 1º golpe da Marreta)
+		if carveRes.DamagedCells > 0 then
+			broadcastHitVFX(member, worldOrigin)
+			return true
+		end
+		return false
 	end
 
 	local removedSnapshots: { RemovedBoxSnapshot } = {}
@@ -897,17 +1159,27 @@ function DestructionService.ApplyExplosion(
 end
 
 local function stepSupportAndPublish(dt: number)
-	-- 1. Publica chunks sujos respeitando orçamento de ~64 alterações/passo
+	-- 1. Publica chunks sujos atomicamente respeitando orçamento de ~64 alterações/passo (fila O(1))
 	local budget = MAX_PUBLISH_CHANGES_PER_STEP
-	while budget > 0 and #pendingPublishes > 0 do
-		local job = table.remove(pendingPublishes, 1) :: PendingPublish
-		pendingPublishSet[job.MemberRec.Data.MemberId .. "|" .. job.ChunkKey] = nil
-		local used = publishChunkBoxes(job.MemberRec, job.ChunkKey, budget)
+	while budget > 0 do
+		local job = dequeueChunkPublish()
+		if job == nil then
+			break
+		end
+		local token = job.MemberRec.Data.MemberId .. "|" .. job.ChunkKey
+		pendingPublishSet[token] = nil
+		local used, published = publishChunkBoxes(job.MemberRec, job.ChunkKey, budget)
 		budget -= used
+		if not published then
+			break
+		end
 	end
 
-	-- 2. Avalia BFS + capacidade de carga (janela 0.15s) nos prédios afetados ou sob sobrecarga
+	-- 2. Avalia BFS por componentes + cache incremental + janela 0.15s nos prédios afetados ou sob sobrecarga
 	for _, building in pairs(buildingsById) do
+		if building.IsStandalone then
+			continue
+		end
 		local hasActiveOverload = false
 		for _, timer in pairs(building.OverloadTimers) do
 			if timer > 0 then
@@ -921,6 +1193,7 @@ local function stepSupportAndPublish(dt: number)
 
 		if building.PortsDirty then
 			building.Ports = SupportGraph.BuildContactPorts(building.Members)
+			table.clear(building.ContactCache)
 			building.PortsDirty = false
 		end
 
@@ -929,15 +1202,19 @@ local function stepSupportAndPublish(dt: number)
 			building.Ports,
 			building.BrokenMembers,
 			building.OverloadTimers,
-			dt
+			dt,
+			building.AnalysisCache,
+			building.ContactCache
 		)
 		building.NeedsSupportEval = #eval.OverloadedIds > 0
 
-		if #eval.DisconnectedIds > 0 then
-			collapseMemberIsland(building, eval.DisconnectedIds, "Disconnected")
+		for _, island in ipairs(eval.DisconnectedIslands) do
+			collapseDisconnectedIsland(building, island)
 		end
-		if #eval.FailedOverloadIds > 0 then
-			collapseMemberIsland(building, eval.FailedOverloadIds, "Overload")
+		if #eval.FailedOverloadIslands > 0 then
+			for _, island in ipairs(eval.FailedOverloadIslands) do
+				collapseDisconnectedIsland(building, island)
+			end
 			building.NeedsSupportEval = true
 		end
 	end
@@ -1076,6 +1353,7 @@ function DestructionService.Shutdown()
 	table.clear(watchedFolders)
 	table.clear(bakedParts)
 	table.clear(pendingPublishes)
+	pendingReadHead = 1
 	table.clear(pendingPublishSet)
 	table.clear(sledgeCooldowns)
 
