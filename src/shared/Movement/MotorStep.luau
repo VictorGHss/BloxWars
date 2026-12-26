@@ -174,8 +174,16 @@ function MotorStep.Step(
 		local shouldRelease: boolean
 		if useOSSPendulum == true then
 			gravityScale = OSSGrapplePendulum.GetGravityScale(state.Hook, sensors.Position)
-			accel, shouldRelease =
-				OSSGrapplePendulum.StepPendulum(state.Hook, input, sensors.Position, sensors.Velocity, dt)
+			local okStep, stepAccel, stepRelease =
+				pcall(OSSGrapplePendulum.StepPendulum, state.Hook, input, sensors.Position, sensors.Velocity, dt)
+			if okStep then
+				accel = stepAccel
+				shouldRelease = stepRelease
+			else
+				-- Fallback seguro: nunca deixa forças residuais nem interrompe o loop de simulação
+				accel = Vector3.zero
+				shouldRelease = true
+			end
 		else
 			gravityScale = GrapplePhysics.GetGravityScale(state.Hook, sensors.Position)
 			accel, shouldRelease = GrapplePhysics.StepGrapple(state.Hook, input, sensors.Position, sensors.Velocity, dt)

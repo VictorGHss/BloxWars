@@ -74,13 +74,13 @@ function OSSGrapplePendulum.StepPendulum(
 		latAccel = w * (addSpeed / math.max(dt, 1e-4))
 	end
 
-	-- 4. Liberação automática por passagem de slingshot (>90°) apenas sem intenção de órbita
+	-- 4. Liberação automática por passagem de slingshot (>90°) apenas sem intenção de órbita/reverso
 	local initHoriz = Vector3.new(hook.InitialHorizDir.X, 0, hook.InitialHorizDir.Z)
 	if r.Y < 4 and initHoriz.Magnitude > 1e-4 then
 		local initUnit = initHoriz.Unit
 		local horizPosOffset = Vector3.new(hook.AnchorPosition.X - position.X, 0, hook.AnchorPosition.Z - position.Z)
 		local horizVel = Vector3.new(relVel.X, 0, relVel.Z)
-		local hasOrbitIntent = math.abs(input.MoveVector.X) >= 0.25 or input.MoveVector.Z > 0.25
+		local hasOrbitIntent = math.abs(input.MoveVector.X) >= 0.25 or input.MoveVector.Y <= -0.25
 		if horizPosOffset:Dot(initUnit) < 0 and horizVel:Dot(initUnit) > 10 and not hasOrbitIntent then
 			return Vector3.zero, true, "SlingshotPass"
 		end
@@ -138,32 +138,67 @@ function OSSGrapplePendulum.RunSelfTest(): (boolean, string)
 		RailStart = nil,
 		RailEnd = nil,
 	}
-	local input: Types.InputCommand = {
-		MoveVector = Vector3.new(1, 0, 0),
-		MoveWorldDir = Vector3.new(1, 0, 0),
-		CameraForward = Vector3.new(0, 0, -1),
-		CameraLook = Vector3.new(0, 0.2, -0.98).Unit,
-		SprintHeld = false,
-		SprintPressed = false,
-		JumpHeld = false,
-		JumpPressed = false,
-		CrouchHeld = false,
-		CrouchPressed = false,
-		CrouchReleased = false,
-		DivePressed = false,
-		ADSHeld = false,
-		ADSPressed = false,
-		HookCancelPressed = false,
-		WingsuitTogglePressed = false,
-		SpeedModifier = 1,
-	}
+	local function makeInput(moveVec: Vector2, worldDir: Vector3): Types.InputCommand
+		return {
+			MoveVector = moveVec,
+			MoveWorldDir = worldDir,
+			CameraForward = Vector3.new(0, 0, -1),
+			CameraLook = Vector3.new(0, 0.2, -0.98).Unit,
+			SprintHeld = false,
+			SprintPressed = false,
+			JumpHeld = false,
+			JumpPressed = false,
+			CrouchHeld = false,
+			CrouchPressed = false,
+			CrouchReleased = false,
+			DivePressed = false,
+			ADSHeld = false,
+			ADSPressed = false,
+			HookCancelPressed = false,
+			WingsuitTogglePressed = false,
+			SpeedModifier = 1,
+		}
+	end
 
-	-- Velocidade tangencial pura gera força centrípeta real em direção à âncora
-	local accel, released = OSSGrapplePendulum.StepPendulum(hook, input, Vector3.zero, Vector3.new(30, 0, 0), 1 / 60)
+	-- 1. Velocidade tangencial pura gera força centrípeta real em direção à âncora (Vector2 real)
+	local accel, released = OSSGrapplePendulum.StepPendulum(
+		hook,
+		makeInput(Vector2.new(1, 0), Vector3.new(1, 0, 0)),
+		Vector3.zero,
+		Vector3.new(30, 0, 0),
+		1 / 60
+	)
 	if released or accel.Z >= 0 or accel.Y <= 0 then
 		return false, "Pêndulo OSS deveria gerar força centrípeta e tração em direção à âncora."
 	end
-	return true, "OSSGrapplePendulum OK (pêndulo centrípeto, slingshot lateral/reverso e gravidade adaptativa)."
+
+	-- 2. Regressão BLOX-OSS-MOVEMENT-02: testar neutro, W/A/S/D e diagonais com Vector2 em âncora baixa (r.Y < 4)
+	hook.AnchorPosition = Vector3.new(0, 2, -20)
+	hook.RestLength = 20
+	local cases: { { Vec: Vector2, Dir: Vector3 } } = {
+		{ Vec = Vector2.zero, Dir = Vector3.zero },
+		{ Vec = Vector2.new(0, 1), Dir = Vector3.new(0, 0, -1) },
+		{ Vec = Vector2.new(0, -1), Dir = Vector3.new(0, 0, 1) },
+		{ Vec = Vector2.new(-1, 0), Dir = Vector3.new(-1, 0, 0) },
+		{ Vec = Vector2.new(1, 0), Dir = Vector3.new(1, 0, 0) },
+		{ Vec = Vector2.new(0.707, 0.707), Dir = Vector3.new(0.707, 0, -0.707) },
+		{ Vec = Vector2.new(-0.707, -0.707), Dir = Vector3.new(-0.707, 0, 0.707) },
+	}
+	for _, c in ipairs(cases) do
+		local okStep, _a, _rel = pcall(
+			OSSGrapplePendulum.StepPendulum,
+			hook,
+			makeInput(c.Vec, c.Dir),
+			Vector3.new(0, 0, -25),
+			Vector3.new(0, 0, -20),
+			1 / 60
+		)
+		if not okStep then
+			return false, "StepPendulum falhou com Vector2 em caso de input."
+		end
+	end
+
+	return true, "OSSGrapplePendulum OK (Vector2 real neutro/WASD/diagonais, pêndulo centrípeto e slingshot)."
 end
 
 return table.freeze(OSSGrapplePendulum)
