@@ -80,6 +80,9 @@ type VehicleRecord = {
 	RamCooldownUntil: number,
 	RamVelocity: Vector3,
 	RamMotionAt: number,
+	RamSamplePosition: Vector3,
+	RamSampleAt: number,
+	RamDiagnosticAt: number,
 	IsDestroyed: boolean,
 }
 
@@ -569,6 +572,9 @@ local function spawnVehicle(spawnSpec: SpawnPointSpec)
 		RamCooldownUntil = 0,
 		RamVelocity = Vector3.zero,
 		RamMotionAt = -math.huge,
+		RamSamplePosition = chassis.Position,
+		RamSampleAt = os.clock(),
+		RamDiagnosticAt = -math.huge,
 		IsDestroyed = false,
 	}
 
@@ -1139,6 +1145,51 @@ local function stepVehicles(dt: number)
 			record.Model:SetAttribute("Health", math.round(record.Health))
 		end
 
+		if record.Config.CanRamDestructibleHouses then
+			local chassis = record.Chassis
+			local elapsed = nowLocal - record.RamSampleAt
+			if elapsed >= 0.12 then
+				local displacement = chassis.Position - record.RamSamplePosition
+				local observed = Vector3.new(displacement.X, 0, displacement.Z) / elapsed
+				record.RamSamplePosition = chassis.Position
+				record.RamSampleAt = nowLocal
+				if
+					observed.Magnitude >= RAM_MIN_SPEED_STUDS
+					and observed.Magnitude <= record.Config.MaxSpeedStudsPerSec * 1.5
+					and observed:Dot(chassis.CFrame.LookVector) > observed.Magnitude * 0.5
+				then
+					record.RamVelocity = observed
+					record.RamMotionAt = nowLocal
+				end
+			end
+		end
+		local function ramDiagnostic(reason: string, part: BasePart?, point: Vector3?, result: boolean?)
+			if Workspace:GetAttribute("VehicleRamDiagnostics") ~= true or nowLocal < record.RamDiagnosticAt then
+				return
+			end
+			record.RamDiagnosticAt = nowLocal + 0.75
+			local owner = record.Chassis:GetNetworkOwner()
+			warn(
+				"[VehicleRam]",
+				record.VehicleId,
+				"speed",
+				record.RamVelocity.Magnitude,
+				"physicsSpeed",
+				record.Chassis.AssemblyLinearVelocity.Magnitude,
+				"owner",
+				if owner then owner.UserId else "server",
+				"collider",
+				if part then part:GetFullName() else "-",
+				"point",
+				point,
+				reason,
+				"damage",
+				result
+			)
+		end
+		if record.Config.CanRamDestructibleHouses and nowLocal - record.RamMotionAt > 1.2 then
+			ramDiagnostic("no recent qualifying forward displacement", nil, nil, nil)
+		end
 		if
 			record.Config.CanRamDestructibleHouses
 			and destruction ~= nil
@@ -1164,18 +1215,27 @@ local function stepVehicles(dt: number)
 			params.FilterType = Enum.RaycastFilterType.Exclude
 			params.FilterDescendantsInstances = { record.Model }
 			params.RespectCanCollide = true
+			if #candidates == 0 then
+				ramDiagnostic("no frontal overlap", nil, nil, nil)
+			end
 			for _, part in ipairs(candidates) do
+				if part:GetAttribute("VoxelMemberId") == nil then
+					ramDiagnostic("not a voxel collider", part, nil, nil)
+					continue
+				end
 				if
 					part:HasTag(Constants.TAGS.StructuralColumn)
 					or part:GetAttribute("IsStructuralColumn") == true
 					or part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) == true
 					or part:GetAttribute("IsFoundation") == true
 				then
+					ramDiagnostic("protected structure", part, nil, nil)
 					continue
 				end
 				local point = part:GetClosestPointOnSurface(front)
 				local p = cf:PointToObjectSpace(point)
 				if math.abs(p.X) > half.X + 0.1 or math.abs(p.Y) > half.Y or math.abs(p.Z + half.Z) > 0.4 then
+					ramDiagnostic("outside frontal contact", part, point, nil)
 					continue
 				end
 				local delta = point - chassis.Position
@@ -1183,6 +1243,7 @@ local function stepVehicles(dt: number)
 					then Workspace:Raycast(chassis.Position, delta.Unit * (delta.Magnitude + 0.15), params)
 					else nil
 				if hit == nil or hit.Instance ~= part then
+					ramDiagnostic("contact occluded", part, point, nil)
 					continue
 				end
 				local driver: Player? = nil
@@ -1192,7 +1253,15 @@ local function stepVehicles(dt: number)
 						break
 					end
 				end
-				if destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, hit.Position, hit.Normal) then
+				if destruction.ApplyExplosion ~= nil then
+					destruction.ApplyExplosion(hit.Position, 5.5, 220, driver, "VehicleRam")
+					ramDiagnostic("explosion dispatched; API returns no result", part, hit.Position, nil)
+					record.RamCooldownUntil = nowLocal + 0.35
+					break
+				end
+				local damaged = destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, hit.Position, hit.Normal)
+				ramDiagnostic("direct damage result", part, hit.Position, damaged)
+				if damaged then
 					record.RamCooldownUntil = nowLocal + 0.35
 					break
 				end
@@ -1286,22 +1355,6 @@ function VehicleService.Start()
 		spawnVehicle(spec)
 	end
 
-	trove:Connect(RunService.PreSimulation, function()
-		for _, record in pairs(vehiclesById) do
-			if record.Config.CanRamDestructibleHouses and not record.IsDestroyed then
-				local v = record.Chassis.AssemblyLinearVelocity
-				local horizontal = Vector3.new(v.X, 0, v.Z)
-				local forward = record.Chassis.CFrame.LookVector
-				if
-					horizontal.Magnitude >= RAM_MIN_SPEED_STUDS
-					and horizontal:Dot(forward) > horizontal.Magnitude * 0.5
-				then
-					record.RamVelocity = horizontal
-					record.RamMotionAt = os.clock()
-				end
-			end
-		end
-	end)
 	local accum = 0
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
 		local dt = dtObj :: number
