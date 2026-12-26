@@ -22,8 +22,8 @@ type StructureKind = "House" | "Building"
 type StructureRecord = {
 	model: Model,
 	kind: StructureKind,
-	initialCount: number,
-	activeParts: { [BasePart]: boolean },
+	initialWeight: number,
+	activeParts: { [BasePart]: number },
 	lastAttacker: Player?,
 	isCollapsing: boolean,
 	hasCollapsed: boolean,
@@ -41,6 +41,11 @@ local SLEDGEHAMMER_MAX_IMPACT_DISTANCE = 10
 local EXPLOSIVE_COOLDOWN_SECONDS = 0.25
 local EXPLOSIVE_MAX_DISTANCE = 120
 local EXPLOSIVE_MAX_PART_OFFSET = 20
+local MIN_SUBDIVIDE_SIZE = 1.5
+-- At 2.4 studs, each child spans 80% of the nominal minimum.
+local SUBDIVIDE_THRESHOLD = MIN_SUBDIVIDE_SIZE * 8 / 5
+local MAX_SUBDIVIDE_DEPTH = 2
+local MAX_PARTS_PER_STRUCTURE = 180
 local RAM_MAX_DISTANCE = 20
 local SPATIAL_FALLBACK_RADIUS = 3
 local ENGINEER_EXPLOSIVE_MULTIPLIER = 1.25
@@ -196,7 +201,7 @@ local function isImmuneToRam(part: BasePart): boolean
 end
 
 local function isPartDestructibleEligible(part: BasePart): boolean
-	if part:GetAttribute("IsFoundation") == true then
+	if part:GetAttribute("IsFoundation") == true or part:GetAttribute("Foundation") == true then
 		return false
 	end
 	if part:GetAttribute("Destructible") == false then
@@ -284,7 +289,12 @@ local function isLoadBearingForStructure(part: BasePart, kind: StructureKind): b
 	return part:GetAttribute("DestructibleChunk") == true
 end
 
-local function registerDestructiblePart(part: BasePart, record: StructureRecord?, folderKind: string)
+local function registerDestructiblePart(
+	part: BasePart,
+	record: StructureRecord?,
+	folderKind: string,
+	replacementWeight: number?
+)
 	if not isPartDestructibleEligible(part) then
 		return
 	end
@@ -327,8 +337,12 @@ local function registerDestructiblePart(part: BasePart, record: StructureRecord?
 	if record ~= nil then
 		partToStructure[part] = record
 		if isLoadBearingForStructure(part, record.kind) and not record.activeParts[part] then
-			record.activeParts[part] = true
-			record.initialCount += 1
+			local size = part.Size
+			local weight = replacementWeight or (math.max(size.X, size.Z) * size.Y)
+			record.activeParts[part] = weight
+			if replacementWeight == nil then
+				record.initialWeight += weight
+			end
 		end
 	end
 end
@@ -356,7 +370,7 @@ local function registerStructureModel(model: Model, kind: StructureKind, folderK
 	local record: StructureRecord = {
 		model = model,
 		kind = kind,
-		initialCount = 0,
+		initialWeight = 0,
 		activeParts = {},
 		lastAttacker = nil,
 		isCollapsing = false,
@@ -374,7 +388,7 @@ local function registerStructureModel(model: Model, kind: StructureKind, folderK
 	if trove ~= nil then
 		trove:Connect(model.DescendantAdded, function(descObj: unknown)
 			local desc = descObj :: Instance
-			if desc:IsA("BasePart") then
+			if desc:IsA("BasePart") and desc:IsDescendantOf(model) then
 				registerDestructiblePart(desc, record, folderKind)
 			end
 		end)
@@ -489,108 +503,118 @@ local function isPartInsideBuilding(part: BasePart): boolean
 end
 
 local function subdivideWallChunkIfNeeded(targetPart: BasePart, impactPos: Vector3): BasePart
-	if targetPart.Parent == nil then
-		return targetPart
-	end
-
+	local record = partToStructure[targetPart]
 	if
-		targetPart:GetAttribute("DestructibleChunk") ~= true
+		record == nil
+		or record.isCollapsing
+		or targetPart:GetAttribute("DestructibleChunk") ~= true
 		or isStructuralColumn(targetPart)
-		or targetPart:GetAttribute("IsFoundation") == true
+		or isImmuneToRam(targetPart)
 		or targetPart:GetAttribute("StructureType") == "Fortification"
 	then
 		return targetPart
 	end
 
-	local size = targetPart.Size
-	if size.X < 4 and size.Y < 4 and size.Z < 4 then
-		return targetPart
-	end
-
-	local nx = if size.X >= 4 then 2 else 1
-	local ny = if size.Y >= 4 then 2 else 1
-	local nz = if size.Z >= 4 then 2 else 1
-	if nx * ny * nz <= 1 then
-		return targetPart
-	end
-
-	local record = partToStructure[targetPart]
-	local wasLoadBearing = record ~= nil and record.activeParts[targetPart] == true
-	local parentFolderKind = if isPartInsideBuilding(targetPart)
+	local depthAttr = targetPart:GetAttribute("VoxelSubdivisionDepth")
+	local depth = if type(depthAttr) == "number" then depthAttr else 0
+	local axis = targetPart:GetAttribute("VoxelWidthAxis")
+	local splitX = axis == "X" or (axis == nil and targetPart.Size.X >= targetPart.Size.Z)
+	local folderKind = if record.kind == "Building"
 		then Constants.WORKSPACE_FOLDERS.DestructibleBuildings
 		else Constants.WORKSPACE_FOLDERS.DestructibleHouses
 
-	local targetParent = targetPart.Parent
-	local maxHP = getPartMaxHP(targetPart)
-	local structureTypeAttr = targetPart:GetAttribute("StructureType")
-	local sledgehammerHitsAttr = targetPart:GetAttribute("SledgehammerHits")
-	local testRangeAttr = targetPart:GetAttribute("TestRangeGenerated")
-	local baseName = targetPart.Name
-	local baseCFrame = targetPart.CFrame
-	local baseColor = targetPart.Color
-	local baseMaterial = targetPart.Material
-	local baseAnchored = targetPart.Anchored
-	local baseCanCollide = targetPart.CanCollide
-	local baseCastShadow = targetPart.CastShadow
-	local baseTransparency = targetPart.Transparency
-	local baseReflectance = targetPart.Reflectance
+	local partCount: number? = nil
+	while depth < MAX_SUBDIVIDE_DEPTH do
+		local parent = targetPart.Parent
+		local size = targetPart.Size
+		local width = if splitX then size.X else size.Z
+		local span = math.max(width, size.Y)
+		if parent == nil or span < SUBDIVIDE_THRESHOLD then
+			break
+		end
 
-	unregisterPart(targetPart)
-	if wasLoadBearing and record ~= nil then
-		record.initialCount = math.max(0, record.initialCount - 1)
-	end
-
-	local subSize = Vector3.new(size.X / nx, size.Y / ny, size.Z / nz)
-	local chosenSubPart: BasePart? = nil
-	local closestDist = math.huge
-
-	for ix = 1, nx do
-		local offsetX = ((ix - 0.5) / nx - 0.5) * size.X
-		for iy = 1, ny do
-			local offsetY = ((iy - 0.5) / ny - 0.5) * size.Y
-			for iz = 1, nz do
-				local offsetZ = ((iz - 0.5) / nz - 0.5) * size.Z
-
-				local subPart = Instance.new("Part")
-				subPart.Name = baseName .. string.format("_sub_%d_%d_%d", ix, iy, iz)
-				subPart.Size = subSize
-				subPart.CFrame = baseCFrame * CFrame.new(offsetX, offsetY, offsetZ)
-				subPart.Color = baseColor
-				subPart.Material = baseMaterial
-				subPart.Anchored = baseAnchored
-				subPart.CanCollide = baseCanCollide
-				subPart.CastShadow = baseCastShadow
-				subPart.Transparency = baseTransparency
-				subPart.Reflectance = baseReflectance
-
-				subPart:SetAttribute("DestructibleChunk", true)
-				subPart:SetAttribute("MaxHP", maxHP)
-				subPart:SetAttribute("HP", maxHP)
-				subPart:SetAttribute("DamageStage", 0)
-				if structureTypeAttr ~= nil then
-					subPart:SetAttribute("StructureType", structureTypeAttr)
+		if partCount == nil then
+			local count = 0
+			for _, descendant in ipairs(record.model:GetDescendants()) do
+				if descendant:IsA("BasePart") then
+					count += 1
 				end
-				if sledgehammerHitsAttr ~= nil then
-					subPart:SetAttribute("SledgehammerHits", sledgehammerHitsAttr)
-				end
-				if testRangeAttr ~= nil then
-					subPart:SetAttribute("TestRangeGenerated", testRangeAttr)
+			end
+			partCount = count
+		end
+		if partCount + 3 > MAX_PARTS_PER_STRUCTURE then
+			break
+		end
+		partCount += 3
+		depth += 1
+
+		local weight = record.activeParts[targetPart]
+		local attributes = targetPart:GetAttributes()
+		attributes.DestructibleId = nil
+		attributes.VoxelSubdivisionDepth = depth
+		attributes.VoxelWidthAxis = if splitX then "X" else "Z"
+
+		local frame = targetPart.CFrame
+		local localHit = frame:PointToObjectSpace(impactPos)
+		local hitWidth = if splitX then localHit.X else localHit.Z
+		local hitColumn = if hitWidth < 0 then -1 else 1
+		local hitRow = if localHit.Y < 0 then -1 else 1
+		local childSize = if splitX
+			then Vector3.new(size.X / 2, size.Y / 2, size.Z)
+			else Vector3.new(size.X, size.Y / 2, size.Z / 2)
+		local chosen = targetPart
+
+		unregisterPart(targetPart)
+		targetPart.Parent = nil
+		for column = -1, 1, 2 do
+			for row = -1, 1, 2 do
+				local offset = if splitX
+					then Vector3.new(column * width / 4, row * size.Y / 4, 0)
+					else Vector3.new(0, row * size.Y / 4, column * width / 4)
+				local child = Instance.new("Part")
+				child.Name = targetPart.Name .. string.format("_sub_%d_%d", column, row)
+				child.Size = childSize
+				child.CFrame = frame * CFrame.new(offset)
+				child.Color = targetPart.Color
+				child.Material = targetPart.Material
+				child.MaterialVariant = targetPart.MaterialVariant
+				child.Anchored = targetPart.Anchored
+				child.CanCollide = targetPart.CanCollide
+				child.CanQuery = targetPart.CanQuery
+				child.CanTouch = targetPart.CanTouch
+				child.CollisionGroup = targetPart.CollisionGroup
+				child.CastShadow = targetPart.CastShadow
+				child.Transparency = targetPart.Transparency
+				child.Reflectance = targetPart.Reflectance
+				for name, value in pairs(attributes) do
+					child:SetAttribute(name, value)
 				end
 
-				subPart.Parent = targetParent
-				registerDestructiblePart(subPart, record, parentFolderKind)
-
-				local dist = getDistanceToPartSurface(subPart, impactPos)
-				if dist < closestDist then
-					closestDist = dist
-					chosenSubPart = subPart
+				registerDestructiblePart(child, record, folderKind, if weight then weight / 4 else nil)
+				child.Parent = parent
+				if column == hitColumn and row == hitRow then
+					chosen = child
 				end
 			end
 		end
+		targetPart:Destroy()
+		targetPart = chosen
 	end
 
-	targetPart:Destroy()
-	return if chosenSubPart ~= nil then chosenSubPart else targetPart
+	return targetPart
+end
+
+local function getImpactNormal(part: BasePart, position: Vector3): Vector3
+	local point = part.CFrame:PointToObjectSpace(position)
+	local half = part.Size / 2
+	local dx = math.abs(math.abs(point.X) - half.X)
+	local dy = math.abs(math.abs(point.Y) - half.Y)
+	local dz = math.abs(math.abs(point.Z) - half.Z)
+	local normal = if dx <= dy and dx <= dz
+		then Vector3.new(if point.X < 0 then -1 else 1, 0, 0)
+		elseif dy <= dz then Vector3.new(0, if point.Y < 0 then -1 else 1, 0)
+		else Vector3.new(0, 0, if point.Z < 0 then -1 else 1)
+	return part.CFrame:VectorToWorldSpace(normal)
 end
 
 local function creditCollapseKill(humanoid: Humanoid, attacker: Player?)
@@ -713,7 +737,7 @@ local function executeCollapse(record: StructureRecord, boxCFrame: CFrame, boxSi
 
 	for _, descendant in ipairs(record.model:GetDescendants()) do
 		if descendant:IsA("BasePart") then
-			if descendant:GetAttribute("IsFoundation") == true then
+			if descendant:GetAttribute("IsFoundation") == true or descendant:GetAttribute("Foundation") == true then
 				foundationPart = descendant
 			else
 				table.insert(collapsingParts, descendant)
@@ -761,14 +785,14 @@ local function executeCollapse(record: StructureRecord, boxCFrame: CFrame, boxSi
 end
 
 local function checkStructureCollapse(record: StructureRecord)
-	if record.isCollapsing or record.hasCollapsed or record.initialCount <= 0 or record.model.Parent == nil then
+	if record.isCollapsing or record.hasCollapsed or record.initialWeight <= 0 or record.model.Parent == nil then
 		return
 	end
 
-	local activeCount = 0
-	for part in pairs(record.activeParts) do
+	local activeWeight = 0
+	for part, weight in pairs(record.activeParts) do
 		if part.Parent ~= nil then
-			activeCount += 1
+			activeWeight += weight
 		else
 			record.activeParts[part] = nil
 		end
@@ -781,7 +805,7 @@ local function checkStructureCollapse(record: StructureRecord)
 		then thresholdAttr
 		else Constants.COLLAPSE_THRESHOLD_RATIO
 
-	local ratio = activeCount / record.initialCount
+	local ratio = activeWeight / record.initialWeight
 	if ratio >= threshold then
 		return
 	end
@@ -845,9 +869,8 @@ function DestructionService.ApplyAuthoritativeDamage(
 	end
 
 	local hitPos = if impactPos ~= nil then impactPos else targetPart.Position
-	if toolType == "Sledgehammer" then
-		targetPart = subdivideWallChunkIfNeeded(targetPart, hitPos)
-	end
+	local impactNormal = getImpactNormal(targetPart, hitPos)
+	targetPart = subdivideWallChunkIfNeeded(targetPart, hitPos)
 
 	local finalDamage = damage
 	if EXPLOSIVE_TOOLS[toolType] and attacker ~= nil and attacker:GetAttribute("PlayerClass") == "Engineer" then
@@ -882,7 +905,9 @@ function DestructionService.ApplyAuthoritativeDamage(
 				Action = "Hit",
 				Part = targetPart,
 				ImpactPos = hitPos,
+				impactNormal = impactNormal,
 				position = hitPos,
+				size = targetPart.Size,
 				DamageStage = damageStage,
 				HPRatio = hpRatio,
 				Destroyed = false,
@@ -909,6 +934,7 @@ function DestructionService.ApplyAuthoritativeDamage(
 			Action = "Break",
 			Part = nil,
 			ImpactPos = hitPos,
+			impactNormal = impactNormal,
 			position = savedPosition,
 			size = savedSize,
 			DamageStage = 4,
