@@ -166,6 +166,9 @@ local currentTurretYaw = 0
 local currentBarrelPitch = 0
 local fireHeld = false
 local lastFireSent = 0
+local activeBoardToken = 0
+local activeBoardState = "OnFoot"
+local boardTransitionDeadline = 0
 
 local hudFrame: Frame? = nil
 local hudTitle: TextLabel? = nil
@@ -175,6 +178,12 @@ local reticleFrame: Frame? = nil
 
 local isInitialized = false
 local isStarted = false
+
+local function isMenuOrCursorBlocked(): boolean
+	return localPlayer:GetAttribute("CursorUnlocked") == true
+		or localPlayer:GetAttribute("PlusMenuOpen") == true
+		or localPlayer:GetAttribute("GadgetMenuOpen") == true
+end
 
 local function clearConstraints()
 	if linearVel ~= nil then
@@ -478,9 +487,11 @@ local function stepPhysics(dt: number)
 		return
 	end
 
-	local now = os.clock()
-	local isMobilityHit = (model:GetAttribute("MobilityHitUntil") or 0) > now
-	local isEMPSlow = (model:GetAttribute("EMPMobilitySlowUntil") or 0) > now
+	local nowServer = Workspace:GetServerTimeNow()
+	local mobilityHitUntil = model:GetAttribute("MobilityHitUntil")
+	local empSlowUntil = model:GetAttribute("EMPMobilitySlowUntil")
+	local isMobilityHit = type(mobilityHitUntil) == "number" and mobilityHitUntil > nowServer
+	local isEMPSlow = type(empSlowUntil) == "number" and empSlowUntil > nowServer
 	local speedScale = (if isMobilityHit then 0.5 else 1.0) * (if isEMPSlow then 0.6 else 1.0)
 
 	local throttle = 0
@@ -568,20 +579,26 @@ local function stepVisualAndHUD()
 		local _, targetPos = getCameraAimTarget()
 		updateTurretAim(model, chassis, targetPos)
 
-		local autoRate = AUTO_FIRE_WEAPONS[activeMountedWeapon]
-		if fireHeld and autoRate ~= nil and os.clock() - lastFireSent >= autoRate then
-			lastFireSent = os.clock()
-			fireMountedWeapon()
+		if isMenuOrCursorBlocked() or activeBoardState == "Boarding" or activeBoardState == "Exiting" then
+			fireHeld = false
+		else
+			local autoRate = AUTO_FIRE_WEAPONS[activeMountedWeapon]
+			if fireHeld and autoRate ~= nil and os.clock() - lastFireSent >= autoRate then
+				lastFireSent = os.clock()
+				fireMountedWeapon()
+			end
 		end
 	end
 
 	if hudTitle ~= nil and hudHpFill ~= nil and hudStatus ~= nil then
-		local now = os.clock()
+		local nowServer = Workspace:GetServerTimeNow()
 		local hp = model:GetAttribute("Health")
 		local maxHp = config.MaxHealth
 		local hpRatio = if type(hp) == "number" then math.clamp(hp / math.max(1, maxHp), 0, 1) else 1
-		local isMobilityHit = (model:GetAttribute("MobilityHitUntil") or 0) > now
-		local isEMP = (model:GetAttribute("EMPDisabledUntil") or 0) > now
+		local mobilityHitUntil = model:GetAttribute("MobilityHitUntil")
+		local empDisabledUntil = model:GetAttribute("EMPDisabledUntil")
+		local isMobilityHit = type(mobilityHitUntil) == "number" and mobilityHitUntil > nowServer
+		local isEMP = type(empDisabledUntil) == "number" and empDisabledUntil > nowServer
 
 		hudTitle.Text = string.format("%s  •  %s", config.DisplayName, activeSeatRole)
 		hudHpFill.Size = UDim2.fromScale(hpRatio, 1)
@@ -636,37 +653,13 @@ function VehicleClientController.Start()
 	isStarted = true
 	buildHUD(trove)
 
-	local vehicleHumanoid: Humanoid? = nil
-	local function restoreMovement()
-		local humanoid = vehicleHumanoid
-		vehicleHumanoid = nil
-		local character = if humanoid then humanoid.Parent else nil
-		if humanoid and character and character:FindFirstChild("BloxWarsControllerManager") then
-			humanoid.EvaluateStateMachine = false
-		end
-	end
-
 	local function syncSeat()
 		local character = localPlayer.Character
 		local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
-		if vehicleHumanoid ~= humanoid then
-			restoreMovement()
-		end
 		local seat = if humanoid and humanoid.Health > 0 then humanoid.SeatPart else nil
 		local seatModel = if seat then seat:FindFirstAncestorOfClass("Model") else nil
 		if not seatModel or seatModel:GetAttribute("VehicleId") == nil then
 			seat = nil
-		end
-
-		if
-			humanoid
-			and humanoid.Health > 0
-			and (seat ~= nil or localPlayer:GetAttribute("InVehicleControl") == true)
-		then
-			humanoid.EvaluateStateMachine = true
-			vehicleHumanoid = humanoid
-		else
-			restoreMovement()
 		end
 
 		if seat ~= activeSeat then
@@ -676,12 +669,26 @@ function VehicleClientController.Start()
 			end
 		end
 	end
+
+	local function clearFireIfBlocked()
+		if isMenuOrCursorBlocked() then
+			fireHeld = false
+		end
+	end
+
 	trove:Connect(localPlayer:GetAttributeChangedSignal("InVehicleControl"), syncSeat)
+	trove:Connect(localPlayer:GetAttributeChangedSignal("VehicleState"), syncSeat)
+	trove:Connect(localPlayer:GetAttributeChangedSignal("CursorUnlocked"), clearFireIfBlocked)
+	trove:Connect(localPlayer:GetAttributeChangedSignal("PlusMenuOpen"), clearFireIfBlocked)
+	trove:Connect(localPlayer:GetAttributeChangedSignal("GadgetMenuOpen"), clearFireIfBlocked)
+	trove:Connect(UserInputService.WindowFocusReleased, function()
+		fireHeld = false
+	end)
 	trove:Connect(localPlayer.CharacterRemoving, function()
 		detachVehicle()
-		restoreMovement()
+		activeBoardState = "OnFoot"
+		boardTransitionDeadline = 0
 	end)
-	trove:Add(restoreMovement)
 	syncSeat()
 
 	trove:Connect(remote.OnClientEvent, function(rawPayload: unknown)
@@ -699,6 +706,41 @@ function VehicleClientController.Start()
 					else 0
 				spawnWeaponVFX(origin :: Vector3, endPos :: Vector3, isExplosive, radius)
 			end
+		elseif payload["kind"] == "BoardTransition" then
+			local tokenVal = payload["token"]
+			local stateVal = payload["state"]
+			local durationVal = payload["duration"]
+			if type(tokenVal) == "number" then
+				if tokenVal < activeBoardToken then
+					return
+				end
+				activeBoardToken = tokenVal
+			end
+			local state = if type(stateVal) == "string" then stateVal else "OnFoot"
+			local duration = if type(durationVal) == "number" then math.max(0, durationVal) else 0
+			activeBoardState = state
+			if state == "Boarding" or state == "Exiting" then
+				fireHeld = false
+				local timeoutSeconds = duration + 1.5
+				boardTransitionDeadline = os.clock() + timeoutSeconds
+				local capturedToken = activeBoardToken
+				task.delay(timeoutSeconds, function()
+					if
+						activeBoardToken == capturedToken
+						and (activeBoardState == "Boarding" or activeBoardState == "Exiting")
+					then
+						activeBoardState = "OnFoot"
+						boardTransitionDeadline = 0
+						syncSeat()
+					end
+				end)
+			else
+				boardTransitionDeadline = 0
+				if state == "OnFoot" then
+					fireHeld = false
+				end
+				syncSeat()
+			end
 		end
 	end)
 
@@ -712,6 +754,10 @@ function VehicleClientController.Start()
 		elseif input.KeyCode == Enum.KeyCode.X then
 			remote:FireServer({ action = "Countermeasure", vehicleId = "", seatName = "" })
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and activeMountedWeapon ~= nil then
+			if isMenuOrCursorBlocked() or activeBoardState == "Boarding" or activeBoardState == "Exiting" then
+				fireHeld = false
+				return
+			end
 			fireHeld = true
 			lastFireSent = os.clock()
 			fireMountedWeapon()
@@ -726,6 +772,10 @@ function VehicleClientController.Start()
 	end)
 
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
+		if boardTransitionDeadline > 0 and os.clock() >= boardTransitionDeadline then
+			activeBoardState = "OnFoot"
+			boardTransitionDeadline = 0
+		end
 		syncSeat()
 		stepPhysics(dtObj :: number)
 	end)
@@ -737,6 +787,9 @@ end
 
 function VehicleClientController.Destroy()
 	detachVehicle()
+	activeBoardToken = 0
+	activeBoardState = "OnFoot"
+	boardTransitionDeadline = 0
 	hudFrame = nil
 	hudTitle = nil
 	hudHpFill = nil

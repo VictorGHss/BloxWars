@@ -403,6 +403,26 @@ local function destroyViewmodel()
 	viewmodelTool = "None"
 end
 
+local function isToolsBlocked(): boolean
+	local localPlayer = Players.LocalPlayer
+	if localPlayer == nil then
+		return false
+	end
+	local vehicleState = localPlayer:GetAttribute("VehicleState")
+	local activeSlot = localPlayer:GetAttribute("ActiveToolSlot")
+	return localPlayer:GetAttribute("CursorUnlocked") == true
+		or localPlayer:GetAttribute("GadgetMenuOpen") == true
+		or localPlayer:GetAttribute("PlusMenuOpen") == true
+		or localPlayer:GetAttribute("InVehicleControl") == true
+		or (vehicleState ~= nil and vehicleState ~= "OnFoot")
+		or activeSlot == "HackerDrone"
+end
+
+local function hideVisuals()
+	destroyPreview()
+	destroyViewmodel()
+end
+
 local function addViewmodelPart(
 	model: Model,
 	name: string,
@@ -658,6 +678,11 @@ local function buildViewmodelForTool(mode: ToolMode)
 end
 
 local function setToolMode(mode: ToolMode)
+	if isToolsBlocked() then
+		hideVisuals()
+		return
+	end
+
 	if currentTool == mode then
 		currentTool = "None"
 	else
@@ -690,8 +715,7 @@ function WorldToolsClientController.EquipPrimary()
 	if localPlayer ~= nil then
 		localPlayer:SetAttribute("ActiveToolSlot", "Primary")
 	end
-	destroyPreview()
-	destroyViewmodel()
+	hideVisuals()
 	updateHUDText()
 end
 
@@ -786,12 +810,7 @@ local function handlePrimaryAction()
 end
 
 local function onInputBegan(input: InputObject, gameProcessed: boolean)
-	if gameProcessed then
-		return
-	end
-
-	local localPlayer = Players.LocalPlayer
-	if localPlayer ~= nil and localPlayer:GetAttribute("PlusMenuOpen") == true then
+	if gameProcessed or isToolsBlocked() then
 		return
 	end
 
@@ -900,25 +919,34 @@ function WorldToolsClientController.Start()
 	local localPlayer = Players.LocalPlayer
 	if localPlayer ~= nil then
 		localPlayer:SetAttribute("ActiveToolSlot", "Primary")
-		trove:Add(localPlayer:GetAttributeChangedSignal("PlusMenuOpen"):Connect(function()
-			local isOpen = localPlayer:GetAttribute("PlusMenuOpen") == true
-			if isOpen then
-				destroyPreview()
-				destroyViewmodel()
+		local function syncBlockedVisuals()
+			if isToolsBlocked() then
+				hideVisuals()
 			elseif currentTool ~= "None" then
 				if currentTool == "Fortification" then
 					ensurePreview()
 				end
 				buildViewmodelForTool(currentTool)
 			end
-		end))
+		end
+		for _, attrName in ipairs({
+			"InVehicleControl",
+			"VehicleState",
+			"CursorUnlocked",
+			"GadgetMenuOpen",
+			"PlusMenuOpen",
+		}) do
+			trove:Add(localPlayer:GetAttributeChangedSignal(attrName):Connect(syncBlockedVisuals))
+		end
 		trove:Add(localPlayer:GetAttributeChangedSignal("ActiveToolSlot"):Connect(function()
 			if currentTool == "None" then
 				return
 			end
 			local slot = localPlayer:GetAttribute("ActiveToolSlot")
 			if slot ~= currentTool then
-				WorldToolsClientController.EquipPrimary()
+				currentTool = "None"
+				hideVisuals()
+				updateHUDText()
 			end
 		end))
 	end

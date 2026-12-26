@@ -25,13 +25,20 @@ type TroveLike = {
 }
 
 type DestructionServiceLike = {
-	ApplyAuthoritativeDamage: (
+	ApplyExplosion: ((
+		origin: Vector3,
+		radius: number,
+		damage: number,
+		attacker: Player?,
+		sourceType: string?
+	) -> ())?,
+	ApplyAuthoritativeDamage: ((
 		targetPart: BasePart,
 		damage: number,
 		toolType: string,
 		attacker: Player?,
 		impactPos: Vector3
-	) -> boolean,
+	) -> boolean)?,
 }
 
 type ActiveStreakEntry = {
@@ -105,8 +112,10 @@ local function resolveDestructionService(): DestructionServiceLike?
 	if mod ~= nil and mod:IsA("ModuleScript") then
 		local ok, result = pcall(require, mod)
 		if ok and type(result) == "table" then
-			local fn = (result :: { [string]: unknown }).ApplyAuthoritativeDamage
-			if type(fn) == "function" then
+			local tbl = result :: { [string]: unknown }
+			local hasExplosion = type(tbl.ApplyExplosion) == "function"
+			local hasAuthoritative = type(tbl.ApplyAuthoritativeDamage) == "function"
+			if hasExplosion or hasAuthoritative then
 				return result :: DestructionServiceLike
 			end
 		end
@@ -214,25 +223,29 @@ local function applyExplosionDamage(
 
 	local destruction = resolveDestructionService()
 	if destruction ~= nil then
-		local overlap = OverlapParams.new()
-		overlap.FilterType = Enum.RaycastFilterType.Include
-		local includeList: { Instance } = {}
-		local houses = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleHouses)
-		local buildings = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleBuildings)
-		if houses ~= nil then
-			table.insert(includeList, houses)
-		end
-		if buildings ~= nil then
-			table.insert(includeList, buildings)
-		end
-		if #includeList > 0 then
-			overlap.FilterDescendantsInstances = includeList
-			local parts = Workspace:GetPartBoundsInRadius(center, radius, overlap)
-			for _, part in ipairs(parts) do
-				if not canDamageColumns and part:HasTag(Constants.TAGS.StructuralColumn) then
-					continue
+		if destruction.ApplyExplosion ~= nil then
+			destruction.ApplyExplosion(center, radius, maxDamage * 1.4, owner, "Scorestreak")
+		elseif destruction.ApplyAuthoritativeDamage ~= nil then
+			local overlap = OverlapParams.new()
+			overlap.FilterType = Enum.RaycastFilterType.Include
+			local includeList: { Instance } = {}
+			local houses = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleHouses)
+			local buildings = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleBuildings)
+			if houses ~= nil then
+				table.insert(includeList, houses)
+			end
+			if buildings ~= nil then
+				table.insert(includeList, buildings)
+			end
+			if #includeList > 0 then
+				overlap.FilterDescendantsInstances = includeList
+				local parts = Workspace:GetPartBoundsInRadius(center, radius, overlap)
+				for _, part in ipairs(parts) do
+					if not canDamageColumns and part:HasTag(Constants.TAGS.StructuralColumn) then
+						continue
+					end
+					destruction.ApplyAuthoritativeDamage(part, maxDamage * 1.4, "Explosive", owner, center)
 				end
-				destruction.ApplyAuthoritativeDamage(part, maxDamage * 1.4, "Explosive", owner, center)
 			end
 		end
 	end

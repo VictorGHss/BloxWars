@@ -268,14 +268,22 @@ end
 
 local function isPrimaryActive(): boolean
 	local slot = localPlayer:GetAttribute("ActiveToolSlot")
-	if localPlayer:GetAttribute("InVehicleControl") == true or (slot ~= nil and slot ~= "Primary") then
+	local inVehicle = localPlayer:GetAttribute("InVehicleControl") == true
+	local allowsPrimaryInVehicle = localPlayer:GetAttribute("VehicleAllowsPrimaryWeapon") == true
+	if inVehicle and not allowsPrimaryInVehicle then
+		return false
+	end
+	if slot ~= nil and slot ~= "Primary" then
 		return false
 	end
 	local character = localPlayer.Character
 	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
 	local seat = if humanoid then humanoid.SeatPart else nil
 	local vehicle = if seat then seat:FindFirstAncestorOfClass("Model") else nil
-	return vehicle == nil or vehicle:GetAttribute("VehicleId") == nil
+	if vehicle ~= nil and vehicle:GetAttribute("VehicleId") ~= nil then
+		return inVehicle and allowsPrimaryInVehicle
+	end
+	return true
 end
 
 local function fireSingleShot()
@@ -614,6 +622,24 @@ function WeaponClientController.Start()
 		elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
 			aimHeld = false
 		end
+	end)
+
+	local function cancelInputState()
+		fireHeld = false
+		aimHeld = false
+		CameraRecoilController.SetADS(false)
+	end
+
+	for _, attrName in ipairs({ "CursorUnlocked", "PlusMenuOpen", "GadgetMenuOpen" }) do
+		trove:Connect(localPlayer:GetAttributeChangedSignal(attrName), function()
+			if CameraRecoilController.IsCursorUnlocked() then
+				cancelInputState()
+			end
+		end)
+	end
+
+	trove:Connect(UserInputService.WindowFocusReleased, function()
+		cancelInputState()
 	end)
 
 	trove:Connect(RunService.RenderStepped, function(dtObj: unknown)

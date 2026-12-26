@@ -106,6 +106,12 @@ local hitmarkerUntil = 0
 local isInitialized = false
 local isStarted = false
 
+local function isAnyMenuOpen(): boolean
+	return localPlayer:GetAttribute("CursorUnlocked") == true
+		or localPlayer:GetAttribute("PlusMenuOpen") == true
+		or localPlayer:GetAttribute("GadgetMenuOpen") == true
+end
+
 local function showHitmarker(isHeadshot: boolean, isKill: boolean)
 	local hm = hitmarkerFrame
 	if hm == nil then
@@ -442,7 +448,7 @@ local function stepHUD()
 	end
 
 	if crosshairFrame ~= nil then
-		crosshairFrame.Visible = not CameraRecoilController.IsADS()
+		crosshairFrame.Visible = not CameraRecoilController.IsADS() and not isAnyMenuOpen()
 	end
 
 	if hitmarkerFrame ~= nil and hitmarkerFrame.Visible and os.clock() >= hitmarkerUntil then
@@ -512,13 +518,7 @@ function HUDController.Start()
 	end)
 
 	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processedObj: unknown)
-		if
-			processedObj == true
-			or localPlayer:GetAttribute("PlusMenuOpen") == true
-			or localPlayer:GetAttribute("CursorUnlocked") == true
-			or localPlayer:GetAttribute("GadgetMenuOpen") == true
-			or localPlayer:GetAttribute("InVehicleControl") == true
-		then
+		if processedObj == true or isAnyMenuOpen() or localPlayer:GetAttribute("InVehicleControl") == true then
 			return
 		end
 		local input = inputObj :: InputObject
