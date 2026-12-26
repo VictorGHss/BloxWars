@@ -51,6 +51,7 @@ type MemberRecord = {
 	Container: Instance,
 	ChunkParts: { [ChunkKey]: { [string]: BasePart } },
 	Broken: boolean,
+	LastDamageTool: string?,
 }
 
 type BuildingRecord = {
@@ -66,9 +67,6 @@ type BuildingRecord = {
 	PortsDirty: boolean,
 	NeedsSupportEval: boolean,
 	LastAttacker: Player?,
-	LastDamageTool: string?,
-	CollapsedPillars: { [MemberId]: boolean },
-	CollapsedFloors: { [number]: boolean },
 	IsStandalone: boolean,
 }
 
@@ -80,6 +78,7 @@ type PendingPublish = {
 local MAX_PUBLISH_CHANGES_PER_STEP = 64
 local SLEDGEHAMMER_MAX_DISTANCE = 10
 local SLEDGEHAMMER_COOLDOWN = 0.25
+local LETHAL_COLLAPSE_MIN_CELLS = 12
 local LETHAL_DROP_SWEEP_STUDS = 12
 local MAX_VFX_DISTANCE = 200
 local MAX_VFX_BOXES = 10
@@ -648,6 +647,7 @@ local function registerStandalonePart(folder: Instance, sourcePart: BasePart)
 			},
 		},
 		Broken = false,
+		LastDamageTool = nil,
 	}
 
 	local building: BuildingRecord = {
@@ -663,9 +663,6 @@ local function registerStandalonePart(folder: Instance, sourcePart: BasePart)
 		PortsDirty = false,
 		NeedsSupportEval = false,
 		LastAttacker = nil,
-		LastDamageTool = nil,
-		CollapsedPillars = {},
-		CollapsedFloors = {},
 		IsStandalone = true,
 	}
 
@@ -709,9 +706,6 @@ local function registerBuildingModel(model: Model)
 		PortsDirty = true,
 		NeedsSupportEval = false,
 		LastAttacker = nil,
-		LastDamageTool = nil,
-		CollapsedPillars = {},
-		CollapsedFloors = {},
 		IsStandalone = false,
 	}
 	buildingsById[bId] = building
@@ -841,11 +835,36 @@ local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxS
 	})
 end
 
+local function isRamToolBlocked(toolType: string?, immuneToRam: boolean): boolean
+	return immuneToRam and (toolType == "Ram" or toolType == "VehicleRam")
+end
+
+-- Vincula política de esmagamento estritamente à ilha (nunca a estado global do prédio).
+local function shouldIslandCrush(
+	hasSubstantialSlab: boolean,
+	totalSolidCells: number,
+	memberTools: { string? }
+): boolean
+	if hasSubstantialSlab then
+		return true
+	end
+	if totalSolidCells < LETHAL_COLLAPSE_MIN_CELLS then
+		return false
+	end
+	for _, tool in ipairs(memberTools) do
+		if tool ~= "Sledgehammer" then
+			return true
+		end
+	end
+	return false
+end
+
 -- P0-01 + P0-02: colapso por ilha física independente (suporta remoção parcial dentro do mesmo membro)
 -- e confirmação de letalidade contra as caixas realmente sólidas da ilha (ignorando buracos).
 local function collapseDisconnectedIsland(building: BuildingRecord, island: Types.DisconnectedIsland)
 	local removedBoxes: { RemovedBoxSnapshot } = {}
 	local solidBoxesForSweep: { { CFrame: CFrame, Size: Vector3 } } = {}
+	local islandMemberTools: { string? } = {}
 	local fullMemberSet: { [MemberId]: boolean } = {}
 	for _, mId in ipairs(island.FullMemberIds) do
 		fullMemberSet[mId] = true
@@ -859,6 +878,7 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 		if rec == nil or rec.Broken then
 			continue
 		end
+		table.insert(islandMemberTools, rec.LastDamageTool)
 		local member = rec.Data
 		if firstColor == nil then
 			firstColor = member.Color
@@ -935,8 +955,8 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 	local boundsCenter = (island.WorldMin + island.WorldMax) * 0.5
 	local boundsSize = island.WorldMax - island.WorldMin + Vector3.new(2, LETHAL_DROP_SWEEP_STUDS, 2)
 
-	-- P0-02 + Hotfix Marreta: esmagamento letal exige laje/seção grande acima do jogador; nunca por abrir buraco de parede na Marreta.
-	local allowLethalCrush = island.HasSubstantialSlab and building.LastDamageTool ~= "Sledgehammer"
+	-- P0-02: esmagamento decidido por ilha (laje substancial sempre preserva política; marretadas comuns em paredes nunca matam).
+	local allowLethalCrush = shouldIslandCrush(island.HasSubstantialSlab, island.TotalSolidCells, islandMemberTools)
 	if allowLethalCrush then
 		local broadCenter = boundsCenter - Vector3.new(0, LETHAL_DROP_SWEEP_STUDS * 0.5, 0)
 		local broadHitParts = Workspace:GetPartBoundsInBox(CFrame.new(broadCenter), boundsSize)
@@ -1078,14 +1098,11 @@ function DestructionService.ApplyAuthoritativeDamage(
 	if member.IsFoundation then
 		return false
 	end
-	if (toolType == "Ram" or toolType == "VehicleRam") and member.ImmuneToRam then
+	if isRamToolBlocked(toolType, member.ImmuneToRam) then
 		return false
 	end
 
-	local parentBuilding = buildingsById[member.BuildingId]
-	if parentBuilding ~= nil then
-		parentBuilding.LastDamageTool = toolType
-	end
+	memberRec.LastDamageTool = toolType
 
 	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
 	local effectiveDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
@@ -1135,7 +1152,6 @@ function DestructionService.ApplyExplosion(
 	attacker: Player?,
 	sourceType: string?
 )
-	local isVehicleRam = sourceType == "Ram" or sourceType == "VehicleRam"
 	local effectiveRadius = math.max(1.0, radius)
 	local overlap = OverlapParams.new()
 	overlap.FilterType = Enum.RaycastFilterType.Include
@@ -1162,14 +1178,11 @@ function DestructionService.ApplyExplosion(
 		if memberRec == nil or memberRec.Broken or touchedMembers[memberRec.Data.MemberId] then
 			continue
 		end
-		if isVehicleRam and memberRec.Data.ImmuneToRam then
+		if isRamToolBlocked(sourceType, memberRec.Data.ImmuneToRam) then
 			continue
 		end
 		touchedMembers[memberRec.Data.MemberId] = true
-		local bRec = buildingsById[memberRec.Data.BuildingId]
-		if bRec ~= nil then
-			bRec.LastDamageTool = sourceType or "Explosion"
-		end
+		memberRec.LastDamageTool = sourceType or "Explosion"
 		local localCenter = memberRec.Data.OriginCFrame:PointToObjectSpace(origin)
 		applyCarveToMember(memberRec, {
 			Kind = "Sphere",
@@ -1178,164 +1191,6 @@ function DestructionService.ApplyExplosion(
 			Damage = damage,
 			MinDamageFactor = 0.35,
 		}, origin, attacker)
-	end
-end
-
-local PARTIAL_COLLAPSE_RADIUS_STUDS = 11.0
-local PILLAR_COMPROMISED_RATIO = 0.40
-
-local function evaluateProgressivePillarCollapse(building: BuildingRecord)
-	if building.CollapsedPillars == nil then
-		building.CollapsedPillars = {}
-	end
-	if building.CollapsedFloors == nil then
-		building.CollapsedFloors = {}
-	end
-
-	local foundationTopY = -math.huge
-	for _, member in pairs(building.Members) do
-		if member.IsFoundation then
-			local topY = member.OriginCFrame.Position.Y + member.Extents.Y * 0.5
-			if topY > foundationTopY then
-				foundationTopY = topY
-			end
-		end
-	end
-	if foundationTopY == -math.huge then
-		return
-	end
-
-	local pillarsByFloor: { [number]: { Total: number, Compromised: number, BaseY: number } } = {}
-	local newlyCompromised: { { Id: MemberId, TopPos: Vector3, FloorIndex: number } } = {}
-
-	for memberId, member in pairs(building.Members) do
-		if member.Role ~= "Pillar" then
-			continue
-		end
-		local rec = building.MemberRecords[memberId]
-		local floorIndex = math.max(0, math.floor((member.OriginCFrame.Position.Y - foundationTopY) / 10))
-		local floorStats = pillarsByFloor[floorIndex]
-		if floorStats == nil then
-			floorStats = {
-				Total = 0,
-				Compromised = 0,
-				BaseY = member.OriginCFrame.Position.Y - member.Extents.Y * 0.5,
-			}
-			pillarsByFloor[floorIndex] = floorStats
-		end
-		floorStats.Total += 1
-
-		local isCompromised = (rec == nil or rec.Broken or building.BrokenMembers[memberId] == true)
-		if not isCompromised then
-			local analysis = SupportGraph.AnalyzeMemberCached(member, building.AnalysisCache)
-			if
-				analysis.TotalSolidCells == 0
-				or analysis.IsSeveredVertically
-				or analysis.MinCrossSectionRatio < PILLAR_COMPROMISED_RATIO
-			then
-				isCompromised = true
-			end
-		end
-
-		if isCompromised then
-			floorStats.Compromised += 1
-			if not building.CollapsedPillars[memberId] then
-				building.CollapsedPillars[memberId] = true
-				local topPos = member.OriginCFrame.Position + Vector3.new(0, member.Extents.Y * 0.5, 0)
-				table.insert(newlyCompromised, { Id = memberId, TopPos = topPos, FloorIndex = floorIndex })
-			end
-		end
-	end
-
-	-- 1) Colapso localizado em balanço acima de cada coluna recém-comprometida (raio ~11 studs)
-	for _, entry in ipairs(newlyCompromised) do
-		for targetId, targetMember in pairs(building.Members) do
-			if targetMember.IsFoundation or (targetMember.Role ~= "Slab" and targetMember.Role ~= "Wall") then
-				continue
-			end
-			if targetMember.OriginCFrame.Position.Y < entry.TopPos.Y - 2.5 then
-				continue
-			end
-			local targetRec = building.MemberRecords[targetId]
-			if targetRec == nil or targetRec.Broken then
-				continue
-			end
-			local localCenter = targetMember.OriginCFrame:PointToObjectSpace(entry.TopPos)
-			applyCarveToMember(targetRec, {
-				Kind = "Sphere",
-				CenterLocal = localCenter,
-				Radius = PARTIAL_COLLAPSE_RADIUS_STUDS,
-				Damage = 9999,
-				MinDamageFactor = 1.0,
-			}, entry.TopPos, building.LastAttacker)
-		end
-	end
-
-	-- 2) Colapso total do pavimento quando >= 50% das colunas daquele pavimento forem comprometidas
-	for floorIndex, stats in pairs(pillarsByFloor) do
-		if stats.Total >= 2 and stats.Compromised * 2 >= stats.Total and not building.CollapsedFloors[floorIndex] then
-			building.CollapsedFloors[floorIndex] = true
-			local floorBaseY = stats.BaseY - 1.5
-			local floorCellsByMember: { [MemberId]: { Types.CellId } } = {}
-			local fullMemberIds: { MemberId } = {}
-			local totalSolid = 0
-			local hasSlab = false
-			local minP = Vector3.new(math.huge, math.huge, math.huge)
-			local maxP = Vector3.new(-math.huge, -math.huge, -math.huge)
-
-			for targetId, targetMember in pairs(building.Members) do
-				if targetMember.IsFoundation or building.BrokenMembers[targetId] then
-					continue
-				end
-				if targetMember.OriginCFrame.Position.Y < floorBaseY then
-					continue
-				end
-				local cellList: { Types.CellId } = {}
-				for gz = 0, targetMember.GridZ - 1 do
-					for gy = 0, targetMember.GridY - 1 do
-						for gx = 0, targetMember.GridX - 1 do
-							if GridCodec.IsMemberCellSolid(targetMember, gx, gy, gz) then
-								table.insert(cellList, GridCodec.PackCellId(targetMember, gx, gy, gz))
-							end
-						end
-					end
-				end
-				if #cellList > 0 then
-					floorCellsByMember[targetId] = cellList
-					table.insert(fullMemberIds, targetId)
-					totalSolid += #cellList
-					if targetMember.Role == "Slab" then
-						hasSlab = true
-					end
-					local half = targetMember.Extents * 0.5
-					local p = targetMember.OriginCFrame.Position
-					minP = Vector3.new(
-						math.min(minP.X, p.X - half.X),
-						math.min(minP.Y, p.Y - half.Y),
-						math.min(minP.Z, p.Z - half.Z)
-					)
-					maxP = Vector3.new(
-						math.max(maxP.X, p.X + half.X),
-						math.max(maxP.Y, p.Y + half.Y),
-						math.max(maxP.Z, p.Z + half.Z)
-					)
-				end
-			end
-
-			if totalSolid > 0 then
-				collapseDisconnectedIsland(building, {
-					Components = {},
-					CellsByMember = floorCellsByMember,
-					FullMemberIds = fullMemberIds,
-					TotalSolidCells = totalSolid,
-					HasSubstantialSlab = hasSlab,
-					WorldMin = minP,
-					WorldMax = maxP,
-					Reason = "Overload",
-				})
-				building.NeedsSupportEval = true
-			end
-		end
 	end
 end
 
@@ -1377,8 +1232,6 @@ local function stepSupportAndPublish(dt: number)
 			table.clear(building.ContactCache)
 			building.PortsDirty = false
 		end
-
-		evaluateProgressivePillarCollapse(building)
 
 		local eval = SupportGraph.EvaluateBuilding(
 			building.Members,
@@ -1457,7 +1310,23 @@ function DestructionService.RunSelfTests(): (boolean, string)
 	if not okS then
 		return false, msgS
 	end
-	return true, msgG .. " | " .. msgS
+	-- Regressões BLOX-HOTFIX-B-R1: esmagamento por ilha e imunidade ImmuneToRam
+	if shouldIslandCrush(false, 20, { "Sledgehammer" }) then
+		return false, "Marretada comum em parede não deve acionar esmagamento."
+	end
+	if not shouldIslandCrush(true, 16, { "Sledgehammer" }) then
+		return false, "Colapso real de laje substancial deve preservar esmagamento mesmo com marretada."
+	end
+	if not shouldIslandCrush(false, 16, { "Sledgehammer", "Explosion" }) then
+		return false, "Explosão simultânea com marretada deve manter esmagamento na ilha explodida."
+	end
+	if not isRamToolBlocked("Ram", true) or not isRamToolBlocked("VehicleRam", true) then
+		return false, "Ram e VehicleRam devem respeitar ImmuneToRam = true."
+	end
+	if isRamToolBlocked("Ram", false) or isRamToolBlocked("VehicleRam", false) then
+		return false, "Ram e VehicleRam devem destruir paredes sem ImmuneToRam."
+	end
+	return true, msgG .. " | " .. msgS .. " | CrushPolicy+ImmuneToRam OK"
 end
 
 function DestructionService.Init()
