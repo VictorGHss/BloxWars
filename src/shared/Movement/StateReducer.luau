@@ -718,7 +718,8 @@ function StateReducer.Reduce(
 
 	-- Prioridade 9: Prone (incluindo recovery de Dive em 0.24s)
 	if state.Mode == "Prone" then
-		if not sensors.Grounded then
+		-- Usa CoyoteRemaining para evitar que uma piscada de 1 frame do sensor ao pousar do Dive expulse de Prone
+		if not sensors.Grounded and state.CoyoteRemaining <= 0 then
 			state.DiveImpactPending = false
 			state.DiveStandPending = false
 			state.Posture = "Stand"
@@ -764,6 +765,15 @@ function StateReducer.Reduce(
 		if input.CrouchPressed and not sensors.CeilingBlockedCrouch then
 			state.Posture = "Crouch"
 			setMode(state, "Ground")
+		elseif input.WingsuitTogglePressed then
+			-- Z no chão alterna saída de Prone (mantendo Z no ar para Wingsuit)
+			if not sensors.CeilingBlockedStand then
+				state.Posture = "Stand"
+				setMode(state, "Ground")
+			elseif not sensors.CeilingBlockedCrouch then
+				state.Posture = "Crouch"
+				setMode(state, "Ground")
+			end
 		end
 		return events, nil
 	end
@@ -771,6 +781,30 @@ function StateReducer.Reduce(
 	-- Prioridade 10: Ground
 	if not sensors.Grounded then
 		setMode(state, "Air")
+		return events, nil
+	end
+
+	-- LandingSlide a partir de Ground caso o gancho/trilho solte já no chão (sem depender de Sprint/Shift)
+	local canGroundLandingSlide, glsDir, glsSpeed = TraversalPhysics.CanStartLandingSlide(state, input, sensors)
+	if canGroundLandingSlide then
+		state.LandingSlideAuthUntil = 0
+		state.LandingSlideDir = glsDir
+		state.LandingSlideSpeed = glsSpeed
+		state.LandingSlideJumpUsed = false
+		state.CrouchBufferUntil = 0
+		state.Posture = "Crouch"
+		setMode(state, "LandingSlide")
+		table.insert(events, "SlideStarted")
+		return events, nil
+	end
+
+	-- Tecla Z no chão entra em Prone diretamente (GDD 06 / BO6)
+	if input.WingsuitTogglePressed then
+		state.CrouchHoldUsed = true
+		state.Posture = "Prone"
+		state.ProneBodyForward = state.LastYawForward
+		state.DiveImpactPending = false
+		setMode(state, "Prone")
 		return events, nil
 	end
 
