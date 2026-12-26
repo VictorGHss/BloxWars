@@ -1084,7 +1084,9 @@ local function stepSimulation(dt: number)
 	local mass = math.max(rootPart.AssemblyMass, 0.1)
 	local gravity = workspace.Gravity
 
-	local output = MotorStep.Step(motorState, input, sensors, mass, gravity, dt)
+	local useOSSAttr = localPlayer:GetAttribute("UseOSSMovement")
+	local useOSSPendulum = if type(useOSSAttr) == "boolean" then useOSSAttr else true
+	local output = MotorStep.Step(motorState, input, sensors, mass, gravity, dt, useOSSPendulum)
 
 	-- Eventos do step
 	for _, ev in ipairs(output.Events) do
@@ -1334,6 +1336,15 @@ end
 
 function MovementController.IsSupineProne(): boolean
 	return motorState.Mode == "Prone" and motorState.IsSupine
+end
+
+function MovementController.SetExperimentalOSSMode(enabled: boolean)
+	localPlayer:SetAttribute("UseOSSMovement", enabled)
+end
+
+function MovementController.IsExperimentalOSSMode(): boolean
+	local attr = localPlayer:GetAttribute("UseOSSMovement")
+	return if type(attr) == "boolean" then attr else true
 end
 
 function MovementController.SetMoveSpeedModifier(mod: number)
