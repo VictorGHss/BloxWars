@@ -557,7 +557,13 @@ local function handleChunkDamaged(payload: { [string]: unknown })
 	local size = extractVector3(payload, "size") or (if part then part.Size else Vector3.new(4, 4, 4))
 	local color = extractColor(payload, "Color", extractColor(payload, "color", Color3.fromRGB(165, 155, 140)))
 	local anchor, scale = createImpactEffects(payload, position, size, color, false)
-	attachSound(anchor, "SledgehammerHit", 0.6, rng:NextNumber(0.9, 1.15))
+	local source = extractString(payload, "SourceType") or extractString(payload, "ToolType")
+	attachSound(
+		anchor,
+		if source == "Sledgehammer" then "SledgehammerHit" else "ConcreteImpact",
+		0.55,
+		if source == "Sledgehammer" then rng:NextNumber(1.15, 1.3) else rng:NextNumber(0.9, 1.05)
+	)
 	startCameraShake(position, 0.14, 0.15 * scale)
 end
 
@@ -813,6 +819,9 @@ local function handleTerrainDug(payload: { [string]: unknown })
 	attachSound(anchor, "TerrainDig", 0.6, rng:NextNumber(0.92, 1.12))
 end
 
+local lastSourceAudio: { [string]: number } = {}
+local sourceAudioCount = 0
+
 local function onDestructionEvent(rawPayload: unknown)
 	if typeof(rawPayload) ~= "table" then
 		return
@@ -822,7 +831,37 @@ local function onDestructionEvent(rawPayload: unknown)
 	local eventType = extractString(payload, "eventType")
 	local action = extractString(payload, "Action")
 
-	if action == "Collapse" or eventType == "StructureCollapsed" then
+	if action == "SourceAudio" then
+		local position = extractVector3(payload, "Position")
+		local source = extractString(payload, "SourceType")
+		if not position or (source ~= "VehicleImpact" and source ~= "Explosive") then
+			return
+		end
+		local camera = Workspace.CurrentCamera
+		if camera and (camera.CFrame.Position - position).Magnitude > MAX_SHAKE_DISTANCE then
+			return
+		end
+		local key = source .. ":" .. tostring(math.floor(position.X / 8)) .. ":" .. tostring(math.floor(position.Z / 8))
+		local stamp = os.clock()
+		if stamp - (lastSourceAudio[key] or -math.huge) < 0.3 then
+			return
+		end
+		if sourceAudioCount >= 128 then
+			table.clear(lastSourceAudio)
+			sourceAudioCount = 0
+		end
+		if lastSourceAudio[key] == nil then
+			sourceAudioCount += 1
+		end
+		lastSourceAudio[key] = stamp
+		local anchor = createAnchorPart(position, 2)
+		attachSound(
+			anchor,
+			source,
+			if source == "Explosive" then 0.9 else 0.7,
+			if source == "Explosive" then 0.55 else 0.78
+		)
+	elseif action == "Collapse" or eventType == "StructureCollapsed" then
 		emitRemovedBoxes(payload)
 		handleStructureCollapsed(payload)
 	elseif action == "Carve" or eventType == "VoxelCarved" or action == "Break" or eventType == "ChunkDestroyed" then
