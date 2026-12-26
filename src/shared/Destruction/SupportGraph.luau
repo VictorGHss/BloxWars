@@ -1109,6 +1109,62 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 	if #ringEval.DisconnectedIds ~= 0 then
 		return false, "Anel cortado não deveria desconectar a laje inteira."
 	end
+
+	-- 5. R2: Progressão multi-pilar (4 pilares + laje pesada) com redistribuição de carga e cascata
+	local quadGround = makeMember(
+		"QGround",
+		"Foundation",
+		Vector3.new(0, 0, 0),
+		Vector3.new(30, 2, 30),
+		Vector3.new(2, 2, 2),
+		true,
+		9999,
+		0
+	)
+	local pNW =
+		makeMember("PNW", "Pillar", Vector3.new(-8, 6, -8), Vector3.new(2, 10, 2), Vector3.new(1, 2, 1), false, 90, 8)
+	local pNE =
+		makeMember("PNE", "Pillar", Vector3.new(8, 6, -8), Vector3.new(2, 10, 2), Vector3.new(1, 2, 1), false, 90, 8)
+	local pSW =
+		makeMember("PSW", "Pillar", Vector3.new(-8, 6, 8), Vector3.new(2, 10, 2), Vector3.new(1, 2, 1), false, 90, 8)
+	local pSE =
+		makeMember("PSE", "Pillar", Vector3.new(8, 6, 8), Vector3.new(2, 10, 2), Vector3.new(1, 2, 1), false, 90, 8)
+	local qSlab = makeMember(
+		"QSlab",
+		"Slab",
+		Vector3.new(0, 11.5, 0),
+		Vector3.new(22, 1, 22),
+		Vector3.new(2, 1, 2),
+		false,
+		500,
+		200
+	)
+	local qBuilding = { QGround = quadGround, PNW = pNW, PNE = pNE, PSW = pSW, PSE = pSE, QSlab = qSlab }
+	local qPorts = SupportGraph.BuildContactPorts(qBuilding)
+	local qBroken: { [MemberId]: boolean } = {}
+	local qTimers: { [string]: number } = {}
+	local qACache: AnalysisCache = {}
+	local qCCache: ContactCache = {}
+
+	-- 4 intactos: ~58 cada (<= 90) -> estável
+	local q1 = SupportGraph.EvaluateBuilding(qBuilding, qPorts, qBroken, qTimers, 0.2, qACache, qCCache)
+	if #q1.FailedOverloadIds > 0 or #q1.DisconnectedIds > 0 then
+		return false, "4 pilares intactos não deveriam sobrecarregar."
+	end
+
+	-- Remove 1 pilar (3 restantes): ~74.6 cada (<= 90) -> ainda de pé
+	qBroken["PNW"] = true
+	local q2 = SupportGraph.EvaluateBuilding(qBuilding, qPorts, qBroken, qTimers, 0.2, qACache, qCCache)
+	if #q2.FailedOverloadIds > 0 or #q2.DisconnectedIds > 0 then
+		return false, "3 pilares ainda deveriam suportar a laje de peso 200."
+	end
+
+	-- Remove 2º pilar (2 restantes): ~108 cada (> 90) -> sobrecarga e ruptura após 0.15s
+	qBroken["PNE"] = true
+	local q3 = SupportGraph.EvaluateBuilding(qBuilding, qPorts, qBroken, qTimers, 0.2, qACache, qCCache)
+	if #q3.OverloadedIds < 2 or #q3.FailedOverloadIds < 2 then
+		return false, "2 pilares restantes deveriam sobrecarregar e falhar em cascata."
+	end
 	if #ringEval.DisconnectedIslands ~= 1 or ringEval.DisconnectedIslands[1].TotalSolidCells ~= 8 then
 		return false,
 			string.format("Anel deveria gerar 1 ilha de 8 células, obtido %d ilha(s).", #ringEval.DisconnectedIslands)
