@@ -36,7 +36,8 @@ type DestructionServiceLike = {
 		damage: number,
 		toolType: string,
 		attacker: Player?,
-		impactPos: Vector3
+		impactPos: Vector3,
+		impactNormal: Vector3?
 	) -> boolean)?,
 	ApplyExplosion: ((
 		center: Vector3,
@@ -77,6 +78,8 @@ type VehicleRecord = {
 	Countermeasures: { [CountermeasureType]: CountermeasureRuntime },
 	WeaponCooldownBySeat: { [string]: number },
 	RamCooldownUntil: number,
+	RamVelocity: Vector3,
+	RamMotionAt: number,
 	IsDestroyed: boolean,
 }
 
@@ -564,6 +567,8 @@ local function spawnVehicle(spawnSpec: SpawnPointSpec)
 		Countermeasures = countermeasures,
 		WeaponCooldownBySeat = {},
 		RamCooldownUntil = 0,
+		RamVelocity = Vector3.zero,
+		RamMotionAt = -math.huge,
 		IsDestroyed = false,
 	}
 
@@ -1134,55 +1139,62 @@ local function stepVehicles(dt: number)
 			record.Model:SetAttribute("Health", math.round(record.Health))
 		end
 
-		-- Probe the moving front at a bounded rate. Only the contacted member takes ram damage.
 		if
 			record.Config.CanRamDestructibleHouses
 			and destruction ~= nil
 			and destruction.ApplyAuthoritativeDamage ~= nil
 			and nowLocal >= record.RamCooldownUntil
+			and nowLocal - record.RamMotionAt <= 1.2
 		then
-			record.RamCooldownUntil = nowLocal + 0.1
+			record.RamCooldownUntil = nowLocal + 0.15
 			local chassis = record.Chassis
-			local velocity = chassis.AssemblyLinearVelocity
-			local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
-			local forward = chassis.CFrame.LookVector
-			local flatForward = Vector3.new(forward.X, 0, forward.Z)
-			if
-				horizontal.Magnitude >= RAM_MIN_SPEED_STUDS
-				and flatForward.Magnitude > 0.01
-				and horizontal.Unit:Dot(flatForward.Unit) > 0.5
-			then
-				local direction = horizontal.Unit
-				local frame = CFrame.lookAt(chassis.Position, chassis.Position + direction)
-				local params = RaycastParams.new()
-				params.FilterType = Enum.RaycastFilterType.Exclude
-				params.FilterDescendantsInstances = { record.Model }
-				params.RespectCanCollide = true
-				local hit = Workspace:Blockcast(
-					frame,
-					Vector3.new(chassis.Size.X * 0.8, chassis.Size.Y * 0.6, 0.2),
-					direction * (chassis.Size.Z * 0.5 + 0.35),
-					params
-				)
-				if hit and hit.Instance:IsA("BasePart") then
-					local part = hit.Instance
-					if
-						not part:HasTag(Constants.TAGS.StructuralColumn)
-						and part:GetAttribute("IsStructuralColumn") ~= true
-						and part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) ~= true
-						and part:GetAttribute("IsFoundation") ~= true
-					then
-						local driver: Player? = nil
-						for _, control in pairs(vehicleControls) do
-							if control.Record == record and isDriver(control.Seat) then
-								driver = Players:GetPlayerFromCharacter(control.Humanoid.Parent)
-								break
-							end
-						end
-						if destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, hit.Position) then
-							record.RamCooldownUntil = nowLocal + 0.6
-						end
+			local cf = chassis.CFrame
+			local half = chassis.Size * 0.5
+			local front = cf:PointToWorldSpace(Vector3.new(0, 0, -half.Z))
+			local overlap = OverlapParams.new()
+			overlap.FilterType = Enum.RaycastFilterType.Exclude
+			overlap.FilterDescendantsInstances = { record.Model }
+			overlap.RespectCanCollide = true
+			local candidates = Workspace:GetPartBoundsInBox(
+				cf * CFrame.new(0, 0, -half.Z),
+				Vector3.new(chassis.Size.X, chassis.Size.Y * 0.8, 0.7),
+				overlap
+			)
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = { record.Model }
+			params.RespectCanCollide = true
+			for _, part in ipairs(candidates) do
+				if
+					part:HasTag(Constants.TAGS.StructuralColumn)
+					or part:GetAttribute("IsStructuralColumn") == true
+					or part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) == true
+					or part:GetAttribute("IsFoundation") == true
+				then
+					continue
+				end
+				local point = part:GetClosestPointOnSurface(front)
+				local p = cf:PointToObjectSpace(point)
+				if math.abs(p.X) > half.X + 0.1 or math.abs(p.Y) > half.Y or math.abs(p.Z + half.Z) > 0.4 then
+					continue
+				end
+				local delta = point - chassis.Position
+				local hit = if delta.Magnitude > 0.01
+					then Workspace:Raycast(chassis.Position, delta.Unit * (delta.Magnitude + 0.15), params)
+					else nil
+				if hit == nil or hit.Instance ~= part then
+					continue
+				end
+				local driver: Player? = nil
+				for _, control in pairs(vehicleControls) do
+					if control.Record == record and isDriver(control.Seat) then
+						driver = Players:GetPlayerFromCharacter(control.Humanoid.Parent)
+						break
 					end
+				end
+				if destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, hit.Position, hit.Normal) then
+					record.RamCooldownUntil = nowLocal + 0.35
+					break
 				end
 			end
 		end
@@ -1274,6 +1286,22 @@ function VehicleService.Start()
 		spawnVehicle(spec)
 	end
 
+	trove:Connect(RunService.PreSimulation, function()
+		for _, record in pairs(vehiclesById) do
+			if record.Config.CanRamDestructibleHouses and not record.IsDestroyed then
+				local v = record.Chassis.AssemblyLinearVelocity
+				local horizontal = Vector3.new(v.X, 0, v.Z)
+				local forward = record.Chassis.CFrame.LookVector
+				if
+					horizontal.Magnitude >= RAM_MIN_SPEED_STUDS
+					and horizontal:Dot(forward) > horizontal.Magnitude * 0.5
+				then
+					record.RamVelocity = horizontal
+					record.RamMotionAt = os.clock()
+				end
+			end
+		end
+	end)
 	local accum = 0
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
 		local dt = dtObj :: number
