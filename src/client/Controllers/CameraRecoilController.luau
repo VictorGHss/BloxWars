@@ -16,7 +16,10 @@ type TroveLike = {
 	Destroy: (self: TroveLike) -> (),
 }
 
-local HIPFIRE_FOV = 70
+local HIPFIRE_FOV = 75
+local SPRINT_FOV = 86
+local ACTION_FOV = 92
+
 local OPTIC_TARGET_FOV: { [string]: number } = {
 	IronSights = 58,
 	RedDot1x = 55,
@@ -104,8 +107,24 @@ local recoilTargetYaw = 0
 local suppressionIntensity = 0
 local suppressionShakeTime = 0
 
+local impactShakeIntensity = 0
+local impactShakeTime = 0
+
+local bobTime = 0
+local bobOffset = Vector3.zero
+
 local isInitialized = false
 local isStarted = false
+
+local function getMovementTargetFOV(): number
+	local moveState = MovementController.GetState()
+	if moveState == "Slide" or moveState == "DolphinDive" then
+		return ACTION_FOV
+	elseif moveState == "Sprint" then
+		return SPRINT_FOV
+	end
+	return HIPFIRE_FOV
+end
 
 local function stepCamera(dt: number)
 	local camera = workspace.CurrentCamera
@@ -121,10 +140,11 @@ local function stepCamera(dt: number)
 		adsAlpha = math.max(targetADS, adsAlpha - adsRate)
 	end
 
+	local baseFOV = getMovementTargetFOV()
 	local adsFOV = OPTIC_TARGET_FOV[currentOpticId] or 54
 	local suppressionFOVKick = suppressionIntensity * 2.5
-	local targetFOV = HIPFIRE_FOV + (adsFOV - HIPFIRE_FOV) * adsAlpha - suppressionFOVKick
-	camera.FieldOfView = camera.FieldOfView + (targetFOV - camera.FieldOfView) * math.clamp(dt * 18, 0, 1)
+	local targetFOV = baseFOV + (adsFOV - baseFOV) * adsAlpha - suppressionFOVKick
+	camera.FieldOfView = camera.FieldOfView + (targetFOV - camera.FieldOfView) * math.clamp(dt * 14, 0, 1)
 
 	-- Recuo com amortecimento e recuperação suave
 	local snapAlpha = math.clamp(dt * 24, 0, 1)
@@ -144,22 +164,49 @@ local function stepCamera(dt: number)
 
 	local shakePitch = 0
 	local shakeYaw = 0
+	local shakeRoll = 0
 	if suppressionIntensity > 0.02 then
 		suppressionShakeTime += dt * 16
-		shakePitch = math.sin(suppressionShakeTime) * suppressionIntensity * 0.008
-		shakeYaw = math.cos(suppressionShakeTime * 0.7) * suppressionIntensity * 0.008
+		shakePitch += math.sin(suppressionShakeTime) * suppressionIntensity * 0.008
+		shakeYaw += math.cos(suppressionShakeTime * 0.7) * suppressionIntensity * 0.008
+	end
+
+	-- Impact shake (ferramentas / destruição / explosões)
+	if impactShakeIntensity > 0.001 then
+		impactShakeTime += dt * 42
+		shakePitch += math.sin(impactShakeTime * 1.1) * impactShakeIntensity * 0.02
+		shakeYaw += math.cos(impactShakeTime * 0.9) * impactShakeIntensity * 0.015
+		shakeRoll += math.sin(impactShakeTime * 1.5) * impactShakeIntensity * 0.018
+		impactShakeIntensity = math.max(0, impactShakeIntensity - dt * 6.0)
+	end
+
+	-- Viewbobbing leve no Sprint (reduzido em ADS e Slide/Dive)
+	local sprinting = MovementController.IsSprinting()
+	local speed = MovementController.GetHorizontalSpeed()
+	local bobWeight = if sprinting and not isADS then math.clamp(speed / 28, 0, 1) else 0
+	if bobWeight > 0.02 then
+		bobTime += dt * 12.5
+		local targetBob =
+			Vector3.new(math.cos(bobTime * 0.5) * 0.08 * bobWeight, math.sin(bobTime) * 0.14 * bobWeight, 0)
+		bobOffset = bobOffset:Lerp(targetBob, math.clamp(dt * 12, 0, 1))
+	else
+		bobOffset = bobOffset:Lerp(Vector3.zero, math.clamp(dt * 10, 0, 1))
 	end
 
 	local character = localPlayer.Character
 	local humanoid = if character ~= nil then character:FindFirstChildOfClass("Humanoid") else nil
 	if humanoid ~= nil then
 		local heightOffset = MovementController.GetCameraHeightOffset()
-		humanoid.CameraOffset = Vector3.new(0, heightOffset, 0)
+		humanoid.CameraOffset = Vector3.new(bobOffset.X, heightOffset + bobOffset.Y, 0)
 	end
 
-	if math.abs(recoilPitch) > 0.0001 or math.abs(recoilYaw) > 0.0001 or suppressionIntensity > 0.02 then
-		camera.CFrame = camera.CFrame
-			* CFrame.Angles(recoilPitch * dt * 2.2 + shakePitch, recoilYaw * dt * 2.2 + shakeYaw, 0)
+	local rollRad = MovementController.GetCameraRollRadians() * (1 - adsAlpha)
+	local totalRoll = rollRad + shakeRoll
+	local totalPitch = recoilPitch * dt * 2.2 + shakePitch
+	local totalYaw = recoilYaw * dt * 2.2 + shakeYaw
+
+	if math.abs(totalPitch) > 0.0001 or math.abs(totalYaw) > 0.0001 or math.abs(totalRoll) > 0.0001 then
+		camera.CFrame = camera.CFrame * CFrame.Angles(totalPitch, totalYaw, totalRoll)
 	end
 end
 
@@ -189,6 +236,10 @@ function CameraRecoilController.ApplyRecoil(recoilV: number, recoilH: number)
 	local yawRad = math.rad((math.random() * 2 - 1) * recoilH * 1.2)
 	recoilTargetPitch = math.clamp(recoilTargetPitch + pitchRad, -0.25, 0.25)
 	recoilTargetYaw = math.clamp(recoilTargetYaw + yawRad, -0.18, 0.18)
+end
+
+function CameraRecoilController.AddImpactShake(intensity: number)
+	impactShakeIntensity = math.clamp(impactShakeIntensity + intensity, 0, 1.5)
 end
 
 function CameraRecoilController.GetSuppressionIntensity(): number
@@ -247,6 +298,8 @@ end
 
 function CameraRecoilController.Destroy()
 	suppressionBlur = nil
+	impactShakeIntensity = 0
+	bobOffset = Vector3.zero
 	local trove = controllerTrove
 	if trove ~= nil then
 		controllerTrove = nil
