@@ -10,7 +10,7 @@ export type MotorMode =
 	| "Mantle"
 	| "WallBounce"
 	| "Superglide"
-	| "HookFlight"
+	| "HookPending"
 	| "Grapple"
 	| "Rail"
 	| "Wingsuit"
@@ -21,6 +21,10 @@ export type HookTargetKind = "WorldAnchor" | "EnemyPull" | "Rail"
 
 export type HookContext = {
 	Active: boolean,
+	Committed: boolean,
+	MemberId: string?,
+	CellId: number?,
+	LocalPoint: Vector3?,
 	Mode: HookTargetKind,
 	ActionSeq: number,
 	SpawnEpoch: number,
@@ -53,6 +57,7 @@ export type RailContext = {
 
 export type EnemyPullContext = {
 	Active: boolean,
+	PullId: string?,
 	TargetPosition: Vector3,
 	IsTarget: boolean,
 	Elapsed: number,
@@ -114,6 +119,8 @@ export type SensorSnapshot = {
 	MantleAvailable: boolean,
 	MantleTopPos: Vector3,
 	MantleNormal: Vector3,
+	MantleStillValid: boolean,
+	RailBlocked: boolean,
 }
 
 export type MotorState = {
@@ -150,6 +157,7 @@ export type MotorState = {
 	CrouchHoldUsed: boolean,
 	WallBounceCooldownUntil: number,
 	LastWallPartId: string?,
+	WallContactActive: boolean,
 	SuperglideJumpTime: number,
 	LastConsumedMantleId: number,
 	MantleSeq: number,
@@ -179,6 +187,7 @@ export type StepEvent =
 	| "WallBounced"
 	| "Superglided"
 	| "HookReleased"
+	| "EnemyPullEnded"
 	| "RailExited"
 	| "WingsuitClosed"
 
@@ -203,7 +212,11 @@ export type StepOutput = {
 export type ZipHookCommitPayload = {
 	mode: HookTargetKind,
 	actionSeq: number,
-	spawnEpoch: number?,
+	spawnEpoch: number,
+	memberId: string?,
+	cellId: number?,
+	localPoint: Vector3?,
+	pullId: string?,
 	anchorPos: Vector3?,
 	anchorPart: BasePart?,
 	anchorLocalPoint: Vector3?,
@@ -219,7 +232,7 @@ export type ZipHookCommitPayload = {
 }
 
 export type EnemyPullPayload = {
-	pullId: string?,
+	pullId: string,
 	casterUserId: number?,
 	targetPosition: Vector3,
 	duration: number,

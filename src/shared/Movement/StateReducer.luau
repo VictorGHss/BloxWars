@@ -26,6 +26,23 @@ local function setMode(state: Types.MotorState, mode: Types.MotorMode)
 	end
 end
 
+function StateReducer.ReleaseHook(state: Types.MotorState, grounded: boolean, events: { Types.StepEvent }?)
+	local wasGrappling = state.Mode == "Grapple"
+	if not wasGrappling and state.Mode ~= "HookPending" then
+		return
+	end
+	state.Hook.Active = false
+	state.Hook.Committed = false
+	if wasGrappling then
+		state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
+	end
+	state.Posture = "Stand"
+	setMode(state, if grounded then "Ground" else "Air")
+	if events ~= nil then
+		table.insert(events, "HookReleased")
+	end
+end
+
 local function consumeStamina(state: Types.MotorState, cost: number)
 	state.Stamina = math.max(0, state.Stamina - cost)
 	state.LastAcrobaticTime = state.SimTime
@@ -41,7 +58,9 @@ local function startNormalSlide(
 	sensors: Types.SensorSnapshot,
 	events: { Types.StepEvent }
 )
-	local horizVel = Vector3.new(sensors.Velocity.X, 0, sensors.Velocity.Z)
+	local relativeVelocity = sensors.Velocity - sensors.GroundVelocity
+	local normal = if sensors.GroundNormal.Magnitude > 1e-4 then sensors.GroundNormal.Unit else Vector3.yAxis
+	local horizVel = relativeVelocity - normal * relativeVelocity:Dot(normal)
 	local tangSpeed = horizVel.Magnitude
 	local dir = if horizVel.Magnitude > 1e-4 then horizVel.Unit else flatUnit(input.MoveWorldDir, state.LastYawForward)
 
@@ -118,6 +137,7 @@ function StateReducer.CreateInitialState(): Types.MotorState
 		CrouchHoldUsed = false,
 		WallBounceCooldownUntil = 0,
 		LastWallPartId = nil,
+		WallContactActive = false,
 		SuperglideJumpTime = 0,
 		LastConsumedMantleId = 0,
 		MantleSeq = 0,
@@ -128,6 +148,10 @@ function StateReducer.CreateInitialState(): Types.MotorState
 		HookCooldownUntil = 0,
 		Hook = {
 			Active = false,
+			Committed = false,
+			MemberId = nil,
+			CellId = nil,
+			LocalPoint = nil,
 			Mode = "WorldAnchor",
 			ActionSeq = 0,
 			SpawnEpoch = 0,
@@ -158,6 +182,7 @@ function StateReducer.CreateInitialState(): Types.MotorState
 		},
 		EnemyPull = {
 			Active = false,
+			PullId = nil,
 			TargetPosition = Vector3.zero,
 			IsTarget = false,
 			Elapsed = 0,
@@ -225,6 +250,11 @@ function StateReducer.Reduce(
 		state.LastYawForward = flatUnit(input.CameraForward, state.LastYawForward)
 	end
 
+	if sensors.Grounded or not sensors.WallContact.Touching then
+		state.LastWallPartId = nil
+		state.WallContactActive = false
+	end
+
 	-- Buffers de entrada
 	if input.JumpPressed then
 		state.JumpBufferUntil = state.SimTime + Tuning.InputBuffer
@@ -244,8 +274,9 @@ function StateReducer.Reduce(
 	end
 
 	if state.Mode == "Dive" or (state.Mode == "Prone" and state.DiveImpactPending) then
-		if input.JumpPressed or input.SprintPressed or input.CrouchPressed then
+		if input.JumpPressed or input.SprintPressed then
 			state.DiveExitBufferUntil = state.SimTime + Tuning.DiveExitBuffer
+			state.DiveStandPending = true
 		end
 	end
 
@@ -295,12 +326,10 @@ function StateReducer.Reduce(
 
 	-- Prioridade 1: EnemyPull ativo não bloqueia mira/defesa nem interrompe o reducer
 
-	-- Prioridade 2: HookFlight -> Grapple / Rail
-	if state.Mode == "HookFlight" then
-		if not state.Hook.Active or input.HookCancelPressed then
-			state.Hook.Active = false
-			setMode(state, if sensors.Grounded then "Ground" else "Air")
-			table.insert(events, "HookReleased")
+	-- Prioridade 2: HookPending -> Grapple / Rail
+	if state.Mode == "HookPending" then
+		if not state.Hook.Active or input.HookCancelPressed or state.ModeElapsed >= 1.5 then
+			StateReducer.ReleaseHook(state, sensors.Grounded, events)
 			return events, nil
 		end
 
@@ -315,7 +344,7 @@ function StateReducer.Reduce(
 			state.Hook.DartPosition = state.Hook.AnchorPosition
 		end
 
-		if travelled >= dist then
+		if state.Hook.Committed and travelled >= dist then
 			if state.Hook.Mode == "Rail" and state.Hook.RailStart ~= nil and state.Hook.RailEnd ~= nil then
 				local railSpan = state.Hook.RailEnd - state.Hook.RailStart
 				state.Rail.Active = true
@@ -344,20 +373,26 @@ function StateReducer.Reduce(
 	if state.Mode == "Grapple" then
 		local bounced, bounceVel = TraversalPhysics.TryWallBounce(state, input, sensors)
 		if bounced and bounceVel ~= nil then
-			state.Hook.Active = false
-			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
+			StateReducer.ReleaseHook(state, false, events)
 			state.WallBounceCooldownUntil = state.SimTime + Tuning.WallBounceCooldown
 			state.LastWallPartId = sensors.WallContact.PartId
+			state.WallContactActive = true
 			state.JumpBufferUntil = 0
 			state.Posture = "Stand"
 			setMode(state, "Air")
-			table.insert(events, "HookReleased")
 			table.insert(events, "WallBounced")
 			return events, bounceVel - sensors.Velocity
 		end
 
 		local distToAnchor = (state.Hook.AnchorPosition - sensors.Position).Magnitude
-		if distToAnchor <= Tuning.HookLedgeHopDistance and state.Hook.AnchorPosition.Y > sensors.Position.Y - 1.5 then
+		if
+			state.Hook.Active
+			and state.Hook.Committed
+			and sensors.MantleAvailable
+			and sensors.MantleStillValid
+			and distToAnchor <= Tuning.HookLedgeHopDistance
+			and state.Hook.AnchorPosition.Y > sensors.Position.Y - 1.5
+		then
 			local fwd = flatUnit(state.Hook.AnchorPosition - sensors.Position, state.Hook.InitialHorizDir)
 			local curHoriz = Vector3.new(sensors.Velocity.X, 0, sensors.Velocity.Z)
 			local fwdSpeed = math.max(curHoriz:Dot(fwd), Tuning.HookLedgeHopForwardSpeed)
@@ -365,11 +400,7 @@ function StateReducer.Reduce(
 			local targetVel = fwd * fwdSpeed
 				+ perpHoriz
 				+ Vector3.new(0, math.max(sensors.Velocity.Y, Tuning.HookLedgeHopUpSpeed), 0)
-			state.Hook.Active = false
-			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
-			state.Posture = "Stand"
-			setMode(state, "Air")
-			table.insert(events, "HookReleased")
+			StateReducer.ReleaseHook(state, false, events)
 			return events, targetVel - sensors.Velocity
 		end
 
@@ -380,21 +411,22 @@ function StateReducer.Reduce(
 			or state.Hook.Elapsed >= Tuning.HookMaxDuration
 			or distToAnchor <= Tuning.HookMinLength
 		then
-			state.Hook.Active = false
-			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
 			if input.JumpPressed then
 				state.JumpBufferUntil = 0
 			end
-			state.Posture = "Stand"
-			setMode(state, if sensors.Grounded then "Ground" else "Air")
-			table.insert(events, "HookReleased")
+			StateReducer.ReleaseHook(state, sensors.Grounded, events)
 		end
 		return events, nil
 	end
 
 	-- Prioridade 4: Rail
 	if state.Mode == "Rail" then
-		if not state.Rail.Active or input.JumpPressed or state.Rail.ArcS >= state.Rail.Length then
+		if
+			not state.Rail.Active
+			or sensors.RailBlocked
+			or input.JumpPressed
+			or state.Rail.ArcS >= state.Rail.Length
+		then
 			local span = state.Rail.EndPos - state.Rail.StartPos
 			local tangent = if span.Magnitude > 1e-4 then span.Unit else state.LastYawForward
 			local exitVel = tangent * (state.Rail.Speed * Tuning.RailExitRetain)
@@ -415,7 +447,7 @@ function StateReducer.Reduce(
 	-- Prioridade 5: Mantle
 	if state.Mode == "Mantle" then
 		state.Mantle.Elapsed += dt
-		local sgOk, sgVel = TraversalPhysics.TrySuperglide(state, input)
+		local sgOk, sgVel = TraversalPhysics.TrySuperglide(state, input, sensors)
 		if sgOk and sgVel ~= nil then
 			state.LastConsumedMantleId = state.Mantle.MantleId
 			state.Mantle.Active = false
@@ -436,12 +468,29 @@ function StateReducer.Reduce(
 		return events, nil
 	end
 
+	-- A autorização também vale quando o hook termina já no chão.
+	if state.Mode == "Ground" or state.Mode == "Air" then
+		local canSlide, dir, speed = TraversalPhysics.CanStartLandingSlide(state, input, sensors)
+		if canSlide then
+			state.LandingSlideAuthUntil = 0
+			state.LandingSlideDir = dir
+			state.LandingSlideSpeed = speed
+			state.LandingSlideJumpUsed = false
+			state.CrouchBufferUntil = 0
+			state.Posture = "Crouch"
+			setMode(state, "LandingSlide")
+			table.insert(events, "SlideStarted")
+			return events, nil
+		end
+	end
+
 	-- Prioridade 6: Air e Wingsuit
 	if state.Mode == "Wingsuit" then
 		if sensors.Grounded then
 			table.insert(events, "WingsuitClosed")
 			local canLandingSlide, lsDir, lsSpeed = TraversalPhysics.CanStartLandingSlide(state, input, sensors)
 			if canLandingSlide then
+				state.LandingSlideAuthUntil = 0
 				state.LandingSlideDir = lsDir
 				state.LandingSlideSpeed = lsSpeed
 				state.LandingSlideJumpUsed = false
@@ -470,6 +519,7 @@ function StateReducer.Reduce(
 			-- Checa LandingSlide ANTES da frenagem normal ao tocar o chão
 			local canLandingSlide, lsDir, lsSpeed = TraversalPhysics.CanStartLandingSlide(state, input, sensors)
 			if canLandingSlide then
+				state.LandingSlideAuthUntil = 0
 				state.LandingSlideDir = lsDir
 				state.LandingSlideSpeed = lsSpeed
 				state.LandingSlideJumpUsed = false
@@ -490,6 +540,7 @@ function StateReducer.Reduce(
 		if bounced and bounceVel ~= nil then
 			state.WallBounceCooldownUntil = state.SimTime + Tuning.WallBounceCooldown
 			state.LastWallPartId = sensors.WallContact.PartId
+			state.WallContactActive = true
 			state.LandingSlideAuthUntil = state.SimTime + Tuning.LandingSlideAuthDuration
 			state.JumpBufferUntil = 0
 			state.Posture = "Stand"
@@ -539,7 +590,7 @@ function StateReducer.Reduce(
 		if state.SimTime >= state.DiveGroundIgnoreUntil and sensors.Grounded and sensors.Velocity.Y <= 1 then
 			state.Posture = "Prone"
 			state.DiveLandElapsed = 0
-			state.DiveStandPending = false
+			state.DiveStandPending = state.DiveStandPending or input.JumpPressed or input.SprintPressed
 			state.DiveImpactPending = true
 			state.ProneBodyForward = flatUnit(state.DiveDir, state.LastYawForward)
 			setMode(state, "Prone")
@@ -667,15 +718,8 @@ function StateReducer.Reduce(
 
 		if state.DiveImpactPending then
 			state.DiveLandElapsed += dt
-			if state.DiveLandElapsed >= Tuning.DiveRecoveryGroundLock then
-				if
-					state.SimTime <= state.DiveExitBufferUntil
-					or input.JumpPressed
-					or input.SprintPressed
-					or input.CrouchPressed
-				then
-					state.DiveStandPending = true
-				end
+			if state.SimTime <= state.DiveExitBufferUntil or input.JumpPressed or input.SprintPressed then
+				state.DiveStandPending = true
 			end
 
 			local totalRecovery = Tuning.DiveRecoveryGroundLock + Tuning.DiveRecoveryStandTime
@@ -684,8 +728,13 @@ function StateReducer.Reduce(
 				if state.DiveStandPending then
 					state.DiveStandPending = false
 					state.DiveExitBufferUntil = 0
-					state.Posture = if sensors.CeilingBlockedStand then "Crouch" else "Stand"
-					setMode(state, "Ground")
+					if not sensors.CeilingBlockedStand then
+						state.Posture = "Stand"
+						setMode(state, "Ground")
+					elseif not sensors.CeilingBlockedCrouch then
+						state.Posture = "Crouch"
+						setMode(state, "Ground")
+					end
 				end
 			end
 			return events, nil

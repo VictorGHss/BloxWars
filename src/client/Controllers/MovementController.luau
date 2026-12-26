@@ -131,6 +131,8 @@ local airController: AirController? = nil
 local partSensor: ControllerPartSensor? = nil
 local motorForce: VectorForce? = nil
 local defaultAirMoveMaxForce = 10000
+local standingGroundOffset = 3
+local defaultGroundFriction = 0
 local vehicleSuspended = false
 
 -- Visuais do Zip-Hook
@@ -164,6 +166,17 @@ local hookCancelQueued = false
 -- Animação procedural R15 (Motor6D / AnimationConstraint)
 local motors: { [string]: PoseJoint } = {}
 local savedTransforms: { [PoseJoint]: CFrame } = {}
+
+type RemotePose = {
+	Character: Model,
+	Joints: { [string]: PoseJoint },
+	Mode: string,
+	Supine: boolean,
+	Blend: number,
+	SupineBlend: number,
+	LastUpdate: number,
+}
+local remotePoses: { [number]: RemotePose } = {}
 local poseOffsets: { [string]: CFrame } = {}
 
 local function isInputBlocked(): boolean
@@ -217,6 +230,30 @@ local function restoreTransforms()
 end
 
 local function cleanupCharacter()
+	if activeHumanoid ~= nil then
+		activeHumanoid.EvaluateStateMachine = true
+		activeHumanoid.AutoRotate = true
+	end
+	if ewRemote ~= nil then
+		if motorState.Mode == "HookPending" or motorState.Mode == "Grapple" then
+			ewRemote:FireServer({
+				actionType = "ZipHookRelease",
+				position = Vector3.zero,
+				actionSeq = motorState.Hook.ActionSeq,
+				spawnEpoch = motorState.Hook.SpawnEpoch,
+			})
+		end
+		if motorState.Mode == "Rail" then
+			ewRemote:FireServer({ actionType = "RailLeave", position = Vector3.zero, railId = motorState.Rail.RailId })
+		end
+		if motorState.EnemyPull.Active then
+			ewRemote:FireServer({
+				actionType = "EnemyPullCancel",
+				position = Vector3.zero,
+				pullId = motorState.EnemyPull.PullId,
+			})
+		end
+	end
 	restoreTransforms()
 	restoreFlight()
 	hideHookVisuals()
@@ -264,6 +301,9 @@ local function setupCharacter(character: Model)
 	local rootPart = rootInst
 	local trove = newTrove()
 	characterTrove = trove
+	trove:Connect(humanoid.Died, function()
+		cleanupCharacter()
+	end)
 
 	activeCharacter = character
 	activeHumanoid = humanoid
@@ -271,8 +311,12 @@ local function setupCharacter(character: Model)
 	vehicleSuspended = false
 	motorState = StateReducer.CreateInitialState()
 
-	humanoid.EvaluateStateMachine = false
-	humanoid.AutoRotate = false
+	local vehicleState = localPlayer:GetAttribute("VehicleState")
+	local onFoot = (vehicleState == nil or vehicleState == "OnFoot")
+		and localPlayer:GetAttribute("InVehicleControl") ~= true
+		and humanoid.SeatPart == nil
+	humanoid.EvaluateStateMachine = not onFoot
+	humanoid.AutoRotate = not onFoot
 
 	-- Sensor de solo
 	local sensor = trove:Add(Instance.new("ControllerPartSensor"))
@@ -294,6 +338,9 @@ local function setupCharacter(character: Model)
 	groundCtrl.AccelerationTime = Tuning.AccelerationTime
 	groundCtrl.DecelerationTime = Tuning.DecelerationTime
 	groundCtrl.MoveSpeedFactor = 1
+	standingGroundOffset = math.max(rootPart.Size.Y / 2 + humanoid.HipHeight, rootPart.Size.Y / 2 + 0.2)
+	groundCtrl.GroundOffset = standingGroundOffset
+	defaultGroundFriction = groundCtrl.Friction
 	groundCtrl.Parent = manager
 
 	local airCtrl = trove:Add(Instance.new("AirController"))
@@ -302,7 +349,8 @@ local function setupCharacter(character: Model)
 	airCtrl.Parent = manager
 	defaultAirMoveMaxForce = airCtrl.MoveMaxForce
 
-	manager.ActiveController = groundCtrl
+	manager.ActiveController = if onFoot then groundCtrl else nil
+	vehicleSuspended = not onFoot
 	manager.Parent = character
 
 	controllerManager = manager
@@ -381,7 +429,11 @@ local function setupCharacter(character: Model)
 	table.clear(poseOffsets)
 	if humanoid.RigType == Enum.HumanoidRigType.R15 then
 		for _, descendant in ipairs(character:GetDescendants()) do
-			if descendant:IsA("Motor6D") or descendant:IsA("AnimationConstraint") then
+			if
+				(descendant:IsA("Motor6D") or descendant:IsA("AnimationConstraint"))
+				and descendant.Parent ~= nil
+				and descendant.Parent.Parent == character
+			then
 				motors[descendant.Name] = descendant :: PoseJoint
 			end
 		end
@@ -415,8 +467,23 @@ local function collectSensors(
 		groundVelocity = sensedPart:GetVelocityAtPosition(sensor.HitFrame.Position)
 	end
 
-	local standCeilHit = workspace:Raycast(position, Vector3.new(0, CEILING_STAND_DIST, 0), params)
-	local crouchCeilHit = workspace:Raycast(position, Vector3.new(0, CEILING_CROUCH_DIST, 0), params)
+	local floorY = if grounded
+		then sensor.HitFrame.Position.Y
+		else position.Y - (if groundController ~= nil then groundController.GroundOffset else standingGroundOffset)
+	local clearanceParams = OverlapParams.new()
+	clearanceParams.FilterType = Enum.RaycastFilterType.Exclude
+	clearanceParams.FilterDescendantsInstances = { character }
+	clearanceParams.RespectCanCollide = true
+	local function blocked(height: number): boolean
+		local center = Vector3.new(position.X, floorY + height / 2 + 0.1, position.Z)
+		return #workspace:GetPartBoundsInBox(
+				CFrame.new(center),
+				Vector3.new(1.6, height - 0.1, 1.6),
+				clearanceParams
+			) > 0
+	end
+	local standBlocked = blocked(standingGroundOffset + CEILING_STAND_DIST)
+	local crouchBlocked = blocked(standingGroundOffset + CEILING_CROUCH_DIST)
 
 	local clearanceBelow = 0
 	if not grounded then
@@ -454,7 +521,13 @@ local function collectSensors(
 				wallContact = {
 					Touching = true,
 					Normal = wallHit.Normal.Unit,
-					PartId = wallHit.Instance:GetFullName(),
+					PartId = tostring(wallHit.Instance:GetAttribute("VoxelMemberId") or wallHit.Instance:GetFullName())
+						.. string.format(
+							":%.0f:%.0f:%.0f",
+							wallHit.Normal.X * 10,
+							wallHit.Normal.Y * 10,
+							wallHit.Normal.Z * 10
+						),
 					Position = wallHit.Position,
 				}
 			end
@@ -491,19 +564,42 @@ local function collectSensors(
 		end
 	end
 
+	local mantleStillValid = mantleAvailable
+	if motorState.Mode == "Mantle" then
+		local top = motorState.Mantle.TopPos
+		local support = workspace:Raycast(top, Vector3.new(0, -4, 0), params)
+		local overlap = OverlapParams.new()
+		overlap.FilterType = Enum.RaycastFilterType.Exclude
+		overlap.FilterDescendantsInstances = { character }
+		overlap.RespectCanCollide = true
+		mantleStillValid = support ~= nil
+			and support.Normal.Y >= 0.65
+			and #workspace:GetPartBoundsInBox(CFrame.new(top), Vector3.new(2, 4.8, 2), overlap) == 0
+	end
+	local railBlocked = false
+	if motorState.Mode == "Rail" and motorState.Rail.Active then
+		local span = motorState.Rail.EndPos - motorState.Rail.StartPos
+		if span.Magnitude > 0.01 then
+			params.RespectCanCollide = true
+			railBlocked = workspace:Blockcast(rootPart.CFrame, Vector3.new(2, 4, 2), span.Unit * 4, params) ~= nil
+		end
+	end
+
 	return {
 		Grounded = grounded,
 		GroundNormal = groundNormal,
 		GroundVelocity = groundVelocity,
 		Position = position,
 		Velocity = velocity,
-		CeilingBlockedStand = standCeilHit ~= nil,
-		CeilingBlockedCrouch = crouchCeilHit ~= nil,
+		CeilingBlockedStand = standBlocked,
+		CeilingBlockedCrouch = crouchBlocked,
 		ClearanceBelow = clearanceBelow,
 		WallContact = wallContact,
 		MantleAvailable = mantleAvailable,
 		MantleTopPos = mantleTopPos,
 		MantleNormal = mantleNormal,
+		MantleStillValid = mantleStillValid,
+		RailBlocked = railBlocked,
 	}
 end
 
@@ -578,6 +674,9 @@ local function updateHookDynamicAnchor()
 	if not motorState.Hook.Active then
 		return
 	end
+	if motorState.Hook.MemberId ~= nil then
+		return
+	end
 	local anchorPart = motorState.Hook.AnchorPart
 	if anchorPart ~= nil then
 		if not anchorPart:IsDescendantOf(workspace) then
@@ -606,10 +705,26 @@ local function updateEnemyPullDynamicTarget()
 		return
 	end
 	local targetPlayer = Players:GetPlayerByUserId(userId)
-	if targetPlayer == nil or targetPlayer.Character == nil then
+	local targetCharacter = if targetPlayer then targetPlayer.Character else nil
+	local targetHumanoid = if targetCharacter then targetCharacter:FindFirstChildOfClass("Humanoid") else nil
+	local targetRoot = if targetCharacter then targetCharacter:FindFirstChild("HumanoidRootPart") else nil
+	if
+		targetHumanoid == nil
+		or targetHumanoid.Health <= 0
+		or targetHumanoid.SeatPart ~= nil
+		or targetRoot == nil
+		or not targetRoot:IsA("BasePart")
+	then
+		if ewRemote ~= nil then
+			ewRemote:FireServer({
+				actionType = "EnemyPullCancel",
+				position = Vector3.zero,
+				pullId = motorState.EnemyPull.PullId,
+			})
+		end
+		motorState.EnemyPull.Active = false
 		return
 	end
-	local targetRoot = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
 	if targetRoot ~= nil and targetRoot:IsA("BasePart") then
 		motorState.EnemyPull.TargetPosition = targetRoot.Position
 	end
@@ -624,8 +739,8 @@ local function updateHookVisuals()
 	end
 
 	local mode = motorState.Mode
-	if (mode == "HookFlight" or mode == "Grapple") and motorState.Hook.Active then
-		local tipPos = if mode == "HookFlight" then motorState.Hook.DartPosition else motorState.Hook.AnchorPosition
+	if (mode == "HookPending" or mode == "Grapple") and motorState.Hook.Active then
+		local tipPos = if mode == "HookPending" then motorState.Hook.DartPosition else motorState.Hook.AnchorPosition
 		local startPos = startAtt.WorldPosition
 		local span = tipPos - startPos
 		if span.Magnitude > 0.05 then
@@ -634,7 +749,7 @@ local function updateHookVisuals()
 			dart.CFrame = CFrame.new(tipPos)
 		end
 		dart.Transparency = 0
-		beam.Enabled = true
+		beam.Enabled = mode == "Grapple"
 	else
 		beam.Enabled = false
 		dart.Transparency = 1
@@ -701,8 +816,8 @@ local function applyPose(dt: number, camForward: Vector3)
 		}
 	elseif mode == "Prone" then
 		local supineBlend = math.clamp(motorState.SupineBlend, 0, 1)
-		local rootPitch = rad(-85) + rad(170) * supineBlend
-		local baseBodyDir = if motorState.IsSupine then -motorState.ProneBodyForward else motorState.ProneBodyForward
+		local rootPitch = rad(-85)
+		local baseBodyDir = motorState.ProneBodyForward
 		local relYaw = math.clamp(computeSignedYaw(baseBodyDir, camForward), rad(-75), rad(75))
 		local waistYaw = relYaw * 0.45
 		local neckYaw = relYaw * 0.55
@@ -753,7 +868,16 @@ local function applyPose(dt: number, camForward: Vector3)
 		end
 		local isRootJoint = name == "Root" or (name == "RootJoint" and motors.Root == nil)
 		local angle = angles[if isRootJoint then "Root" else name]
+		if
+			mode == "Prone"
+			and (string.find(name, "Shoulder") or string.find(name, "Elbow") or string.find(name, "Wrist"))
+		then
+			continue
+		end
 		local target = if angle ~= nil then CFrame.Angles(angle.X, angle.Y, angle.Z) else CFrame.identity
+		if isRootJoint and mode == "Prone" then
+			target *= CFrame.Angles(0, math.pi * math.clamp(motorState.SupineBlend, 0, 1), 0)
+		end
 
 		if isRootJoint and mode == "Prone" then
 			local jointFrame = if motor:IsA("Motor6D") then motor.C0 else CFrame.identity
@@ -771,6 +895,92 @@ local function applyPose(dt: number, camForward: Vector3)
 			motor.Transform = if isProneOrDive and angle ~= nil
 				then motor.Transform:Lerp(offset, math.clamp(motorState.ModeElapsed * 30 + 0.5, 0, 1))
 				else offset * motor.Transform
+		end
+	end
+end
+
+function MovementController.OnRemoteMovementState(payload: { [string]: unknown })
+	local userId, mode = payload.userId, payload.state
+	if type(userId) ~= "number" or userId == localPlayer.UserId or type(mode) ~= "string" then
+		return
+	end
+	if mode ~= "Slide" and mode ~= "DolphinDive" and mode ~= "ProneLanding" then
+		return
+	end
+	local player = Players:GetPlayerByUserId(userId)
+	local character = if player then player.Character else nil
+	if character == nil then
+		return
+	end
+	local pose = remotePoses[userId]
+	if pose == nil or pose.Character ~= character then
+		local joints: { [string]: PoseJoint } = {}
+		for _, joint in ipairs(character:GetDescendants()) do
+			if
+				(joint:IsA("Motor6D") or joint:IsA("AnimationConstraint"))
+				and joint.Parent ~= nil
+				and joint.Parent.Parent == character
+			then
+				joints[joint.Name] = joint :: PoseJoint
+			end
+		end
+		pose = {
+			Character = character,
+			Joints = joints,
+			Mode = mode,
+			Supine = false,
+			Blend = 0,
+			SupineBlend = 0,
+			LastUpdate = 0,
+		}
+		remotePoses[userId] = pose
+	end
+	pose.Mode = mode
+	pose.Supine = payload.supine == true
+	pose.LastUpdate = os.clock()
+end
+
+local function stepRemotePoses(dt: number)
+	for userId, pose in pairs(remotePoses) do
+		local player = Players:GetPlayerByUserId(userId)
+		if player == nil or player.Character ~= pose.Character or pose.Character.Parent == nil then
+			remotePoses[userId] = nil
+			continue
+		end
+		local fresh = os.clock() - pose.LastUpdate < 0.3
+		local alpha = 1 - math.exp(-dt / 0.12)
+		pose.Blend += ((if fresh then 1 else 0) - pose.Blend) * alpha
+		pose.SupineBlend += ((if pose.Supine and fresh then 1 else 0) - pose.SupineBlend) * alpha
+		if not fresh and pose.Blend < 0.01 then
+			remotePoses[userId] = nil
+			continue
+		end
+		local prone = pose.Mode == "ProneLanding"
+		local root = if prone or pose.Mode == "DolphinDive"
+			then CFrame.Angles(math.rad(-85), 0, 0)
+			else CFrame.Angles(math.rad(28), 0, math.rad(8))
+		if prone then
+			root *= CFrame.Angles(0, math.pi * pose.SupineBlend, 0)
+		end
+		local targets: { [string]: CFrame } = {
+			Root = root,
+			RootJoint = root,
+			Waist = CFrame.Angles(math.rad(if prone then 12 * pose.SupineBlend else -20), 0, 0),
+			LeftHip = CFrame.Angles(math.rad(if pose.Mode == "Slide" then -55 else -8 * pose.SupineBlend), 0, 0),
+			RightHip = CFrame.Angles(math.rad(if pose.Mode == "Slide" then -85 else -8 * pose.SupineBlend), 0, 0),
+			LeftKnee = CFrame.Angles(math.rad(if pose.Mode == "Slide" then 75 else 12 * pose.SupineBlend), 0, 0),
+			RightKnee = CFrame.Angles(math.rad(if pose.Mode == "Slide" then 8 else 12 * pose.SupineBlend), 0, 0),
+		}
+		for name, target in pairs(targets) do
+			if name == "RootJoint" and pose.Joints.Root ~= nil then
+				continue
+			end
+			local joint = pose.Joints[name]
+			if joint ~= nil and joint.Parent ~= nil then
+				savedTransforms[joint] = joint.Transform
+				local identity = CFrame.new()
+				joint.Transform = identity:Lerp(target, pose.Blend) * joint.Transform
+			end
 		end
 	end
 end
@@ -804,22 +1014,48 @@ local function stepSimulation(dt: number)
 	end
 
 	-- Suspensão automática em veículos (CRÍTICO: nunca escrever no rootPart quando em veículo)
-	if localPlayer:GetAttribute("InVehicleControl") == true or humanoid.SeatPart ~= nil then
+	local vehicleState = localPlayer:GetAttribute("VehicleState")
+	if
+		(vehicleState ~= nil and vehicleState ~= "OnFoot")
+		or localPlayer:GetAttribute("InVehicleControl") == true
+		or humanoid.SeatPart ~= nil
+	then
 		manager.ActiveController = nil
 		vForce.Force = Vector3.zero
 		humanoid.EvaluateStateMachine = true
+		humanoid.AutoRotate = true
 		restoreFlight()
-		if motorState.Hook.Active or motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
-			motorState.Hook.Active = false
-			motorState.Mode = "Ground"
-			motorState.ModeElapsed = 0
+		if
+			not vehicleSuspended
+			and (motorState.Hook.Active or motorState.Mode == "HookPending" or motorState.Mode == "Grapple")
+		then
+			StateReducer.ReleaseHook(motorState, true, nil)
 			if ewRemote ~= nil then
 				ewRemote:FireServer({
 					actionType = "ZipHookRelease",
-					targetId = "",
+					actionSeq = motorState.Hook.ActionSeq,
+					spawnEpoch = motorState.Hook.SpawnEpoch,
 					position = Vector3.zero,
 				})
 			end
+		end
+		if not vehicleSuspended then
+			if motorState.Mode == "Rail" and ewRemote ~= nil then
+				ewRemote:FireServer({
+					actionType = "RailLeave",
+					position = Vector3.zero,
+					railId = motorState.Rail.RailId,
+				})
+			end
+			if motorState.EnemyPull.Active and ewRemote ~= nil then
+				ewRemote:FireServer({
+					actionType = "EnemyPullCancel",
+					position = Vector3.zero,
+					pullId = motorState.EnemyPull.PullId,
+				})
+			end
+			motorState = StateReducer.CreateInitialState()
+			enemyPullTargetUserId = nil
 		end
 		hideHookVisuals()
 		clearQueuedEdges()
@@ -827,6 +1063,7 @@ local function stepSimulation(dt: number)
 		return
 	elseif vehicleSuspended then
 		vehicleSuspended = false
+		humanoid.AutoRotate = false
 		humanoid.EvaluateStateMachine = false
 		manager.ActiveController = groundCtrl
 	end
@@ -854,12 +1091,30 @@ local function stepSimulation(dt: number)
 		elseif ev == "WallBounced" then
 			localPlayer:SetAttribute("MovementFeedback", "WALL BOUNCE")
 			localPlayer:SetAttribute("MovementFeedbackTime", os.clock())
+		elseif ev == "RailExited" then
+			if ewRemote ~= nil then
+				ewRemote:FireServer({
+					actionType = "RailLeave",
+					position = Vector3.zero,
+					railId = motorState.Rail.RailId,
+				})
+			end
+		elseif ev == "EnemyPullEnded" then
+			if ewRemote ~= nil then
+				ewRemote:FireServer({
+					actionType = "EnemyPullCancel",
+					position = Vector3.zero,
+					pullId = motorState.EnemyPull.PullId,
+				})
+			end
+			motorState.EnemyPull.PullId = nil
 		elseif ev == "HookReleased" then
 			hideHookVisuals()
 			if ewRemote ~= nil then
 				ewRemote:FireServer({
 					actionType = "ZipHookRelease",
-					targetId = "",
+					actionSeq = motorState.Hook.ActionSeq,
+					spawnEpoch = motorState.Hook.SpawnEpoch,
 					position = Vector3.zero,
 				})
 			end
@@ -867,7 +1122,12 @@ local function stepSimulation(dt: number)
 	end
 
 	-- Aplica ControllerManager (único escritor de física)
+	local sliding = motorState.Mode == "Slide" or motorState.Mode == "LandingSlide"
 	manager.ActiveController = if output.UseAirController then airCtrl else groundCtrl
+	groundCtrl.Friction = if sliding then 0 else defaultGroundFriction
+	local postureDrop = if motorState.Posture == "Prone" then 1.5 elseif motorState.Posture == "Crouch" then 0.75 else 0
+	local targetGroundOffset = math.max(rootPart.Size.Y / 2 + 0.2, standingGroundOffset - postureDrop)
+	groundCtrl.GroundOffset += (targetGroundOffset - groundCtrl.GroundOffset) * (1 - math.exp(-dt / 0.1))
 	airCtrl.MaintainLinearMomentum = output.MaintainLinearMomentum
 	manager.MovingDirection = output.MovingDirection
 	manager.FacingDirection = if output.FacingDirection.Magnitude > 1e-4
@@ -881,6 +1141,18 @@ local function stepSimulation(dt: number)
 	else
 		groundCtrl.MoveSpeedFactor = 1
 		airCtrl.MoveMaxForce = defaultAirMoveMaxForce
+	end
+
+	if sliding then
+		local target = output.TargetHorizontalVelocity
+		if motorState.Mode == "Slide" then
+			target += sensors.GroundVelocity
+		end
+		local delta = target - rootPart.AssemblyLinearVelocity
+		delta -= sensors.GroundNormal * delta:Dot(sensors.GroundNormal)
+		if delta.Magnitude > 1e-4 then
+			rootPart:ApplyImpulse(delta * mass)
+		end
 	end
 
 	if output.OneShotImpulse ~= nil and output.OneShotImpulse.Magnitude > 1e-4 then
@@ -901,7 +1173,12 @@ local function stepSimulation(dt: number)
 			+ tangent * math.min(motorState.Rail.ArcS, railLen)
 			+ Vector3.new(0, -2, 0)
 		local posError = targetPos - rootPart.Position
-		local desiredVel = tangent * motorState.Rail.Speed + posError * 12
+		local lateral = posError - tangent * posError:Dot(tangent)
+		local correction = lateral * 12
+		if correction.Magnitude > 12 then
+			correction = correction.Unit * 12
+		end
+		local desiredVel = tangent * motorState.Rail.Speed + correction
 		totalForce += (desiredVel - rootPart.AssemblyLinearVelocity) * mass * 16
 	elseif motorState.Mode == "Mantle" and motorState.Mantle.Active then
 		local alpha = math.clamp(motorState.Mantle.Elapsed / math.max(motorState.Mantle.Duration, 1e-4), 0, 1)
@@ -931,6 +1208,8 @@ local function stepSimulation(dt: number)
 				stateEnum = MovementController.GetState(),
 				staminaRatio = MovementController.GetStaminaRatio(),
 				lookPitch = lookPitch,
+				supine = motorState.IsSupine,
+				posture = motorState.Posture,
 			})
 		end
 	end
@@ -948,7 +1227,7 @@ function MovementController.GetState(): MovementState
 		return "ProneLanding"
 	elseif mode == "Mantle" then
 		return "Vault"
-	elseif mode == "Grapple" or mode == "HookFlight" then
+	elseif mode == "Grapple" or mode == "HookPending" then
 		return "ZipHook"
 	elseif mode == "Rail" then
 		return "Zipline"
@@ -1018,15 +1297,38 @@ end
 
 -- API de integração com GadgetClientController
 
-function MovementController.RequestZipHook(aimOrigin: Vector3, aimDirection: Vector3, actionSeq: number)
+function MovementController.RequestZipHook(
+	aimOrigin: Vector3,
+	aimDirection: Vector3,
+	actionSeq: number,
+	spawnEpoch: number
+): boolean
+	local vehicleState = localPlayer:GetAttribute("VehicleState")
+	if vehicleState ~= nil and vehicleState ~= "OnFoot" then
+		return false
+	end
 	local rootPart = activeRoot
-	if rootPart == nil then
-		return
+	if
+		rootPart == nil
+		or activeHumanoid == nil
+		or activeHumanoid.Health <= 0
+		or activeHumanoid.SeatPart ~= nil
+		or localPlayer:GetAttribute("InVehicleControl") == true
+		or motorState.Mode == "Rail"
+		or motorState.Mode == "Mantle"
+		or motorState.Mode == "Wingsuit"
+	then
+		return false
 	end
 	local dir = if aimDirection.Magnitude > 1e-4 then aimDirection.Unit else motorState.LastYawForward
 	local startPos = if hookStartAttachment ~= nil then hookStartAttachment.WorldPosition else aimOrigin
 
 	motorState.Hook.Active = true
+	motorState.Hook.Committed = false
+	motorState.Hook.MemberId = nil
+	motorState.Hook.CellId = nil
+	motorState.Hook.LocalPoint = nil
+	motorState.Hook.SpawnEpoch = spawnEpoch
 	motorState.Hook.Mode = "WorldAnchor"
 	motorState.Hook.ActionSeq = actionSeq
 	motorState.Hook.DartOrigin = startPos
@@ -1041,119 +1343,95 @@ function MovementController.RequestZipHook(aimOrigin: Vector3, aimDirection: Vec
 	motorState.Hook.RailId = nil
 	motorState.Hook.RailStart = nil
 	motorState.Hook.RailEnd = nil
-	motorState.Mode = "HookFlight"
+	motorState.Mode = "HookPending"
 	motorState.ModeElapsed = 0
+	return true
 end
 
 function MovementController.CancelZipHook()
-	hookCancelQueued = true
-	motorState.Hook.Active = false
-	if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
-		motorState.Mode = "Air"
-		motorState.ModeElapsed = 0
-	end
+	StateReducer.ReleaseHook(motorState, partSensor ~= nil and partSensor.SensedPart ~= nil, nil)
 	hideHookVisuals()
 end
 
 function MovementController.OnZipHookCommit(payload: Types.ZipHookCommitPayload)
-	if payload.actionSeq ~= 0 and motorState.Hook.ActionSeq ~= 0 and payload.actionSeq < motorState.Hook.ActionSeq then
+	local hook = motorState.Hook
+	if
+		motorState.Mode ~= "HookPending"
+		or not hook.Active
+		or payload.actionSeq ~= hook.ActionSeq
+		or payload.spawnEpoch ~= hook.SpawnEpoch
+	then
 		return
 	end
-
-	local rootPart = activeRoot
-	local originPos = if hookStartAttachment ~= nil
-		then hookStartAttachment.WorldPosition
-		elseif rootPart ~= nil then rootPart.Position
-		else Vector3.zero
-
-	if payload.mode == "Rail" and payload.startPos ~= nil and payload.endPos ~= nil then
-		motorState.Hook.Active = true
-		motorState.Hook.Mode = "Rail"
-		motorState.Hook.ActionSeq = payload.actionSeq
-		motorState.Hook.AnchorPosition = payload.startPos
-		motorState.Hook.AnchorVelocity = Vector3.zero
-		motorState.Hook.AnchorPart = nil
-		motorState.Hook.AnchorLocalPoint = nil
-		motorState.Hook.RailId = payload.railId or ""
-		motorState.Hook.RailStart = payload.startPos
-		motorState.Hook.RailEnd = payload.endPos
-		if motorState.Mode ~= "HookFlight" then
-			motorState.Hook.DartOrigin = originPos
-			motorState.Hook.DartPosition = originPos
-			motorState.Hook.DartElapsed = 0
-			motorState.Mode = "HookFlight"
-			motorState.ModeElapsed = 0
-		end
-	elseif payload.mode == "EnemyPull" then
-		motorState.Hook.Active = false
+	if payload.mode == "EnemyPull" then
+		hook.Active = false
+		StateReducer.ReleaseHook(motorState, partSensor ~= nil and partSensor.SensedPart ~= nil, nil)
 		hideHookVisuals()
-		if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
-			motorState.Mode = "Air"
-			motorState.ModeElapsed = 0
+		if motorState.Mode == "Rail" or motorState.Mode == "Mantle" or motorState.Mode == "Wingsuit" then
+			return
 		end
-
-		local targetPos = payload.anchorPos or originPos
 		enemyPullTargetUserId = payload.targetUserId
-		if payload.targetUserId ~= nil then
-			local targetPlayer = Players:GetPlayerByUserId(payload.targetUserId)
-			if targetPlayer ~= nil and targetPlayer.Character ~= nil then
-				local targetRoot = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-				if targetRoot ~= nil and targetRoot:IsA("BasePart") then
-					targetPos = targetRoot.Position
-				end
-			end
-		end
-
 		motorState.EnemyPull.Active = true
-		motorState.EnemyPull.TargetPosition = targetPos
+		motorState.EnemyPull.PullId = payload.pullId
+		motorState.EnemyPull.TargetPosition = payload.anchorPos or hook.AnchorPosition
 		motorState.EnemyPull.IsTarget = false
 		motorState.EnemyPull.Elapsed = 0
 		motorState.EnemyPull.Duration = payload.duration or Tuning.EnemyPullDuration
 		motorState.EnemyPull.ClosingSpeed = payload.closingSpeed or Tuning.EnemyPullClosingSpeed
 		motorState.EnemyPull.Share = payload.casterShare or Tuning.EnemyPullCasterShare
 		motorState.EnemyPull.StopDistance = payload.stopDistance or Tuning.EnemyPullStopDistance
-	elseif payload.mode == "WorldAnchor" and payload.anchorPos ~= nil then
-		motorState.Hook.Active = true
-		motorState.Hook.Mode = "WorldAnchor"
-		motorState.Hook.ActionSeq = payload.actionSeq
-		motorState.Hook.AnchorPosition = payload.anchorPos
-		motorState.Hook.AnchorVelocity = Vector3.zero
-		motorState.Hook.AnchorPart = payload.anchorPart
-		motorState.Hook.AnchorLocalPoint = payload.anchorLocalPoint
-		if motorState.Mode ~= "HookFlight" and motorState.Mode ~= "Grapple" then
-			motorState.Hook.DartOrigin = originPos
-			motorState.Hook.DartPosition = originPos
-			motorState.Hook.DartElapsed = 0
-			motorState.Mode = "HookFlight"
-			motorState.ModeElapsed = 0
-		end
+		return
 	end
+	if payload.mode == "Rail" and payload.startPos ~= nil and payload.endPos ~= nil and payload.railId ~= nil then
+		hook.RailId = payload.railId
+		hook.RailStart = payload.startPos
+		hook.RailEnd = payload.endPos
+		hook.AnchorPosition = payload.startPos or hook.AnchorPosition
+	elseif payload.mode == "WorldAnchor" and payload.anchorPos ~= nil then
+		hook.AnchorPosition = payload.anchorPos
+		hook.AnchorPart = payload.anchorPart
+		hook.AnchorLocalPoint = payload.anchorLocalPoint
+		hook.MemberId = payload.memberId
+		hook.CellId = payload.cellId
+		hook.LocalPoint = payload.localPoint
+	else
+		return
+	end
+	hook.Mode = payload.mode
+	hook.Committed = true
 end
 
 function MovementController.OnZipHookReject(actionSeq: number, _reason: string?)
-	if actionSeq ~= 0 and motorState.Hook.ActionSeq ~= 0 and actionSeq ~= motorState.Hook.ActionSeq then
+	if actionSeq ~= motorState.Hook.ActionSeq or motorState.Mode ~= "HookPending" then
 		return
 	end
-	motorState.Hook.Active = false
-	if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
-		motorState.Mode = "Air"
-		motorState.ModeElapsed = 0
-	end
-	hideHookVisuals()
+	MovementController.CancelZipHook()
 end
 
-function MovementController.OnZipHookRelease(_reason: string?)
-	motorState.Hook.Active = false
-	if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
-		motorState.Mode = "Air"
-		motorState.ModeElapsed = 0
+function MovementController.OnZipHookRelease(_reason: string?, actionSeq: number?, spawnEpoch: number?)
+	if actionSeq == nil or actionSeq ~= motorState.Hook.ActionSeq or spawnEpoch ~= motorState.Hook.SpawnEpoch then
+		return
 	end
-	hideHookVisuals()
+	MovementController.CancelZipHook()
 end
 
 function MovementController.OnEnemyPullApplied(payload: Types.EnemyPullPayload)
+	if
+		motorState.Mode == "Rail"
+		or motorState.Mode == "Mantle"
+		or motorState.Mode == "Wingsuit"
+		or localPlayer:GetAttribute("InVehicleControl") == true
+		or (localPlayer:GetAttribute("VehicleState") ~= nil and localPlayer:GetAttribute("VehicleState") ~= "OnFoot")
+		or (activeHumanoid ~= nil and activeHumanoid.SeatPart ~= nil)
+	then
+		if ewRemote ~= nil then
+			ewRemote:FireServer({ actionType = "EnemyPullCancel", position = Vector3.zero, pullId = payload.pullId })
+		end
+		return
+	end
 	enemyPullTargetUserId = payload.casterUserId
 	motorState.EnemyPull.Active = true
+	motorState.EnemyPull.PullId = payload.pullId
 	motorState.EnemyPull.TargetPosition = payload.targetPosition
 	motorState.EnemyPull.IsTarget = payload.isTarget
 	motorState.EnemyPull.Elapsed = 0
@@ -1161,6 +1439,25 @@ function MovementController.OnEnemyPullApplied(payload: Types.EnemyPullPayload)
 	motorState.EnemyPull.ClosingSpeed = payload.closingSpeed
 	motorState.EnemyPull.Share = payload.share
 	motorState.EnemyPull.StopDistance = payload.stopDistance
+end
+
+function MovementController.OnRailEnded(railId: string)
+	if motorState.Mode == "HookPending" and motorState.Hook.RailId == railId then
+		MovementController.CancelZipHook()
+		return
+	end
+	if motorState.Mode == "Rail" and motorState.Rail.RailId == railId then
+		motorState.Rail.Active = false
+		motorState.Mode = "Air"
+		motorState.ModeElapsed = 0
+		motorState.LandingSlideAuthUntil = motorState.SimTime + Tuning.LandingSlideAuthDuration
+	end
+end
+
+function MovementController.OnEnemyPullEnded(pullId: string)
+	if motorState.EnemyPull.PullId == pullId then
+		motorState.EnemyPull.Active = false
+	end
 end
 
 function MovementController.OnZiplineCommit(startPos: Vector3, endPos: Vector3, railId: string)
@@ -1183,7 +1480,7 @@ function MovementController.OnZiplineCommit(startPos: Vector3, endPos: Vector3, 
 end
 
 function MovementController.IsHookActive(): boolean
-	return motorState.Hook.Active or motorState.Mode == "HookFlight" or motorState.Mode == "Grapple"
+	return motorState.Hook.Active or motorState.Mode == "HookPending" or motorState.Mode == "Grapple"
 end
 
 -- Ciclo de vida padrão
@@ -1212,6 +1509,14 @@ function MovementController.Start()
 	end
 
 	isStarted = true
+	local movementRemote = moveStateRemote
+	if movementRemote ~= nil then
+		trove:Connect(movementRemote.OnClientEvent, function(raw: unknown)
+			if type(raw) == "table" then
+				MovementController.OnRemoteMovementState(raw :: { [string]: unknown })
+			end
+		end)
+	end
 
 	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processedObj: unknown)
 		if processedObj == true then
@@ -1300,6 +1605,7 @@ function MovementController.Start()
 
 	trove:Connect(RunService.PreSimulation, function(dtObj: unknown)
 		stepSimulation(dtObj :: number)
+		stepRemotePoses(dtObj :: number)
 	end)
 
 	ContextActionService:BindActionAtPriority("BloxWarsFlightFire", function()
@@ -1309,6 +1615,7 @@ end
 
 function MovementController.Destroy()
 	cleanupCharacter()
+	table.clear(remotePoses)
 	ContextActionService:UnbindAction("BloxWarsFlightFire")
 	sprintHeld = false
 	jumpHeld = false

@@ -29,7 +29,18 @@ type Loadout = {
 	Ready: { [string]: number },
 }
 type Drone = { Part: BasePart, LastUpdate: number, Scope: Cleanup }
-type Cable = { Part: BasePart, Start: BasePart, Finish: BasePart, Owner: Player, Health: number, Scope: Cleanup }
+type Cable = {
+	Part: BasePart,
+	Start: BasePart,
+	Finish: BasePart,
+	Owner: Player,
+	Health: number,
+	Scope: Cleanup,
+	Riders: { [Player]: boolean },
+}
+type LogicalAnchor = { MemberId: string, CellId: number, LocalPoint: Vector3 }
+type HookSession = { Seq: number, Epoch: number, RailId: string?, PullId: string? }
+type PullSession = { Id: string, Caster: Player, Target: Player, Expires: number }
 
 local Service = {}
 local scope: Cleanup? = nil
@@ -38,6 +49,13 @@ local states: { [Player]: Loadout } = {}
 local drones: { [Player]: Drone } = {}
 local cables: { [BasePart]: Cable } = {}
 local hookAnchors: { [Player]: Cleanup } = {}
+local hookSessions: { [Player]: HookSession } = {}
+local lastHookSeq: { [Player]: number } = {}
+local lastHookIntent: { [Player]: number } = {}
+local spawnEpochs: { [Player]: number } = {}
+local pulls: { [string]: PullSession } = {}
+local voxelGrids: { [string]: Vector3 } = {}
+local lastMovementState: { [Player]: string } = {}
 local reviveLocks: { [Player]: boolean } = {}
 local requestTimes: { [Player]: number } = {}
 local instances = Instance.new("Folder")
@@ -468,7 +486,8 @@ local function blast(
 	radius: number,
 	damage: number,
 	teamName: string?,
-	gadget: boolean?
+	gadget: boolean?,
+	sourceType: string?
 )
 	if teamName then
 		nearbyPlayers(position, radius, function(target: Player, hum: Humanoid)
@@ -502,11 +521,13 @@ local function blast(
 				)
 			end
 		end
-		if part:GetAttribute("DestructibleChunk") == true and not gadget then
+		if part:GetAttribute("DestructibleChunk") == true and not gadget and sourceType == nil then
 			Destruction.ApplyAuthoritativeDamage(part, damage * 2, "Explosive", player, part.Position)
 		end
 	end
-	if gadget then
+	if sourceType ~= nil then
+		Destruction.ApplyExplosion(position, radius, damage * 2, player, sourceType)
+	elseif gadget then
 		local applyExplosion = (Destruction :: { [string]: unknown }).ApplyExplosion
 		if type(applyExplosion) == "function" then
 			local apply = applyExplosion :: (Vector3, number, number, Player, string) -> ()
@@ -664,6 +685,8 @@ local function projectile(player: Player, position: Vector3, kind: string)
 			smoke.Transparency = 0.35
 			smoke.CanQuery = false
 			Debris:AddItem(smoke, 8)
+		elseif kind == "RPG7" then
+			blast(player, position, 12, 65, nil, false, "RPG")
 		elseif kind == "Incendiary" then
 			local fire = partAt("Incendiary", position, Vector3.new(10, 0.2, 10), Color3.fromRGB(255, 95, 30))
 			fire.Material = Enum.Material.Neon
@@ -682,6 +705,108 @@ local function projectile(player: Player, position: Vector3, kind: string)
 			blast(player, position, if kind == "FragM67" then 16 else 12, 65)
 		end
 	end)
+end
+
+local function boxBounds(part: BasePart): (Vector3?, Vector3?)
+	local key = part:GetAttribute("VoxelBoxKey")
+	if type(key) ~= "string" then
+		return nil, nil
+	end
+	local ax, ay, az, bx, by, bz = string.match(key, ":(%d+),(%d+),(%d+)%-(%d+),(%d+),(%d+)")
+	if not ax or not ay or not az or not bx or not by or not bz then
+		return nil, nil
+	end
+	return Vector3.new(tonumber(ax) :: number, tonumber(ay) :: number, tonumber(az) :: number),
+		Vector3.new(tonumber(bx) :: number, tonumber(by) :: number, tonumber(bz) :: number)
+end
+
+local function observeVoxel(part: Instance)
+	if not part:IsA("BasePart") then
+		return
+	end
+	local memberId = part:GetAttribute("VoxelMemberId")
+	local _, upper = boxBounds(part)
+	if type(memberId) == "string" and upper ~= nil then
+		local prior = voxelGrids[memberId] or Vector3.zero
+		voxelGrids[memberId] =
+			Vector3.new(math.max(prior.X, upper.X), math.max(prior.Y, upper.Y), math.max(prior.Z, upper.Z))
+	end
+end
+
+local function resolveLogicalAnchor(part: BasePart, point: Vector3): LogicalAnchor?
+	local memberId = part:GetAttribute("VoxelMemberId")
+	local lower, upper = boxBounds(part)
+	if type(memberId) ~= "string" or lower == nil or upper == nil then
+		return nil
+	end
+	local grid = voxelGrids[memberId]
+	if grid == nil or grid.X < upper.X or grid.Y < upper.Y or grid.Z < upper.Z then
+		return nil
+	end
+	local count = upper - lower
+	local role = part:GetAttribute("VoxelRole")
+	local pitch = if role == "Pillar"
+		then Vector3.new(1, 2, 1)
+		elseif role == "Slab" then Vector3.new(2, 1, 2)
+		else Vector3.new(
+			math.clamp(math.round(part.Size.X / count.X), 1, 2),
+			2,
+			math.clamp(math.round(part.Size.Z / count.Z), 1, 2)
+		)
+	local relative = part.CFrame:PointToObjectSpace(point) + part.Size / 2
+	local cell = Vector3.new(
+		math.clamp(lower.X + math.floor(relative.X / pitch.X), lower.X, upper.X - 1),
+		math.clamp(lower.Y + math.floor(relative.Y / pitch.Y), lower.Y, upper.Y - 1),
+		math.clamp(lower.Z + math.floor(relative.Z / pitch.Z), lower.Z, upper.Z - 1)
+	)
+	local cellId = cell.X + cell.Y * grid.X + cell.Z * grid.X * grid.Y
+	if not Destruction.IsWorldAnchorSolid(memberId, cellId) then
+		return nil
+	end
+	return { MemberId = memberId, CellId = cellId, LocalPoint = lower * pitch + relative }
+end
+
+local function watchAnchor(owner: Cleanup, part: BasePart, point: Vector3, onLost: () -> ()): LogicalAnchor?
+	local logical = resolveLogicalAnchor(part, point)
+	if part:GetAttribute("VoxelMemberId") ~= nil then
+		if logical == nil then
+			onLost()
+			return nil
+		end
+		local anchor = logical
+		local connection = Destruction.OnAnchorInvalidated:Connect(function(memberId: string, cellId: number)
+			if
+				memberId == anchor.MemberId
+				and (cellId == anchor.CellId or cellId < 0)
+				and not Destruction.IsWorldAnchorSolid(anchor.MemberId, anchor.CellId)
+			then
+				onLost()
+			end
+		end)
+		owner:Add(function()
+			connection:Disconnect()
+		end)
+	else
+		owner:Connect(part.Destroying, onLost)
+		owner:Connect(part.AncestryChanged, function()
+			if not part:IsDescendantOf(workspace) then
+				onLost()
+			end
+		end)
+	end
+	return logical
+end
+
+local function resolveCable(part: BasePart): Cable?
+	local direct = cables[part]
+	if direct ~= nil then
+		return direct
+	end
+	local parent = part.Parent
+	if parent ~= nil and parent:IsA("BasePart") then
+		return cables[parent]
+	end
+	return nil
 end
 
 local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector3, toPos: Vector3)
@@ -706,7 +831,8 @@ local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector
 	then
 		return
 	end
-	local railId = tostring(part:GetAttribute("EntityId") or part:GetFullName())
+	local railId = tostring(part:GetAttribute("RailId"))
+	cable.Riders[player] = true
 	Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
 		kind = "ZiplineCommit",
 		startPos = fromPos,
@@ -716,6 +842,12 @@ local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector
 end
 
 local function makeCable(player: Player, start: Vector3, finish: Vector3, a: BasePart, b: BasePart): boolean
+	if
+		(a:GetAttribute("VoxelMemberId") ~= nil and resolveLogicalAnchor(a, start) == nil)
+		or (b:GetAttribute("VoxelMemberId") ~= nil and resolveLogicalAnchor(b, finish) == nil)
+	then
+		return false
+	end
 	local owned: { BasePart } = {}
 	for cablePart, cable in pairs(cables) do
 		if cable.Owner == player then
@@ -735,12 +867,13 @@ local function makeCable(player: Player, start: Vector3, finish: Vector3, a: Bas
 	local part = partAt("Zipline", (start + finish) / 2, Vector3.new(0.5, 0.5, length), Color3.fromRGB(55, 55, 55))
 	part.CFrame = CFrame.lookAt((start + finish) / 2, finish)
 	part.Transparency = 0.85
+	part:SetAttribute("RailId", idFor())
 	local attachmentA = Instance.new("Attachment")
-	attachmentA.WorldPosition = start
 	attachmentA.Parent = part
+	attachmentA.WorldPosition = start
 	local attachmentB = Instance.new("Attachment")
-	attachmentB.WorldPosition = finish
 	attachmentB.Parent = part
+	attachmentB.WorldPosition = finish
 	local beam = Instance.new("Beam")
 	beam.Attachment0 = attachmentA
 	beam.Attachment1 = attachmentB
@@ -781,7 +914,7 @@ local function makeCable(player: Player, start: Vector3, finish: Vector3, a: Bas
 
 	CollectionService:AddTag(part, "Zipline")
 	local child = Trove.new() :: Cleanup
-	cables[part] = { Part = part, Start = a, Finish = b, Owner = player, Health = 100, Scope = child }
+	cables[part] = { Part = part, Start = a, Finish = b, Owner = player, Health = 100, Scope = child, Riders = {} }
 	child:Add(part)
 	child:Add(pinStart)
 	child:Add(pinEnd)
@@ -796,19 +929,27 @@ local function makeCable(player: Player, start: Vector3, finish: Vector3, a: Bas
 		end
 	end)
 	child:Connect(part.Destroying, function()
+		local cable = cables[part]
+		if cable ~= nil then
+			for rider in pairs(cable.Riders) do
+				local session = hookSessions[rider]
+				if session ~= nil and session.RailId == part:GetAttribute("RailId") then
+					hookSessions[rider] = nil
+				end
+				if rider.Parent == Players then
+					Remotes.GetRemoteEvent("EW_Action")
+						:FireClient(rider, { kind = "RailEnded", railId = part:GetAttribute("RailId") })
+				end
+			end
+		end
 		cables[part] = nil
 		task.defer(function()
 			child:Destroy()
 		end)
 	end)
-	for _, anchor in ipairs({ a, b }) do
-		child:Connect(anchor.Destroying, function()
+	for _, endpoint in ipairs({ { Part = a, Point = start }, { Part = b, Point = finish } }) do
+		watchAnchor(child, endpoint.Part, endpoint.Point, function()
 			if part.Parent then
-				part:Destroy()
-			end
-		end)
-		child:Connect(anchor.AncestryChanged, function()
-			if not anchor:IsDescendantOf(workspace) and part.Parent then
 				part:Destroy()
 			end
 		end)
@@ -836,11 +977,8 @@ local function computeZiplineSpan(part: BasePart, refPos: Vector3): (Vector3, Ve
 end
 
 local function traverse(player: Player, part: BasePart)
-	local targetCable = part
-	if not cables[targetCable] and targetCable.Parent and targetCable.Parent:IsA("BasePart") then
-		targetCable = targetCable.Parent
-	end
-	local cable = cables[targetCable]
+	local cable = resolveCable(part)
+	local targetCable = if cable ~= nil then cable.Part else part
 	local _, hum, root = characterParts(player)
 	if
 		not cable
@@ -868,174 +1006,205 @@ local function traverse(player: Player, part: BasePart)
 	traverseEndpoints(player, targetCable, closest, destination)
 end
 
-local function resolveZipHook(player: Player, state: Loadout, position: Vector3, raw: { [string]: unknown }?)
+local function endHook(player: Player, notify: boolean, reason: string)
+	local session = hookSessions[player]
+	hookSessions[player] = nil
+	clearHookAnchor(player)
+	if notify and session ~= nil and player.Parent == Players then
+		Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
+			kind = "ZipHookRelease",
+			actionSeq = session.Seq,
+			spawnEpoch = session.Epoch,
+			reason = reason,
+		})
+	end
+end
+
+local function endPull(id: string)
+	local pull = pulls[id]
+	if pull == nil then
+		return
+	end
+	pulls[id] = nil
+	local session = hookSessions[pull.Caster]
+	if session ~= nil and session.PullId == id then
+		endHook(pull.Caster, false, "PullEnded")
+	end
+	for _, participant in ipairs({ pull.Caster, pull.Target }) do
+		if participant.Parent == Players then
+			Remotes.GetRemoteEvent("EW_Action"):FireClient(participant, { kind = "EnemyPullEnded", pullId = id })
+		end
+	end
+end
+
+local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: unknown })
 	local remote = Remotes.GetRemoteEvent("EW_Action")
-	local actionSeq = if raw ~= nil and type(raw.actionSeq) == "number" then raw.actionSeq else 0
+	local seq, epoch = raw.actionSeq, raw.spawnEpoch
+	local function reject(reason: string)
+		remote:FireClient(player, { kind = "ZipHookReject", actionSeq = seq, spawnEpoch = epoch, reason = reason })
+	end
+	if
+		type(seq) ~= "number"
+		or seq % 1 ~= 0
+		or seq <= 0
+		or seq > 9007199254740991
+		or type(epoch) ~= "number"
+		or epoch ~= spawnEpochs[player]
+	then
+		reject("InvalidSequence")
+		return
+	end
+	if seq <= (lastHookSeq[player] or 0) then
+		reject("StaleSequence")
+		return
+	end
+	lastHookSeq[player] = seq
+	if clock() - (lastHookIntent[player] or -math.huge) < 0.06 then
+		reject("RateLimited")
+		return
+	end
+	lastHookIntent[player] = clock()
 	local char, hum, root = characterParts(player)
+	local vehicleState = player:GetAttribute("VehicleState")
+	local movementState = lastMovementState[player]
 	if
 		not char
 		or not hum
 		or not root
 		or hum.Health <= 0
-		or player:GetAttribute("InVehicleControl") == true
 		or hum.SeatPart ~= nil
+		or player:GetAttribute("InVehicleControl") == true
+		or (vehicleState ~= nil and vehicleState ~= "OnFoot")
 		or attrNumber(player, "GadgetsDisabledUntil") > clock()
+		or movementState == "Vault"
+		or movementState == "Zipline"
+		or movementState == "Wingsuit"
+		or not table.find(state.Slots, "ZipHook")
 	then
-		remote:FireClient(player, {
-			kind = "ZipHookReject",
-			actionSeq = actionSeq,
-			reason = "InvalidState",
-		})
+		reject("InvalidState")
 		return
 	end
-	if raw ~= nil and raw.spawnEpoch ~= nil and type(raw.spawnEpoch) ~= "number" then
-		remote:FireClient(player, {
-			kind = "ZipHookReject",
-			actionSeq = actionSeq,
-			reason = "InvalidEpoch",
-		})
+	if clock() < (state.Ready.ZipHook or 0) then
+		reject("Cooldown")
 		return
 	end
-	if clock() < (state.Ready["ZipHook"] or 0) then
-		remote:FireClient(player, {
-			kind = "ZipHookReject",
-			actionSeq = actionSeq,
-			reason = "Cooldown",
-		})
+	if typeof(raw.origin) ~= "Vector3" or typeof(raw.direction) ~= "Vector3" then
+		reject("InvalidAim")
 		return
 	end
-
-	clearHookAnchor(player)
-
-	local rayOrigin = root.Position
-	local rayDir: Vector3? = nil
-	if raw ~= nil and typeof(raw.origin) == "Vector3" and typeof(raw.direction) == "Vector3" then
-		local reqOrigin = raw.origin :: Vector3
-		local reqDir = raw.direction :: Vector3
-		if (reqOrigin - root.Position).Magnitude <= 14 and reqDir.Magnitude > 1e-4 then
-			rayOrigin = reqOrigin
-			rayDir = reqDir.Unit
-		end
-	end
-	if rayDir == nil then
-		local delta = position - root.Position
-		if delta.Magnitude > 1e-4 then
-			rayDir = delta.Unit
-		end
-	end
-	if rayDir == nil then
-		state.Ready["ZipHook"] = clock() + Tuning.HookCooldownMiss
-		remote:FireClient(player, {
-			kind = "ZipHookReject",
-			actionSeq = actionSeq,
-			reason = "NoAnchor",
-		})
+	local origin, direction = raw.origin :: Vector3, raw.direction :: Vector3
+	if
+		origin.Magnitude ~= origin.Magnitude
+		or direction.Magnitude ~= direction.Magnitude
+		or (origin - root.Position).Magnitude > 14
+		or direction.Magnitude < 0.01
+		or direction.Magnitude > 100
+	then
+		reject("InvalidAim")
 		return
 	end
-
-	local hit = workspace:Raycast(rayOrigin, rayDir * Tuning.HookMaxRangeStructure, RaycastUtil.CreateParams({ char }))
-
-	if hit ~= nil then
-		local dist = (hit.Position - root.Position).Magnitude
-
-		-- 1. Cabo de Tirolesa
-		if CollectionService:HasTag(hit.Instance, "Zipline") and hit.Instance:IsA("BasePart") then
-			local closest, destination = computeZiplineSpan(hit.Instance, hit.Position)
-			local railId = tostring(hit.Instance:GetAttribute("EntityId") or hit.Instance:GetFullName())
-			state.Ready["ZipHook"] = clock() + Tuning.HookCooldownHit
-			remote:FireClient(player, {
-				kind = "ZipHookCommit",
+	endHook(player, false, "")
+	local hit =
+		workspace:Raycast(origin, direction.Unit * Tuning.HookMaxRangeStructure, RaycastUtil.CreateParams({ char }))
+	if hit == nil then
+		state.Ready.ZipHook = clock() + Tuning.HookCooldownMiss
+		reject("NoAnchor")
+		return
+	end
+	local function commit(data: { [string]: unknown })
+		hookSessions[player] = {
+			Seq = seq,
+			Epoch = epoch,
+			RailId = if type(data.railId) == "string" then data.railId else nil,
+			PullId = if type(data.pullId) == "string" then data.pullId else nil,
+		}
+		state.Ready.ZipHook = clock() + Tuning.HookCooldownHit
+		data.kind = "ZipHookCommit"
+		data.actionSeq = seq
+		data.spawnEpoch = epoch
+		remote:FireClient(player, data)
+	end
+	local distance = (hit.Position - root.Position).Magnitude
+	if hit.Instance:IsA("BasePart") then
+		local cable = resolveCable(hit.Instance)
+		if cable ~= nil then
+			local closest, destination = computeZiplineSpan(cable.Part, hit.Position)
+			cable.Riders[player] = true
+			commit({
 				mode = "Rail",
-				actionSeq = actionSeq,
 				startPos = closest,
 				endPos = destination,
-				railId = railId,
-			})
-			return
-		end
-
-		-- 2. Inimigo vivo (até 55 studs)
-		local targetPlayer = identify(hit.Instance)
-		if targetPlayer ~= nil then
-			if dist <= Tuning.HookMaxRangeEnemy and not friendly(player, targetPlayer) then
-				local _, targetHum, targetRoot = characterParts(targetPlayer)
-				if
-					targetHum ~= nil
-					and targetRoot ~= nil
-					and targetHum.Health > 0
-					and attrNumber(targetPlayer, "EnemyPullImmuneUntil") <= clock()
-				then
-					targetPlayer:SetAttribute("EnemyPullImmuneUntil", clock() + Tuning.EnemyPullImmunity)
-					state.Ready["ZipHook"] = clock() + Tuning.HookCooldownHit
-					remote:FireClient(player, {
-						kind = "ZipHookCommit",
-						mode = "EnemyPull",
-						isEnemy = true,
-						targetType = "Enemy",
-						actionSeq = actionSeq,
-						targetUserId = targetPlayer.UserId,
-						anchorPos = targetRoot.Position,
-						duration = Tuning.EnemyPullDuration,
-						closingSpeed = Tuning.EnemyPullClosingSpeed,
-						targetShare = Tuning.EnemyPullTargetShare,
-						casterShare = Tuning.EnemyPullCasterShare,
-						stopDistance = Tuning.EnemyPullStopDistance,
-					})
-					remote:FireClient(targetPlayer, {
-						kind = "EnemyPullApplied",
-						casterUserId = player.UserId,
-						targetPosition = root.Position,
-						duration = Tuning.EnemyPullDuration,
-						closingSpeed = Tuning.EnemyPullClosingSpeed,
-						share = Tuning.EnemyPullTargetShare,
-						stopDistance = Tuning.EnemyPullStopDistance,
-						isTarget = true,
-					})
-					return
-				end
-			end
-		elseif dist <= Tuning.HookMaxRangeStructure and hit.Instance:IsA("BasePart") then
-			-- 3. Estrutura sólida (até 110 studs) com watcher de destruição
-			local anchorPart = hit.Instance
-			local localPoint = anchorPart.CFrame:PointToObjectSpace(hit.Position)
-			local anchorScope = Trove.new() :: Cleanup
-			hookAnchors[player] = anchorScope
-			local function onAnchorLost()
-				if hookAnchors[player] ~= anchorScope then
-					return
-				end
-				clearHookAnchor(player)
-				remote:FireClient(player, {
-					kind = "ZipHookRelease",
-					reason = "AnchorDestroyed",
-				})
-			end
-			anchorScope:Connect(anchorPart.Destroying, onAnchorLost)
-			anchorScope:Connect(anchorPart.AncestryChanged, function()
-				if not anchorPart:IsDescendantOf(workspace) then
-					onAnchorLost()
-				end
-			end)
-			state.Ready["ZipHook"] = clock() + Tuning.HookCooldownHit
-			remote:FireClient(player, {
-				kind = "ZipHookCommit",
-				mode = "WorldAnchor",
-				actionSeq = actionSeq,
-				anchorPos = hit.Position,
-				anchorPart = anchorPart,
-				anchorLocalPoint = localPoint,
+				railId = cable.Part:GetAttribute("RailId"),
 			})
 			return
 		end
 	end
-
-	-- 4. Erro / Sem âncora válida
-	state.Ready["ZipHook"] = clock() + Tuning.HookCooldownMiss
-	remote:FireClient(player, {
-		kind = "ZipHookReject",
-		actionSeq = actionSeq,
-		reason = "NoAnchor",
-	})
+	local target = identify(hit.Instance)
+	if target ~= nil then
+		local _, targetHum, targetRoot = characterParts(target)
+		if
+			distance <= Tuning.HookMaxRangeEnemy
+			and not friendly(player, target)
+			and targetHum ~= nil
+			and targetRoot ~= nil
+			and lastMovementState[target] ~= "Vault"
+			and lastMovementState[target] ~= "Zipline"
+			and lastMovementState[target] ~= "Wingsuit"
+			and targetHum.Health > 0
+			and targetHum.SeatPart == nil
+			and attrNumber(target, "EnemyPullImmuneUntil") <= clock()
+		then
+			local id = idFor()
+			pulls[id] = { Id = id, Caster = player, Target = target, Expires = clock() + Tuning.EnemyPullDuration }
+			target:SetAttribute("EnemyPullImmuneUntil", clock() + Tuning.EnemyPullImmunity)
+			commit({
+				mode = "EnemyPull",
+				pullId = id,
+				targetUserId = target.UserId,
+				anchorPos = targetRoot.Position,
+				duration = Tuning.EnemyPullDuration,
+				closingSpeed = Tuning.EnemyPullClosingSpeed,
+				casterShare = Tuning.EnemyPullCasterShare,
+				stopDistance = Tuning.EnemyPullStopDistance,
+			})
+			remote:FireClient(target, {
+				kind = "EnemyPullApplied",
+				pullId = id,
+				casterUserId = player.UserId,
+				targetPosition = root.Position,
+				duration = Tuning.EnemyPullDuration,
+				closingSpeed = Tuning.EnemyPullClosingSpeed,
+				share = Tuning.EnemyPullTargetShare,
+				stopDistance = Tuning.EnemyPullStopDistance,
+				isTarget = true,
+			})
+			return
+		end
+	elseif hit.Instance:IsA("BasePart") and distance <= Tuning.HookMaxRangeStructure then
+		local part = hit.Instance
+		local logical = resolveLogicalAnchor(part, hit.Position)
+		if part:GetAttribute("VoxelMemberId") ~= nil and logical == nil then
+			reject("InvalidAnchor")
+			return
+		end
+		local anchorScope = Trove.new() :: Cleanup
+		hookAnchors[player] = anchorScope
+		watchAnchor(anchorScope, part, hit.Position, function()
+			endHook(player, true, "AnchorDestroyed")
+		end)
+		commit({
+			mode = "WorldAnchor",
+			anchorPos = hit.Position,
+			anchorPart = if logical == nil then part else nil,
+			anchorLocalPoint = if logical == nil then part.CFrame:PointToObjectSpace(hit.Position) else nil,
+			memberId = if logical then logical.MemberId else nil,
+			cellId = if logical then logical.CellId else nil,
+			localPoint = if logical then logical.LocalPoint else nil,
+		})
+		return
+	end
+	state.Ready.ZipHook = clock() + Tuning.HookCooldownMiss
+	reject("NoAnchor")
 end
 
 local function startDrone(player: Player)
@@ -1180,7 +1349,6 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 		state.Ready[id] = clock() + 8
 		return
 	elseif id == "ZipHook" then
-		resolveZipHook(player, state, position, nil)
 		return
 	elseif id == "BidirectionalZipline" then
 		local validation =
@@ -1318,7 +1486,7 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 end
 
 local lastTick = 0
-local lastCableShot: { [Player]: number } = {}
+local lastMovementRelay: { [Player]: number } = {}
 local dronePulse: { [Player]: number } = {}
 local droneCommandTimes: { [Player]: number } = {}
 
@@ -1523,21 +1691,43 @@ local function handle(player: Player, raw: { [string]: unknown })
 		stopDrone(player)
 		return
 	end
+	local state = stateFor(player)
+	if action == "ZipHookIntent" then
+		resolveZipHook(player, state, raw)
+		return
+	elseif action == "ZipHookRelease" then
+		local session = hookSessions[player]
+		if session ~= nil and raw.actionSeq == session.Seq and raw.spawnEpoch == session.Epoch then
+			endHook(player, false, "Released")
+		end
+		return
+	elseif action == "EnemyPullCancel" then
+		local id = raw.pullId
+		local pull = if type(id) == "string" then pulls[id] else nil
+		if pull ~= nil and (pull.Caster == player or pull.Target == player) then
+			endPull(pull.Id)
+		end
+		return
+	elseif action == "RailLeave" then
+		local session = hookSessions[player]
+		if session ~= nil and session.RailId ~= nil and session.RailId == raw.railId then
+			endHook(player, false, "RailLeft")
+		end
+		for _, cable in pairs(cables) do
+			if cable.Part:GetAttribute("RailId") == raw.railId then
+				cable.Riders[player] = nil
+			end
+		end
+		return
+	end
 	local stamp = os.clock()
 	local requests = if action == "DroneHack" or action == "DroneEMP" then droneCommandTimes else requestTimes
 	if stamp - (requests[player] or -math.huge) < 0.06 then
 		return
 	end
 	requests[player] = stamp
-	local state = stateFor(player)
 	if action == "Equip" then
 		equip(player, state, raw)
-		return
-	elseif action == "ZipHookIntent" then
-		resolveZipHook(player, state, pos, raw)
-		return
-	elseif action == "ZipHookRelease" then
-		clearHookAnchor(player)
 		return
 	elseif action == "TraverseZipline" then
 		local hit = hitAt(player, pos, 14)
@@ -1624,11 +1814,25 @@ local function bindPlayer(player: Player)
 		child:Destroy()
 	end)
 	local function bindCharacter(char: Model)
+		endHook(player, false, "Respawn")
+		spawnEpochs[player] = (spawnEpochs[player] or 0) + 1
+		lastHookSeq[player] = 0
+		lastHookIntent[player] = nil
+		player:SetAttribute("MovementSpawnEpoch", spawnEpochs[player])
 		local hum = char:WaitForChild("Humanoid", 5)
 		if not hum or not hum:IsA("Humanoid") then
 			return
 		end
 		child:Connect(hum.Died, function()
+			endHook(player, true, "Death")
+			for id, pull in pairs(pulls) do
+				if pull.Caster == player or pull.Target == player then
+					endPull(id)
+				end
+			end
+			for _, cable in pairs(cables) do
+				cable.Riders[player] = nil
+			end
 			player:SetAttribute("DeathAt", clock())
 		end)
 		local state = stateFor(player)
@@ -1638,6 +1842,7 @@ local function bindPlayer(player: Player)
 			end
 		end
 		table.clear(state.Ready)
+		lastMovementState[player] = nil
 		sync(player, state)
 	end
 	child:Connect(player:GetAttributeChangedSignal("SoldierClass"), function()
@@ -1649,7 +1854,7 @@ local function bindPlayer(player: Player)
 	end)
 	child:Connect(player.CharacterRemoving, function()
 		stopDrone(player)
-		clearHookAnchor(player)
+		endHook(player, false, "CharacterRemoving")
 	end)
 	if player.Character then
 		task.spawn(bindCharacter, player.Character)
@@ -1673,20 +1878,40 @@ function Service.Start()
 	end
 	started = true
 	local trove = scope :: Cleanup
+	for _, instance in ipairs(workspace:GetDescendants()) do
+		observeVoxel(instance)
+	end
+	trove:Connect(workspace.DescendantAdded, function(instance: unknown)
+		if typeof(instance) == "Instance" then
+			observeVoxel(instance :: Instance)
+		end
+	end)
 	trove:Connect(Players.PlayerAdded, function(p: unknown)
 		bindPlayer(p :: Player)
 	end)
 	trove:Connect(Players.PlayerRemoving, function(p: unknown)
 		local player = p :: Player
 		stopDrone(player)
-		clearHookAnchor(player)
+		endHook(player, false, "Removing")
+		for id, pull in pairs(pulls) do
+			if pull.Caster == player or pull.Target == player then
+				endPull(id)
+			end
+		end
+		for _, cable in pairs(cables) do
+			cable.Riders[player] = nil
+		end
+		spawnEpochs[player] = nil
+		lastHookSeq[player] = nil
+		lastHookIntent[player] = nil
 		if deathScopes[player] then
 			deathScopes[player]:Destroy()
 			deathScopes[player] = nil
 		end
 		states[player] = nil
 		requestTimes[player] = nil
-		lastCableShot[player] = nil
+		lastMovementRelay[player] = nil
+		lastMovementState[player] = nil
 		dronePulse[player] = nil
 		droneCommandTimes[player] = nil
 		for part, entry in pairs(deployed) do
@@ -1701,8 +1926,41 @@ function Service.Start()
 		end
 	end)
 	local lastMineTick = 0
+	local lastPullTick = 0
 	trove:Connect(RunService.Heartbeat, function()
 		local stamp = clock()
+		if stamp - lastPullTick >= 0.05 then
+			lastPullTick = stamp
+			for id, pull in pairs(pulls) do
+				local ca, ha, ra = characterParts(pull.Caster)
+				local cb, hb, rb = characterParts(pull.Target)
+				local invalid = not ca
+					or not cb
+					or not ha
+					or not hb
+					or not ra
+					or not rb
+					or ha.Health <= 0
+					or hb.Health <= 0
+					or ha.SeatPart ~= nil
+					or hb.SeatPart ~= nil
+					or pull.Caster:GetAttribute("InVehicleControl") == true
+					or pull.Target:GetAttribute("InVehicleControl") == true
+					or (pull.Caster:GetAttribute("VehicleState") ~= nil and pull.Caster:GetAttribute("VehicleState") ~= "OnFoot")
+					or (pull.Target:GetAttribute("VehicleState") ~= nil and pull.Target:GetAttribute("VehicleState") ~= "OnFoot")
+					or (ra.Position - rb.Position).Magnitude > Tuning.HookMaxRangeEnemy
+					or stamp >= pull.Expires
+				if not invalid and ca and cb and ra and rb then
+					local params = RaycastParams.new()
+					params.FilterType = Enum.RaycastFilterType.Exclude
+					params.FilterDescendantsInstances = { ca, cb }
+					invalid = workspace:Raycast(ra.Position, rb.Position - ra.Position, params) ~= nil
+				end
+				if invalid then
+					endPull(id)
+				end
+			end
+		end
 		if stamp - lastMineTick >= MINE_SCAN_INTERVAL then
 			lastMineTick = stamp
 			tickMines(stamp)
@@ -1712,41 +1970,73 @@ function Service.Start()
 			tickDevices()
 		end
 	end)
-	trove:Connect(Remotes.GetRemoteEvent("Combat_Fire").OnServerEvent, function(p: unknown, raw: unknown)
-		if type(raw) ~= "table" then
+	-- Only the combat service's validated shot stream may damage cables.
+	local combat = require(script.Parent:WaitForChild("CombatService")) :: { [string]: unknown }
+	local subscribe = combat.OnCanonicalShot
+	local function onShot(_shooter: unknown, shot: unknown)
+		if type(shot) ~= "table" then
 			return
 		end
-		local player = p :: Player
-		local payload = raw :: { [string]: unknown }
-		local origin, direction = payload.origin, payload.direction
-		local char, hum, root = characterParts(player)
-		if
-			not char
-			or not hum
-			or not root
-			or hum.Health <= 0
-			or typeof(origin) ~= "Vector3"
-			or typeof(direction) ~= "Vector3"
-		then
+		local data = shot :: { [string]: unknown }
+		local hit = data.hit or data.Hit
+		local part = if typeof(hit) == "RaycastResult" then (hit :: RaycastResult).Instance else data.hitPart
+		if typeof(part) ~= "Instance" or not (part :: Instance):IsA("BasePart") then
 			return
 		end
-		if ((origin :: Vector3) - root.Position).Magnitude > 8 or (direction :: Vector3).Magnitude < 0.01 then
+		local cable = resolveCable(part :: BasePart)
+		if cable ~= nil then
+			cable.Health -= 25
+			if cable.Health <= 0 then
+				cable.Part:Destroy()
+			end
+		end
+	end
+	local connection: unknown = nil
+	if type(subscribe) == "function" then
+		connection = (subscribe :: ((unknown, unknown) -> ()) -> unknown)(onShot)
+	elseif type(subscribe) == "table" then
+		local signal = subscribe :: { Connect: (unknown, (unknown, unknown) -> ()) -> unknown }
+		if type(signal.Connect) == "function" then
+			connection = signal:Connect(onShot)
+		end
+	end
+	if typeof(connection) == "RBXScriptConnection" then
+		trove:Add(connection :: RBXScriptConnection)
+	elseif type(connection) == "function" then
+		trove:Add(connection :: () -> ())
+	end
+
+	local movementRemote = Remotes.GetUnreliableRemoteEvent("Movement_StateSync")
+	trove:Connect(movementRemote.OnServerEvent, function(playerObj: unknown, raw: unknown)
+		if typeof(playerObj) ~= "Instance" or not (playerObj :: Instance):IsA("Player") or type(raw) ~= "table" then
 			return
 		end
-		local stamp = os.clock()
-		if stamp - (lastCableShot[player] or -math.huge) < 0.1 then
+		local player = playerObj :: Player
+		local data = raw :: { [string]: unknown }
+		local state = data.stateEnum
+		if type(state) ~= "string" or #state > 32 then
 			return
 		end
-		lastCableShot[player] = stamp
-		local hit =
-			workspace:Raycast(origin :: Vector3, (direction :: Vector3).Unit * 300, RaycastUtil.CreateParams({ char }))
-		if hit and hit.Instance:IsA("BasePart") then
-			local cable = cables[hit.Instance]
-			if cable then
-				cable.Health -= 25
-				if cable.Health <= 0 then
-					hit.Instance:Destroy()
-				end
+		if clock() - (lastMovementRelay[player] or 0) < 0.05 then
+			return
+		end
+		local _, hum, root = characterParts(player)
+		if not hum or not root or hum.Health <= 0 or hum.SeatPart ~= nil then
+			return
+		end
+		lastMovementRelay[player] = clock()
+		lastMovementState[player] = state
+		if state ~= "Slide" and state ~= "DolphinDive" and state ~= "ProneLanding" then
+			return
+		end
+		for _, other in ipairs(Players:GetPlayers()) do
+			local _, _, otherRoot = characterParts(other)
+			if other ~= player and otherRoot ~= nil and (otherRoot.Position - root.Position).Magnitude < 160 then
+				movementRemote:FireClient(other, {
+					userId = player.UserId,
+					state = state,
+					supine = data.supine == true,
+				})
 			end
 		end
 	end)
@@ -1779,7 +2069,14 @@ function Service.Shutdown()
 	table.clear(cables)
 	table.clear(deathScopes)
 	table.clear(requestTimes)
-	table.clear(lastCableShot)
+	table.clear(lastMovementRelay)
+	table.clear(lastMovementState)
+	table.clear(hookSessions)
+	table.clear(spawnEpochs)
+	table.clear(lastHookSeq)
+	table.clear(lastHookIntent)
+	table.clear(pulls)
+	table.clear(voxelGrids)
 	table.clear(dronePulse)
 	table.clear(droneCommandTimes)
 	started = false

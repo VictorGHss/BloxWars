@@ -27,9 +27,6 @@ function GrapplePhysics.StepGrapple(
 
 	local r = hook.AnchorPosition - position
 	local d = r.Magnitude
-	if d <= Tuning.HookLedgeHopDistance and hook.AnchorPosition.Y > position.Y - 1.5 then
-		return Vector3.zero, true, "LedgeHop"
-	end
 	if d <= Tuning.HookMinLength or d < 1e-4 then
 		return Vector3.zero, true, "ReachedAnchor"
 	end
@@ -73,7 +70,20 @@ function GrapplePhysics.StepGrapple(
 		end
 	end
 
-	return n * pullAccel + latAccel, false, nil
+	local accel = n * pullAccel + latAccel
+	local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+	local predicted = horizontal + Vector3.new(accel.X, 0, accel.Z) * dt
+	if dt > 0 and predicted.Magnitude > Tuning.HookMaxHorizontalSpeed then
+		local correction = (predicted.Unit * Tuning.HookMaxHorizontalSpeed - horizontal) / dt
+		accel = Vector3.new(correction.X, accel.Y, correction.Z)
+	end
+	return accel, false, nil
+end
+
+function GrapplePhysics.GetGravityScale(hook: Types.HookContext, position: Vector3): number
+	local delta = hook.AnchorPosition - position
+	local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
+	return if delta.Y > 0 and delta.Y > horizontal * 1.5 then 0.35 else 1
 end
 
 function GrapplePhysics.StepEnemyPull(
@@ -96,7 +106,7 @@ function GrapplePhysics.StepEnemyPull(
 
 	local n = r / d
 	local targetSpeed = pull.ClosingSpeed * pull.Share
-	local addSpeed = math.max(0, targetSpeed - velocity:Dot(n))
+	local addSpeed = math.min(math.max(0, targetSpeed - velocity:Dot(n)), 180 * math.max(dt, 0))
 	return n * addSpeed, false
 end
 
