@@ -8,6 +8,7 @@ local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
+local VoxelCarver = require(Shared:WaitForChild("Util"):WaitForChild("VoxelCarver"))
 local Constants = require(Shared:WaitForChild("Config"):WaitForChild("Constants"))
 local Remotes = require(Shared:WaitForChild("Net"):WaitForChild("Remotes"))
 
@@ -41,11 +42,10 @@ local SLEDGEHAMMER_MAX_IMPACT_DISTANCE = 10
 local EXPLOSIVE_COOLDOWN_SECONDS = 0.25
 local EXPLOSIVE_MAX_DISTANCE = 120
 local EXPLOSIVE_MAX_PART_OFFSET = 20
-local MIN_SUBDIVIDE_SIZE = 1.5
--- At 2.4 studs, each child spans 80% of the nominal minimum.
-local SUBDIVIDE_THRESHOLD = MIN_SUBDIVIDE_SIZE * 8 / 5
-local MAX_SUBDIVIDE_DEPTH = 2
-local MAX_PARTS_PER_STRUCTURE = 180
+local MIN_VOXEL_SIZE = 1.5
+local MAX_CARVE_OUTPUT = 48
+local MAX_REMOVED_PER_EXPLOSION = 120
+local MAX_PARTS_PER_STRUCTURE = 260
 local RAM_MAX_DISTANCE = 20
 local SPATIAL_FALLBACK_RADIUS = 3
 local ENGINEER_EXPLOSIVE_MULTIPLIER = 1.25
@@ -159,6 +159,7 @@ local structuresByModel: { [Model]: StructureRecord } = {}
 local watchedFolders: { [Instance]: boolean } = {}
 local watchedModels: { [Model]: boolean } = {}
 
+local hammerZones: { [BasePart]: { [string]: { HP: number, Updated: number } } } = {}
 local sledgehammerCooldowns: { [number]: number } = {}
 local explosiveCooldowns: { [number]: number } = {}
 
@@ -249,6 +250,7 @@ local function getPartHP(part: BasePart): number
 end
 
 local function unregisterPart(part: BasePart)
+	hammerZones[part] = nil
 	local id = partToId[part]
 	if id ~= nil then
 		if partsById[id] == part then
@@ -338,7 +340,7 @@ local function registerDestructiblePart(
 		partToStructure[part] = record
 		if isLoadBearingForStructure(part, record.kind) and not record.activeParts[part] then
 			local size = part.Size
-			local weight = replacementWeight or (math.max(size.X, size.Z) * size.Y)
+			local weight = replacementWeight or (if record.kind == "Building" then 1 else size.X * size.Y * size.Z)
 			record.activeParts[part] = weight
 			if replacementWeight == nil then
 				record.initialWeight += weight
@@ -500,108 +502,6 @@ local function isPartInsideBuilding(part: BasePart): boolean
 		return true
 	end
 	return false
-end
-
-local function subdivideWallChunkIfNeeded(targetPart: BasePart, impactPos: Vector3): BasePart
-	local record = partToStructure[targetPart]
-	if
-		record == nil
-		or record.isCollapsing
-		or targetPart:GetAttribute("DestructibleChunk") ~= true
-		or isStructuralColumn(targetPart)
-		or isImmuneToRam(targetPart)
-		or targetPart:GetAttribute("StructureType") == "Fortification"
-	then
-		return targetPart
-	end
-
-	local depthAttr = targetPart:GetAttribute("VoxelSubdivisionDepth")
-	local depth = if type(depthAttr) == "number" then depthAttr else 0
-	local axis = targetPart:GetAttribute("VoxelWidthAxis")
-	local splitX = axis == "X" or (axis == nil and targetPart.Size.X >= targetPart.Size.Z)
-	local folderKind = if record.kind == "Building"
-		then Constants.WORKSPACE_FOLDERS.DestructibleBuildings
-		else Constants.WORKSPACE_FOLDERS.DestructibleHouses
-
-	local partCount: number? = nil
-	while depth < MAX_SUBDIVIDE_DEPTH do
-		local parent = targetPart.Parent
-		local size = targetPart.Size
-		local width = if splitX then size.X else size.Z
-		local span = math.max(width, size.Y)
-		if parent == nil or span < SUBDIVIDE_THRESHOLD then
-			break
-		end
-
-		if partCount == nil then
-			local count = 0
-			for _, descendant in ipairs(record.model:GetDescendants()) do
-				if descendant:IsA("BasePart") then
-					count += 1
-				end
-			end
-			partCount = count
-		end
-		if partCount + 3 > MAX_PARTS_PER_STRUCTURE then
-			break
-		end
-		partCount += 3
-		depth += 1
-
-		local weight = record.activeParts[targetPart]
-		local attributes = targetPart:GetAttributes()
-		attributes.DestructibleId = nil
-		attributes.VoxelSubdivisionDepth = depth
-		attributes.VoxelWidthAxis = if splitX then "X" else "Z"
-
-		local frame = targetPart.CFrame
-		local localHit = frame:PointToObjectSpace(impactPos)
-		local hitWidth = if splitX then localHit.X else localHit.Z
-		local hitColumn = if hitWidth < 0 then -1 else 1
-		local hitRow = if localHit.Y < 0 then -1 else 1
-		local childSize = if splitX
-			then Vector3.new(size.X / 2, size.Y / 2, size.Z)
-			else Vector3.new(size.X, size.Y / 2, size.Z / 2)
-		local chosen = targetPart
-
-		unregisterPart(targetPart)
-		targetPart.Parent = nil
-		for column = -1, 1, 2 do
-			for row = -1, 1, 2 do
-				local offset = if splitX
-					then Vector3.new(column * width / 4, row * size.Y / 4, 0)
-					else Vector3.new(0, row * size.Y / 4, column * width / 4)
-				local child = Instance.new("Part")
-				child.Name = targetPart.Name .. string.format("_sub_%d_%d", column, row)
-				child.Size = childSize
-				child.CFrame = frame * CFrame.new(offset)
-				child.Color = targetPart.Color
-				child.Material = targetPart.Material
-				child.MaterialVariant = targetPart.MaterialVariant
-				child.Anchored = targetPart.Anchored
-				child.CanCollide = targetPart.CanCollide
-				child.CanQuery = targetPart.CanQuery
-				child.CanTouch = targetPart.CanTouch
-				child.CollisionGroup = targetPart.CollisionGroup
-				child.CastShadow = targetPart.CastShadow
-				child.Transparency = targetPart.Transparency
-				child.Reflectance = targetPart.Reflectance
-				for name, value in pairs(attributes) do
-					child:SetAttribute(name, value)
-				end
-
-				registerDestructiblePart(child, record, folderKind, if weight then weight / 4 else nil)
-				child.Parent = parent
-				if column == hitColumn and row == hitRow then
-					chosen = child
-				end
-			end
-		end
-		targetPart:Destroy()
-		targetPart = chosen
-	end
-
-	return targetPart
 end
 
 local function getImpactNormal(part: BasePart, position: Vector3): Vector3
@@ -834,6 +734,152 @@ local function checkStructureCollapse(record: StructureRecord)
 	end)
 end
 
+type RemovedVolume = { CFrame: CFrame, Size: Vector3, Color: Color3, Material: Enum.Material, MaterialVariant: string }
+
+local function emitRemoved(volumes: { RemovedVolume }, center: Vector3, radius: number)
+	local remote = destructionRemote
+	if remote and #volumes > 0 then
+		local payload = { eventType = "VoxelCarved", RemovedBoxes = volumes, center = center, radius = radius }
+		for _, player in ipairs(Players:GetPlayers()) do
+			local character = player.Character
+			local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+			if root and root:IsA("BasePart") and (root.Position - center).Magnitude <= 180 + radius then
+				remote:FireClient(player, payload)
+			end
+		end
+	end
+end
+
+local function countStructureParts(record: StructureRecord): number
+	local count = 0
+	for _, descendant in ipairs(record.model:GetDescendants()) do
+		if descendant:IsA("BasePart") then
+			count += 1
+		end
+	end
+	return count
+end
+
+local function copyPart(source: BasePart, box: VoxelCarver.Box): Part
+	local part = Instance.new("Part")
+	part.Name = source.Name .. "_Voxel"
+	part.Size = box.Size
+	part.CFrame = box.CFrame
+	part.Color = source.Color
+	part.Material = source.Material
+	part.MaterialVariant = source.MaterialVariant
+	part.Anchored = source.Anchored
+	part.CanCollide = source.CanCollide
+	part.CanQuery = source.CanQuery
+	part.CanTouch = source.CanTouch
+	part.CollisionGroup = source.CollisionGroup
+	part.CastShadow = source.CastShadow
+	part.Transparency = source.Transparency
+	part.Reflectance = source.Reflectance
+	part.CustomPhysicalProperties = source.CustomPhysicalProperties
+	for key, value in pairs(source:GetAttributes()) do
+		if key ~= "DestructibleId" then
+			part:SetAttribute(key, value)
+		end
+	end
+	return part
+end
+
+local function carvePart(
+	part: BasePart,
+	center: Vector3,
+	radius: number,
+	volumes: { RemovedVolume },
+	limit: number,
+	counts: { [Model]: number }?
+): boolean
+	local parent = part.Parent
+	if not parent or limit < 1 or isStructuralColumn(part) then
+		return false
+	end
+	if not part:IsA("Part") or part.Shape ~= Enum.PartType.Block then
+		return false
+	end
+	local record = partToStructure[part]
+	if record and (record.isCollapsing or record.hasCollapsed) then
+		return false
+	end
+	local outputLimit = math.min(MAX_CARVE_OUTPUT, limit)
+	if record then
+		local count = if counts then counts[record.model] else nil
+		if count == nil then
+			count = countStructureParts(record)
+			if counts then
+				counts[record.model] = count
+			end
+		end
+		outputLimit = math.min(outputLimit, MAX_PARTS_PER_STRUCTURE - count + 1)
+	end
+	if outputLimit < 1 then
+		return false
+	end
+	local result = VoxelCarver.CarvePartSphere(part.CFrame, part.Size, center, radius, MIN_VOXEL_SIZE, outputLimit)
+	if #result.RemovedBoxes == 0 then
+		return false
+	end
+
+	local weight = if record then record.activeParts[part] else nil
+	local originalVolume = part.Size.X * part.Size.Y * part.Size.Z
+	local folderKind = if record
+		then (if record.kind == "Building"
+			then Constants.WORKSPACE_FOLDERS.DestructibleBuildings
+			else Constants.WORKSPACE_FOLDERS.DestructibleHouses)
+		else FORTIFICATIONS_FOLDER_NAME
+	local maxHP = getPartMaxHP(part)
+	for _, box in ipairs(result.RemovedBoxes) do
+		table.insert(volumes, {
+			CFrame = box.CFrame,
+			Size = box.Size,
+			Color = part.Color,
+			Material = part.Material,
+			MaterialVariant = part.MaterialVariant,
+		})
+	end
+	local children: { Part } = {}
+	for _, box in ipairs(result.KeptBoxes) do
+		local child = copyPart(part, box)
+		child:SetAttribute("HP", maxHP)
+		child:SetAttribute("MaxHP", maxHP)
+		child:SetAttribute("DamageStage", 0)
+		table.insert(children, child)
+	end
+	unregisterPart(part)
+	part:Destroy()
+	for _, child in ipairs(children) do
+		local size = child.Size
+		local childWeight = if weight then weight * (size.X * size.Y * size.Z) / originalVolume else nil
+		registerDestructiblePart(child, record, folderKind, childWeight)
+		child.Parent = parent
+	end
+	if record then
+		if counts then
+			counts[record.model] = (counts[record.model] or 0) + #children - 1
+		end
+		checkStructureCollapse(record)
+	end
+	return true
+end
+
+local function heavySource(source: string): boolean
+	return source == "Explosive"
+		or source == "BreachCharge"
+		or source == "C4"
+		or source == "RPG"
+		or source == "Cannon"
+		or source == "TankCannon"
+		or source == "Artillery"
+		or source == "Mine"
+		or source == "C5"
+		or source == "RPG7"
+		or source == "MBTCannon"
+		or source == "Airstrike"
+end
+
 function DestructionService.RegisterFortificationPart(part: BasePart, maxHP: number)
 	local resolvedMaxHP = if maxHP > 0 then maxHP else DEFAULT_FORTIFICATION_HP
 	part:SetAttribute("MaxHP", resolvedMaxHP)
@@ -843,74 +889,108 @@ function DestructionService.RegisterFortificationPart(part: BasePart, maxHP: num
 	registerDestructiblePart(part, nil, FORTIFICATIONS_FOLDER_NAME)
 end
 
-function DestructionService.ApplyAuthoritativeDamage(
+local function applyDamage(
 	targetPart: BasePart,
 	damage: number,
 	toolType: string,
 	attacker: Player?,
 	impactPos: Vector3?
 ): boolean
-	if isShuttingDown or targetPart.Parent == nil or damage <= 0 then
+	if
+		isShuttingDown
+		or not targetPart.Parent
+		or not partToId[targetPart]
+		or damage <= 0
+		or damage ~= damage
+		or damage == math.huge
+		or not isPartDestructibleEligible(targetPart)
+	then
+		return false
+	end
+	if (toolType == "Sledgehammer" or toolType == "Ram") and isImmuneToRam(targetPart) then
+		return false
+	end
+	if toolType == "Ram" and isPartInsideBuilding(targetPart) then
+		return false
+	end
+	if isStructuralColumn(targetPart) and not heavySource(toolType) then
 		return false
 	end
 
-	if not isPartDestructibleEligible(targetPart) then
+	local hitPos = impactPos or targetPart.Position
+	if not isFiniteVector3(hitPos) then
 		return false
 	end
-
-	if toolType == "Sledgehammer" and isImmuneToRam(targetPart) then
-		return false
-	end
-
-	if toolType == "Ram" then
-		if isImmuneToRam(targetPart) or isPartInsideBuilding(targetPart) then
-			return false
-		end
-	end
-
-	local hitPos = if impactPos ~= nil then impactPos else targetPart.Position
-	local impactNormal = getImpactNormal(targetPart, hitPos)
-	targetPart = subdivideWallChunkIfNeeded(targetPart, hitPos)
-
-	local finalDamage = damage
-	if EXPLOSIVE_TOOLS[toolType] and attacker ~= nil and attacker:GetAttribute("PlayerClass") == "Engineer" then
-		finalDamage = math.ceil(damage * ENGINEER_EXPLOSIVE_MULTIPLIER)
-	end
-
-	local maxHP = getPartMaxHP(targetPart)
-	local currentHP = getPartHP(targetPart)
-	local newHP = math.max(0, currentHP - finalDamage)
-	local hpRatio = math.clamp(newHP / math.max(maxHP, 1), 0, 1)
-	local damageStage = if hpRatio > 0.75
-		then 0
-		elseif hpRatio > 0.50 then 1
-		elseif hpRatio > 0.25 then 2
-		elseif newHP > 0 then 3
-		else 4
-
-	targetPart:SetAttribute("HP", newHP)
-	targetPart:SetAttribute("DamageStage", damageStage)
-
 	local record = partToStructure[targetPart]
-	if record ~= nil and attacker ~= nil then
+	if record and (record.isCollapsing or record.hasCollapsed) then
+		return false
+	end
+	if record and attacker then
 		record.lastAttacker = attacker
 	end
-
+	local finalDamage = damage
+	if
+		heavySource(toolType)
+		and attacker
+		and (attacker:GetAttribute("SoldierClass") == "Engineer" or attacker:GetAttribute("PlayerClass") == "Engineer")
+	then
+		finalDamage = math.ceil(damage * ENGINEER_EXPLOSIVE_MULTIPLIER)
+	end
+	local maxHP = getPartMaxHP(targetPart)
+	local zoneKey: string? = nil
+	local zones = hammerZones[targetPart]
+	local currentHP = getPartHP(targetPart)
+	if toolType == "Sledgehammer" then
+		local p = targetPart.CFrame:PointToObjectSpace(hitPos) + targetPart.Size / 2
+		zoneKey = string.format("%d:%d:%d", math.floor(p.X / 4), math.floor(p.Y / 4), math.floor(p.Z / 4))
+		if not zones then
+			zones = {}
+			hammerZones[targetPart] = zones
+		end
+		local zone = zones[zoneKey]
+		currentHP = if zone then zone.HP else maxHP
+	end
+	local newHP = math.max(0, currentHP - finalDamage)
+	local ratio = newHP / math.max(maxHP, 1)
+	local stage = if ratio > 0.75
+		then 0
+		elseif ratio > 0.5 then 1
+		elseif ratio > 0.25 then 2
+		elseif newHP > 0 then 3
+		else 4
+	local normal = getImpactNormal(targetPart, hitPos)
 	local remote = destructionRemote
-
 	if newHP > 0 then
-		if remote ~= nil then
+		if zoneKey and zones then
+			local count = 0
+			local oldest: string? = nil
+			local oldestTime = math.huge
+			for key, zone in pairs(zones) do
+				count += 1
+				if zone.Updated < oldestTime then
+					oldest, oldestTime = key, zone.Updated
+				end
+			end
+			if count >= 64 and not zones[zoneKey] and oldest then
+				zones[oldest] = nil
+			end
+			zones[zoneKey] = { HP = newHP, Updated = os.clock() }
+			targetPart:SetAttribute("ZoneHP", newHP)
+		else
+			targetPart:SetAttribute("HP", newHP)
+		end
+		targetPart:SetAttribute("DamageStage", stage)
+		if remote then
 			remote:FireAllClients({
 				eventType = "ChunkDamaged",
 				Action = "Hit",
 				Part = targetPart,
 				ImpactPos = hitPos,
-				impactNormal = impactNormal,
+				impactNormal = normal,
 				position = hitPos,
 				size = targetPart.Size,
-				DamageStage = damageStage,
-				HPRatio = hpRatio,
-				Destroyed = false,
+				DamageStage = stage,
+				HPRatio = ratio,
 				color = targetPart.Color,
 				material = targetPart.Material,
 				toolType = toolType,
@@ -919,38 +999,121 @@ function DestructionService.ApplyAuthoritativeDamage(
 		return true
 	end
 
-	-- HP <= 0: quebra apenas a BasePart atingida (cria murder hole)
-	local savedPosition = targetPart.Position
-	local savedSize = targetPart.Size
-	local savedColor = targetPart.Color
-	local savedMaterial = targetPart.Material
+	if not isStructuralColumn(targetPart) and targetPart:GetAttribute("StructureType") ~= "Fortification" then
+		local volumes: { RemovedVolume } = {}
+		local radius = if toolType == "Sledgehammer"
+			then 2.2
+			elseif toolType == "Ram" then 3
+			else math.clamp(math.sqrt(finalDamage) * 0.4, 2.2, 12)
+		if carvePart(targetPart, hitPos, radius, volumes, MAX_CARVE_OUTPUT) then
+			emitRemoved(volumes, hitPos, radius)
+			return true
+		end
+		-- A full structure budget leaves the remaining solid intact.
+		return false
+	end
 
+	local volume: RemovedVolume = {
+		CFrame = targetPart.CFrame,
+		Size = targetPart.Size,
+		Color = targetPart.Color,
+		Material = targetPart.Material,
+		MaterialVariant = targetPart.MaterialVariant,
+	}
 	unregisterPart(targetPart)
 	targetPart:Destroy()
-
-	if remote ~= nil then
-		remote:FireAllClients({
-			eventType = "ChunkDestroyed",
-			Action = "Break",
-			Part = nil,
-			ImpactPos = hitPos,
-			impactNormal = impactNormal,
-			position = savedPosition,
-			size = savedSize,
-			DamageStage = 4,
-			HPRatio = 0,
-			Destroyed = true,
-			color = savedColor,
-			material = savedMaterial,
-			toolType = toolType,
-		})
-	end
-
-	if record ~= nil then
+	emitRemoved({ volume }, hitPos, math.max(volume.Size.Magnitude * 0.5, 2))
+	if record then
 		checkStructureCollapse(record)
 	end
-
 	return true
+end
+
+function DestructionService.ApplyExplosion(
+	origin: Vector3,
+	radius: number,
+	damage: number,
+	attacker: Player?,
+	sourceType: string?
+)
+	if
+		isShuttingDown
+		or not isFiniteVector3(origin)
+		or radius <= 0
+		or radius ~= radius
+		or radius == math.huge
+		or damage <= 0
+		or damage ~= damage
+		or damage == math.huge
+	then
+		return
+	end
+	local resolvedRadius = math.min(radius, 40)
+	local source = sourceType or "Explosive"
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local candidates: { { Part: BasePart, Distance: number } } = {}
+	for _, part in ipairs(Workspace:GetPartBoundsInRadius(origin, resolvedRadius, params)) do
+		if partToId[part] and isPartDestructibleEligible(part) then
+			local distance = getDistanceToPartSurface(part, origin)
+			if distance <= resolvedRadius then
+				table.insert(candidates, { Part = part, Distance = distance })
+			end
+		end
+	end
+	table.sort(candidates, function(a, b)
+		return a.Distance < b.Distance
+	end)
+	local volumes: { RemovedVolume } = {}
+	local counts: { [Model]: number } = {}
+	for index, candidate in ipairs(candidates) do
+		if index > 256 then
+			break
+		end
+		local part = candidate.Part
+		if not part.Parent then
+			continue
+		end
+		if isStructuralColumn(part) or part:GetAttribute("StructureType") == "Fortification" then
+			local record = partToStructure[part]
+			applyDamage(part, damage, source, attacker, origin)
+			if record and counts[record.model] and not part.Parent then
+				counts[record.model] -= 1
+			end
+		elseif #volumes < MAX_REMOVED_PER_EXPLOSION then
+			local record = partToStructure[part]
+			if record and attacker then
+				record.lastAttacker = attacker
+			end
+			carvePart(part, origin, resolvedRadius, volumes, MAX_REMOVED_PER_EXPLOSION - #volumes, counts)
+		end
+	end
+	emitRemoved(volumes, origin, resolvedRadius)
+end
+
+function DestructionService.ApplyAuthoritativeDamage(
+	targetPart: BasePart,
+	damage: number,
+	toolType: string,
+	attacker: Player?,
+	impactPos: Vector3?
+): boolean
+	-- Older server callers provide a source and impact but no blast radius.
+	-- Route named heavy sources through the same spatial carve as explicit explosions.
+	if toolType ~= "Explosive" and heavySource(toolType) and impactPos and partToId[targetPart] then
+		if not isFiniteVector3(impactPos) or damage <= 0 or damage ~= damage or damage == math.huge then
+			return false
+		end
+		DestructionService.ApplyExplosion(
+			impactPos,
+			math.clamp(math.sqrt(damage) * 0.4, 2.2, 12),
+			damage,
+			attacker,
+			toolType
+		)
+		return true
+	end
+	return applyDamage(targetPart, damage, toolType, attacker, impactPos)
 end
 
 local function handleClientDamageRequest(player: Player, rawPayload: unknown)
@@ -997,7 +1160,11 @@ local function handleClientDamageRequest(player: Player, rawPayload: unknown)
 
 		local distToPart = getDistanceToPartSurface(targetPart, rootPart.Position)
 		local distToImpact = (impactPos - rootPart.Position).Magnitude
-		if distToPart > SLEDGEHAMMER_MAX_PART_DISTANCE or distToImpact > SLEDGEHAMMER_MAX_IMPACT_DISTANCE then
+		if
+			distToPart > SLEDGEHAMMER_MAX_PART_DISTANCE
+			or distToImpact > SLEDGEHAMMER_MAX_IMPACT_DISTANCE
+			or getDistanceToPartSurface(targetPart, impactPos) > 1.5
+		then
 			return
 		end
 
@@ -1008,7 +1175,7 @@ local function handleClientDamageRequest(player: Player, rawPayload: unknown)
 		end
 
 		local maxHP = getPartMaxHP(targetPart)
-		damage = math.ceil(maxHP / Constants.SLEDGEHAMMER_HITS_TO_BREACH)
+		damage = math.ceil(maxHP / 3)
 	elseif toolType == "Ram" then
 		local lastUse = explosiveCooldowns[userId]
 		if lastUse ~= nil and (now - lastUse) < EXPLOSIVE_COOLDOWN_SECONDS then
@@ -1026,25 +1193,25 @@ local function handleClientDamageRequest(player: Player, rawPayload: unknown)
 		explosiveCooldowns[userId] = now
 		damage = TOOL_BASE_DAMAGE["Ram"]
 	elseif EXPLOSIVE_TOOLS[toolType] then
+		if isStructuralColumn(targetPart) then
+			return
+		end
 		local lastUse = explosiveCooldowns[userId]
-		if lastUse ~= nil and (now - lastUse) < EXPLOSIVE_COOLDOWN_SECONDS then
+		if lastUse and now - lastUse < EXPLOSIVE_COOLDOWN_SECONDS then
 			return
 		end
-
-		if (rootPart.Position - impactPos).Magnitude > EXPLOSIVE_MAX_DISTANCE then
+		if
+			(rootPart.Position - impactPos).Magnitude > EXPLOSIVE_MAX_DISTANCE
+			or getDistanceToPartSurface(targetPart, impactPos) > EXPLOSIVE_MAX_PART_OFFSET
+		then
 			return
 		end
-		if getDistanceToPartSurface(targetPart, impactPos) > EXPLOSIVE_MAX_PART_OFFSET then
-			return
-		end
-
 		explosiveCooldowns[userId] = now
-		damage = TOOL_BASE_DAMAGE[toolType] or TOOL_BASE_DAMAGE["Explosive"]
+		damage = TOOL_BASE_DAMAGE[toolType] or TOOL_BASE_DAMAGE.Explosive
 	else
 		return
 	end
-
-	DestructionService.ApplyAuthoritativeDamage(targetPart, damage, toolType, player, impactPos)
+	applyDamage(targetPart, damage, toolType, player, impactPos)
 end
 
 function DestructionService.Init()
@@ -1115,6 +1282,7 @@ function DestructionService.Shutdown()
 	table.clear(structuresByModel)
 	table.clear(watchedFolders)
 	table.clear(watchedModels)
+	table.clear(hammerZones)
 	table.clear(sledgehammerCooldowns)
 	table.clear(explosiveCooldowns)
 
