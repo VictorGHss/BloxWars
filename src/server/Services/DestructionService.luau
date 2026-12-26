@@ -451,8 +451,11 @@ local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePa
 	local memberId = allocateId(role)
 	local volume = extents.X * extents.Y * extents.Z
 	local isFoundation = role == "Foundation"
-	local intactCapacity = if role == "Pillar" then 260 elseif role == "Slab" then 420 else 9999
 	local selfWeight = if isFoundation then 0 else math.max(8, volume * 0.08)
+	local intactCapacity = if role == "Pillar"
+		then math.max(85, volume * 1.4)
+		elseif role == "Slab" then math.max(140, selfWeight * 3.0)
+		else 9999
 
 	local memberData: MemberData = {
 		BuildingId = building.BuildingId,
@@ -486,6 +489,7 @@ local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePa
 		Container = container,
 		ChunkParts = {},
 		Broken = false,
+		LastDamageTool = nil,
 	}
 
 	building.Members[memberId] = memberData
@@ -840,6 +844,7 @@ local function isRamToolBlocked(toolType: string?, immuneToRam: boolean): boolea
 end
 
 -- Vincula política de esmagamento estritamente à ilha (nunca a estado global do prédio).
+-- Ferramentas ausentes (nil) não contaminam o veredito como se fossem explosivos.
 local function shouldIslandCrush(
 	hasSubstantialSlab: boolean,
 	totalSolidCells: number,
@@ -852,7 +857,7 @@ local function shouldIslandCrush(
 		return false
 	end
 	for _, tool in ipairs(memberTools) do
-		if tool ~= "Sledgehammer" then
+		if tool ~= nil and tool ~= "Sledgehammer" then
 			return true
 		end
 	end
