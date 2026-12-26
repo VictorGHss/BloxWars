@@ -212,8 +212,11 @@ function MotorStep.Step(
 			table.insert(events, "RailExited")
 			local exitVel = tangent * (state.Rail.Speed * Tuning.RailExitRetain)
 			-- Chegada segura ao topo do prédio quando a tirolesa termina em subida
-			if tangent.Y > 0.1 then
-				exitVel = Vector3.new(exitVel.X, math.max(exitVel.Y, 12), exitVel.Z)
+			if tangent.Y > 0.05 then
+				local flat = Vector3.new(tangent.X, 0, tangent.Z)
+				local flatDir = if flat.Magnitude > 1e-4 then flat.Unit else state.LastYawForward
+				local horizSpeed = math.max(Vector3.new(exitVel.X, 0, exitVel.Z).Magnitude, 18)
+				exitVel = flatDir * horizSpeed + Vector3.new(0, math.max(exitVel.Y, 16), 0)
 			end
 			impulse = addImpulse(impulse, exitVel - sensors.Velocity)
 		end
