@@ -809,6 +809,12 @@ local function resolveCable(part: BasePart): Cable?
 	return nil
 end
 
+local function zipReject(player: Player, reason: string)
+	if workspace:GetAttribute("GadgetDiagnostics") == true then
+		warn("[Zipline]", player.UserId, reason)
+	end
+end
+
 local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector3, toPos: Vector3)
 	local cable = cables[part]
 	local _, hum, root = characterParts(player)
@@ -820,6 +826,7 @@ local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector
 		or player:GetAttribute("InVehicleControl") == true
 		or hum.SeatPart ~= nil
 	then
+		zipReject(player, "invalid rider or missing cable")
 		return
 	end
 	local sameTeam = player.Team ~= nil and cable.Owner.Team ~= nil and player.Team == cable.Owner.Team
@@ -829,6 +836,10 @@ local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector
 		and not Squad.SameSquad(player, cable.Owner)
 		and not sameTeam
 	then
+		zipReject(player, "rider not eligible")
+		return
+	end
+	if cable.Riders[player] then
 		return
 	end
 	local railId = tostring(part:GetAttribute("RailId"))
@@ -988,6 +999,7 @@ local function traverse(player: Player, part: BasePart)
 		or player:GetAttribute("InVehicleControl") == true
 		or hum.SeatPart ~= nil
 	then
+		zipReject(player, "invalid rider or missing cable")
 		return
 	end
 	local sameTeam = player.Team ~= nil and cable.Owner.Team ~= nil and player.Team == cable.Owner.Team
@@ -1001,6 +1013,7 @@ local function traverse(player: Player, part: BasePart)
 	end
 	local closest, destination = computeZiplineSpan(targetCable, root.Position)
 	if (root.Position - closest).Magnitude > 14 then
+		zipReject(player, "out of range")
 		return
 	end
 	traverseEndpoints(player, targetCable, closest, destination)
@@ -1725,6 +1738,9 @@ local function handle(player: Player, raw: { [string]: unknown })
 	local stamp = os.clock()
 	local requests = if action == "DroneHack" or action == "DroneEMP" then droneCommandTimes else requestTimes
 	if stamp - (requests[player] or -math.huge) < 0.06 then
+		if action == "TraverseZipline" then
+			zipReject(player, "rate limited")
+		end
 		return
 	end
 	requests[player] = stamp
@@ -1732,27 +1748,43 @@ local function handle(player: Player, raw: { [string]: unknown })
 		equip(player, state, raw)
 		return
 	elseif action == "TraverseZipline" then
-		local hit = hitAt(player, pos, 14)
-		if hit and hit.Instance:IsA("BasePart") and CollectionService:HasTag(hit.Instance, "Zipline") then
-			traverse(player, hit.Instance)
-		else
-			local _, _, root = characterParts(player)
-			if root then
-				local bestCable: BasePart? = nil
-				local bestDist = 14
-				for cablePart in pairs(cables) do
-					local closest = computeZiplineSpan(cablePart, root.Position)
-					local d = (root.Position - closest).Magnitude
-					if d < bestDist then
-						bestDist = d
-						bestCable = cablePart
-					end
-				end
-				if bestCable then
-					traverse(player, bestCable)
-				end
+		local char, _, root = characterParts(player)
+		if not char or not root then
+			zipReject(player, "missing character")
+			return
+		end
+		local selected: BasePart? = nil
+		local best = 2
+		for part in pairs(cables) do
+			if part.Parent == nil then
+				continue
+			end
+			local closest = computeZiplineSpan(part, pos)
+			local distance = (closest - pos).Magnitude
+			if distance < best then
+				best = distance
+				selected = part
 			end
 		end
+		if selected == nil then
+			zipReject(player, "no cable at requested point")
+			return
+		end
+		local closest = computeZiplineSpan(selected, root.Position)
+		local delta = closest - root.Position
+		if delta.Magnitude > 14 then
+			zipReject(player, "out of range")
+			return
+		end
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { char, selected }
+		params.RespectCanCollide = true
+		if delta.Magnitude > 0.1 and workspace:Raycast(root.Position, delta, params) then
+			zipReject(player, "blocked line of sight")
+			return
+		end
+		traverse(player, selected)
 		return
 	elseif action == "DroneMove" then
 		local drone = drones[player]
