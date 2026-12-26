@@ -1128,8 +1128,12 @@ local function stepSimulation(dt: number)
 	-- Aplica ControllerManager (único escritor de física)
 	local sliding = motorState.Mode == "Slide" or motorState.Mode == "LandingSlide"
 	local proning = motorState.Mode == "Prone"
+	local horizSpeedNow = Vector3.new(rootPart.AssemblyLinearVelocity.X, 0, rootPart.AssemblyLinearVelocity.Z).Magnitude
+	local preservingSlideAuth = motorState.Mode == "Ground"
+		and motorState.SimTime <= motorState.LandingSlideAuthUntil
+		and horizSpeedNow > Tuning.SprintSpeed
 	manager.ActiveController = if output.UseAirController then airCtrl else groundCtrl
-	groundCtrl.Friction = if sliding or proning then 0 else defaultGroundFriction
+	groundCtrl.Friction = if sliding or preservingSlideAuth then 0 else defaultGroundFriction
 	standingGroundOffset = humanoid.HipHeight + (rootPart.Size.Y * 0.5)
 	local postureDrop = if motorState.Posture == "Prone" then 0.9 elseif motorState.Posture == "Crouch" then 0.75 else 0
 	local targetOffset = math.max(rootPart.Size.Y * 0.5 + 0.35, standingGroundOffset - postureDrop)
@@ -1140,7 +1144,7 @@ local function stepSimulation(dt: number)
 	manager.FacingDirection = if output.FacingDirection.Magnitude > 1e-4
 		then output.FacingDirection.Unit
 		else motorState.LastYawForward
-	manager.BaseMoveSpeed = output.MoveSpeed
+	manager.BaseMoveSpeed = if preservingSlideAuth then math.max(output.MoveSpeed, horizSpeedNow) else output.MoveSpeed
 
 	if output.DisableControllerMoveForce then
 		groundCtrl.MoveSpeedFactor = 0
@@ -1176,17 +1180,26 @@ local function stepSimulation(dt: number)
 		local span = motorState.Rail.EndPos - motorState.Rail.StartPos
 		local railLen = math.max(motorState.Rail.Length, 1e-4)
 		local tangent = if span.Magnitude > 1e-4 then span.Unit else motorState.LastYawForward
+		local remaining = math.max(0, railLen - motorState.Rail.ArcS)
+		-- Nos últimos 6 studs de uma tirolesa em subida, eleva o offset de -2 para +2.5 para desembarcar acima da beirada
+		local endLiftAlpha = if tangent.Y > 0.05 then math.clamp(1 - remaining / 6, 0, 1) else 0
+		local verticalOffset = -2 + 4.5 * endLiftAlpha
 		local targetPos = motorState.Rail.StartPos
 			+ tangent * math.min(motorState.Rail.ArcS, railLen)
-			+ Vector3.new(0, -2, 0)
+			+ Vector3.new(0, verticalOffset, 0)
 		local posError = targetPos - rootPart.Position
 		local lateral = posError - tangent * posError:Dot(tangent)
 		local correction = lateral * 12
-		if correction.Magnitude > 12 then
-			correction = correction.Unit * 12
+		if correction.Magnitude > 14 then
+			correction = correction.Unit * 14
 		end
 		local desiredVel = tangent * motorState.Rail.Speed + correction
 		totalForce += (desiredVel - rootPart.AssemblyLinearVelocity) * mass * 16
+	elseif proning and sensors.Grounded and input.MoveWorldDir.Magnitude > 0.1 then
+		-- Força horizontal controlada para locomoção em Prone sem depender de atrito dos membros R15
+		local curHoriz = Vector3.new(rootPart.AssemblyLinearVelocity.X, 0, rootPart.AssemblyLinearVelocity.Z)
+		local desiredHoriz = input.MoveWorldDir.Unit * output.MoveSpeed
+		totalForce += (desiredHoriz - curHoriz) * mass * 12
 	elseif motorState.Mode == "Mantle" and motorState.Mantle.Active then
 		local alpha = math.clamp(motorState.Mantle.Elapsed / math.max(motorState.Mantle.Duration, 1e-4), 0, 1)
 		local targetPos = motorState.Mantle.StartPos:Lerp(motorState.Mantle.TopPos, alpha)
@@ -1641,6 +1654,16 @@ function MovementController.Start()
 			divePressedQueued = true
 		elseif key == Enum.KeyCode.Z then
 			wingsuitToggleQueued = true
+			if localPlayer:GetAttribute("DebugZipHook") == true and activeRoot ~= nil and motorState.Mode == "Air" then
+				print(
+					string.format(
+						"[Wingsuit:Check] fallTime=%.2f/%.2f velY=%.1f",
+						motorState.FallTime,
+						Tuning.WingsuitMinFallTime,
+						activeRoot.AssemblyLinearVelocity.Y
+					)
+				)
+			end
 		elseif key == Enum.KeyCode.Y then
 			local character = activeCharacter
 			local camera = workspace.CurrentCamera
