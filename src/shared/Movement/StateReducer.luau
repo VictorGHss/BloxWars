@@ -364,6 +364,10 @@ function StateReducer.Reduce(
 					flatUnit(state.Hook.AnchorPosition - sensors.Position, state.LastYawForward)
 				state.Posture = "Stand"
 				setMode(state, "Grapple")
+				-- Descola do chão ao engatar âncora elevada para iniciar o balanço Pathfinder sem atrito de solo
+				if sensors.Grounded and state.Hook.AnchorPosition.Y > sensors.Position.Y + 1 then
+					return events, Vector3.new(0, math.max(0, 14 - sensors.Velocity.Y), 0)
+				end
 			end
 		end
 		return events, nil
@@ -411,10 +415,16 @@ function StateReducer.Reduce(
 			or state.Hook.Elapsed >= Tuning.HookMaxDuration
 			or distToAnchor <= Tuning.HookMinLength
 		then
+			local jumpBoost: Vector3? = nil
 			if input.JumpPressed then
 				state.JumpBufferUntil = 0
+				-- Grapple Jump (Pathfinder): impulso vertical preservando momentum horizontal para LandingSlide
+				if sensors.Velocity.Y < 20 then
+					jumpBoost = Vector3.new(0, 20 - sensors.Velocity.Y, 0)
+				end
 			end
-			StateReducer.ReleaseHook(state, sensors.Grounded, events)
+			StateReducer.ReleaseHook(state, if jumpBoost ~= nil then false else sensors.Grounded, events)
+			return events, jumpBoost
 		end
 		return events, nil
 	end

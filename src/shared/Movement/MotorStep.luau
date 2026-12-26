@@ -97,7 +97,7 @@ function MotorStep.Step(
 	local gravityScale = 1
 
 	local mode = state.Mode
-	if mode == "Ground" then
+	if mode == "Ground" or (mode == "HookPending" and sensors.Grounded) then
 		moveSpeed = computeGroundSpeed(state, input)
 		targetHorizVel = input.MoveWorldDir * moveSpeed
 		movingDir = input.MoveWorldDir
