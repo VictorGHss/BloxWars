@@ -25,6 +25,9 @@ local SLEDGEHAMMER_MAX_DISTANCE = 8
 local SHOVEL_MAX_DISTANCE = 12
 local FORTIFICATION_MAX_DISTANCE = 12
 local RAYCAST_LENGTH = 60
+local HAMMER_IMPACT_TIME = 0.22
+local SHOVEL_IMPACT_TIME = 0.30
+local SWING_DURATION = 0.46
 
 local VALID_COLOR = Color3.fromRGB(46, 204, 113)
 local INVALID_COLOR = Color3.fromRGB(231, 76, 60)
@@ -59,10 +62,10 @@ local previewPart: Part? = nil
 local previewConnection: RBXScriptConnection? = nil
 local viewmodelModel: Model? = nil
 local viewmodelParts: { ViewmodelPartEntry } = {}
-local viewmodelConnection: RBXScriptConnection? = nil
+local viewmodelTrove: TroveLike? = nil
 local viewmodelTool: ToolMode = "None"
 local swingStartTime = -10
-local swingDuration = 0.44
+local pendingImpact: (() -> ())? = nil
 local hudGui: ScreenGui? = nil
 local hudLabel: TextLabel? = nil
 local statusLabel: TextLabel? = nil
@@ -389,14 +392,13 @@ local function ensurePreview()
 end
 
 local function destroyViewmodel()
-	if viewmodelConnection ~= nil then
-		viewmodelConnection:Disconnect()
-		viewmodelConnection = nil
+	pendingImpact = nil
+	swingStartTime = -10
+	if viewmodelTrove ~= nil then
+		viewmodelTrove:Destroy()
+		viewmodelTrove = nil
 	end
-	if viewmodelModel ~= nil then
-		viewmodelModel:Destroy()
-		viewmodelModel = nil
-	end
+	viewmodelModel = nil
 	table.clear(viewmodelParts)
 	viewmodelTool = "None"
 end
@@ -407,11 +409,13 @@ local function addViewmodelPart(
 	size: Vector3,
 	color: Color3,
 	material: Enum.Material,
-	offset: CFrame
+	offset: CFrame,
+	shape: Enum.PartType?
 )
 	local part = Instance.new("Part")
 	part.Name = name
 	part.Size = size
+	part.Shape = shape or Enum.PartType.Block
 	part.Color = color
 	part.Material = material
 	part.Anchored = true
@@ -426,8 +430,67 @@ local function addViewmodelPart(
 	})
 end
 
+local function addTacticalArm(model: Model, grip: CFrame)
+	local fabric = Color3.fromRGB(60, 66, 52)
+	local rubber = Color3.fromRGB(28, 31, 29)
+	local wrist = grip.Position + Vector3.new(0.16, -0.11, 0.12)
+	local elbow = Vector3.new(0.61, -1.02, 0.72)
+	local armFrame = CFrame.lookAt((wrist + elbow) / 2, wrist) * CFrame.Angles(0, math.pi / 2, 0)
+
+	addViewmodelPart(
+		model,
+		"Sleeve",
+		Vector3.new((elbow - wrist).Magnitude, 0.33, 0.35),
+		fabric,
+		Enum.Material.Fabric,
+		armFrame,
+		Enum.PartType.Cylinder
+	)
+	addViewmodelPart(
+		model,
+		"Cuff",
+		Vector3.new(0.12, 0.34, 0.35),
+		rubber,
+		Enum.Material.Fabric,
+		armFrame.Rotation + wrist,
+		Enum.PartType.Cylinder
+	)
+	addViewmodelPart(
+		model,
+		"GlovePalm",
+		Vector3.new(0.27, 0.34, 0.24),
+		rubber,
+		Enum.Material.Fabric,
+		grip * CFrame.new(0.13, 0, 0.08)
+	)
+	addViewmodelPart(
+		model,
+		"KnuckleGuard",
+		Vector3.new(0.24, 0.27, 0.09),
+		fabric,
+		Enum.Material.Rubber,
+		grip * CFrame.new(0.13, 0, -0.055)
+	)
+	addViewmodelPart(
+		model,
+		"CurledFingers",
+		Vector3.new(0.13, 0.27, 0.18),
+		rubber,
+		Enum.Material.Fabric,
+		grip * CFrame.new(-0.11, -0.025, 0.04)
+	)
+	addViewmodelPart(
+		model,
+		"Thumb",
+		Vector3.new(0.16, 0.12, 0.20),
+		rubber,
+		Enum.Material.Fabric,
+		grip * CFrame.new(-0.02, 0.15, 0.06) * CFrame.Angles(0, 0, math.rad(-28))
+	)
+end
+
 local function computeSwingOffset(mode: ToolMode, elapsed: number): CFrame
-	if elapsed < 0 or elapsed > swingDuration then
+	if elapsed < 0 or elapsed > SWING_DURATION then
 		return CFrame.new()
 	end
 
@@ -435,12 +498,12 @@ local function computeSwingOffset(mode: ToolMode, elapsed: number): CFrame
 		if elapsed <= 0.11 then
 			local t = elapsed / 0.11
 			return CFrame.new(0.05 * t, 0.18 * t, 0.15 * t) * CFrame.Angles(math.rad(38 * t), 0, math.rad(-10 * t))
-		elseif elapsed <= 0.22 then
-			local t = (elapsed - 0.11) / 0.11
+		elseif elapsed <= HAMMER_IMPACT_TIME then
+			local t = (elapsed - 0.11) / (HAMMER_IMPACT_TIME - 0.11)
 			return CFrame.new(0.05 - 0.14 * t, 0.18 - 0.42 * t, 0.15 - 0.48 * t)
 				* CFrame.Angles(math.rad(38 - 102 * t), 0, math.rad(-10 + 18 * t))
 		else
-			local t = (elapsed - 0.22) / 0.22
+			local t = (elapsed - HAMMER_IMPACT_TIME) / (SWING_DURATION - HAMMER_IMPACT_TIME)
 			local inv = 1 - t
 			return CFrame.new(-0.09 * inv, -0.24 * inv, -0.33 * inv)
 				* CFrame.Angles(math.rad(-64 * inv), 0, math.rad(8 * inv))
@@ -449,12 +512,12 @@ local function computeSwingOffset(mode: ToolMode, elapsed: number): CFrame
 		if elapsed <= 0.16 then
 			local t = elapsed / 0.16
 			return CFrame.new(-0.06 * t, -0.18 * t, -0.36 * t) * CFrame.Angles(math.rad(-32 * t), 0, 0)
-		elseif elapsed <= 0.30 then
-			local t = (elapsed - 0.16) / 0.14
+		elseif elapsed <= SHOVEL_IMPACT_TIME then
+			local t = (elapsed - 0.16) / (SHOVEL_IMPACT_TIME - 0.16)
 			return CFrame.new(-0.06 + 0.12 * t, -0.18 + 0.30 * t, -0.36 + 0.24 * t)
 				* CFrame.Angles(math.rad(-32 + 56 * t), math.rad(-12 * t), 0)
 		else
-			local t = (elapsed - 0.30) / 0.16
+			local t = (elapsed - SHOVEL_IMPACT_TIME) / (SWING_DURATION - SHOVEL_IMPACT_TIME)
 			local inv = 1 - t
 			return CFrame.new(0.06 * inv, 0.12 * inv, -0.12 * inv)
 				* CFrame.Angles(math.rad(24 * inv), math.rad(-12 * inv), 0)
@@ -485,6 +548,13 @@ local function updateViewmodelPose()
 	for _, entry in ipairs(viewmodelParts) do
 		entry.part.CFrame = rootCFrame * entry.offset
 	end
+
+	local impact = pendingImpact
+	local impactTime = if viewmodelTool == "Shovel" then SHOVEL_IMPACT_TIME else HAMMER_IMPACT_TIME
+	if impact ~= nil and now - swingStartTime >= impactTime then
+		pendingImpact = nil
+		impact()
+	end
 end
 
 local function buildViewmodelForTool(mode: ToolMode)
@@ -495,13 +565,16 @@ local function buildViewmodelForTool(mode: ToolMode)
 		return
 	end
 
-	local model = Instance.new("Model")
+	local trove = resolveTroveConstructor()()
+	viewmodelTrove = trove
+	local model = trove:Add(Instance.new("Model"))
 	model.Name = "WorldToolViewmodel"
 	model.Parent = camera
 	viewmodelModel = model
 	viewmodelTool = mode
 
 	if mode == "Sledgehammer" then
+		addTacticalArm(model, CFrame.new(0.08, -0.45, 0.18) * CFrame.Angles(math.rad(-14), 0, math.rad(10)))
 		addViewmodelPart(
 			model,
 			"Handle",
@@ -535,6 +608,8 @@ local function buildViewmodelForTool(mode: ToolMode)
 			CFrame.new(-0.19, 1.32, -0.28) * CFrame.Angles(math.rad(-14), 0, math.rad(10))
 		)
 	elseif mode == "Shovel" then
+		local shaft = CFrame.new(0, 0.2, 0) * CFrame.Angles(math.rad(-22), 0, math.rad(8))
+		addTacticalArm(model, shaft * CFrame.new(0, -0.69, 0))
 		addViewmodelPart(
 			model,
 			"WoodShaft",
@@ -578,17 +653,8 @@ local function buildViewmodelForTool(mode: ToolMode)
 		)
 	end
 
-	viewmodelConnection = RunService.RenderStepped:Connect(updateViewmodelPose)
+	trove:Add(RunService.RenderStepped:Connect(updateViewmodelPose))
 	updateViewmodelPose()
-end
-
-local function triggerToolSwing(mode: ToolMode)
-	swingStartTime = os.clock()
-	if mode == "Shovel" then
-		swingDuration = 0.46
-	else
-		swingDuration = 0.44
-	end
 end
 
 local function setToolMode(mode: ToolMode)
@@ -639,15 +705,13 @@ local function rotatePreview()
 	updateHUDText()
 end
 
-local function handlePrimaryAction()
+local function performPrimaryAction()
 	local character, rootPart = getCharacterAndRoot()
 	if character == nil or rootPart == nil then
 		return
 	end
 
 	if currentTool == "Sledgehammer" then
-		triggerToolSwing("Sledgehammer")
-
 		local result = castFromCamera({ character })
 		if result == nil or not result.Instance:IsA("BasePart") then
 			return
@@ -672,8 +736,6 @@ local function handlePrimaryAction()
 			impactPos = result.Position,
 		})
 	elseif currentTool == "Shovel" then
-		triggerToolSwing("Shovel")
-
 		local result = castFromCamera({ character })
 		if result == nil or result.Instance ~= Workspace.Terrain then
 			return
@@ -699,6 +761,27 @@ local function handlePrimaryAction()
 			pieceType = getCurrentPieceType(),
 			cframe = previewCFrame,
 		})
+	end
+end
+
+local function handlePrimaryAction()
+	if currentTool == "Sledgehammer" or currentTool == "Shovel" then
+		local now = os.clock()
+		if viewmodelTool ~= currentTool or now - swingStartTime < SWING_DURATION then
+			return
+		end
+		local character = getCharacterAndRoot()
+		if character == nil then
+			return
+		end
+		swingStartTime = now
+		pendingImpact = function()
+			if getCharacterAndRoot() == character then
+				performPrimaryAction()
+			end
+		end
+	else
+		performPrimaryAction()
 	end
 end
 
