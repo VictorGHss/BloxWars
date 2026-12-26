@@ -605,6 +605,7 @@ function Controller.Start()
 		then
 			local railId = if type(data.railId) == "string" then data.railId else ""
 			MovementController.OnZiplineCommit(data.startPos :: Vector3, data.endPos :: Vector3, railId)
+			showFeedback("Tirolesa engatada")
 		end
 	end)
 	trove:Connect(Remotes.GetRemoteEvent("Squad_SpotOrOrder").OnClientEvent, function(raw: unknown)
@@ -677,6 +678,25 @@ function Controller.Start()
 		if cursorUnlocked() or player:GetAttribute("InVehicleControl") == true then
 			return
 		end
+		if key == Enum.KeyCode.E then
+			local camera = workspace.CurrentCamera
+			if camera then
+				local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+				local ignore: { Instance } = {}
+				if player.Character then
+					table.insert(ignore, player.Character)
+				end
+				if preview then
+					table.insert(ignore, preview)
+				end
+				local hit = workspace:Raycast(ray.Origin, ray.Direction * 14, RaycastUtil.CreateParams(ignore))
+				-- Pins already have an E proximity prompt.
+				if hit and hit.Instance.Name == "Zipline" and CollectionService:HasTag(hit.Instance, "Zipline") then
+					ew("TraverseZipline", hit.Position)
+				end
+			end
+			return
+		end
 		local slot = slotForKey(key)
 		if slot then
 			if key == Enum.KeyCode.Q and player:GetAttribute("ActiveToolSlot") == "Fortification" then
@@ -710,7 +730,7 @@ function Controller.Start()
 					end
 				end
 			elseif gadgetId == "BidirectionalZipline" then
-				local aimedZipline = false
+				local aimedZipline: Vector3? = nil
 				local camera = workspace.CurrentCamera
 				if camera then
 					local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
@@ -723,12 +743,11 @@ function Controller.Start()
 					end
 					local hit = workspace:Raycast(ray.Origin, ray.Direction * 14, RaycastUtil.CreateParams(ignore))
 					if hit and CollectionService:HasTag(hit.Instance, "Zipline") then
-						aimedZipline = true
+						aimedZipline = hit.Position
 					end
 				end
 				if aimedZipline then
-					ew("TraverseZipline", cameraAim())
-					showFeedback("Tirolesa engatada")
+					ew("TraverseZipline", aimedZipline)
 				else
 					heldSlot = slot
 				end
