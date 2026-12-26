@@ -44,12 +44,18 @@ export type MovementStateSyncPayload = {
 	stateEnum: string,
 	staminaRatio: number,
 	lookPitch: number,
+	posture: string?,
+	position: Vector3?,
+	userId: number?,
 }
 
 export type DestructionDamagePayload = {
 	targetPartId: string,
 	toolType: string,
 	impactPos: Vector3,
+	origin: Vector3?,
+	direction: Vector3?,
+	stableId: string?,
 }
 
 export type TerrainDigRequestPayload = {
@@ -66,16 +72,159 @@ export type LoadoutPlusSwapPayload = {
 	attachmentId: string,
 }
 
-export type EWActionPayload = {
+export type EWActionZipHookIntentPayload = {
+	actionType: "ZipHookIntent",
+	position: Vector3,
+	targetId: string,
+	actionSeq: number,
+	spawnEpoch: number?,
+	origin: Vector3?,
+	direction: Vector3?,
+}
+
+export type EWActionZipHookReleasePayload = {
+	actionType: "ZipHookRelease",
+	position: Vector3,
+	targetId: string,
+	reason: string?,
+}
+
+export type EWActionTraverseZiplinePayload = {
+	actionType: "TraverseZipline",
+	position: Vector3,
+	targetId: string,
+	railId: string?,
+}
+
+export type EWActionGenericPayload = {
 	actionType: string,
 	targetId: string,
 	position: Vector3,
+	actionSeq: number?,
+	spawnEpoch: number?,
+	direction: Vector3?,
+	railId: string?,
+	pullId: string?,
 }
 
-export type VehicleInteractPayload = {
+export type EWActionPayload =
+	EWActionZipHookIntentPayload
+	| EWActionZipHookReleasePayload
+	| EWActionTraverseZiplinePayload
+	| EWActionGenericPayload
+
+export type EWZipHookCommitEvent = {
+	kind: "ZipHookCommit",
+	mode: string,
+	actionSeq: number,
+	anchorPos: Vector3,
+	anchorPart: BasePart?,
+	anchorLocalPoint: Vector3?,
+	targetUserId: number?,
+	pullId: string?,
+	railId: string?,
+	startPos: Vector3?,
+	endPos: Vector3?,
+	duration: number?,
+	closingSpeed: number?,
+	targetShare: number?,
+	casterShare: number?,
+	stopDistance: number?,
+}
+
+export type EWZipHookRejectEvent = {
+	kind: "ZipHookReject",
+	actionSeq: number?,
+	reason: string?,
+	cooldownRemaining: number?,
+}
+
+export type EWZipHookReleaseEvent = {
+	kind: "ZipHookRelease",
+	actionSeq: number?,
+	reason: string?,
+	pullId: string?,
+}
+
+export type EWEnemyPullAppliedEvent = {
+	kind: "EnemyPullApplied",
+	pullId: string,
+	casterUserId: number?,
+	targetUserId: number?,
+	anchorPos: Vector3?,
+	closingSpeed: number?,
+	targetShare: number?,
+	stopDistance: number?,
+	duration: number?,
+}
+
+export type EWZiplineCommitEvent = {
+	kind: "ZiplineCommit",
+	railId: string,
+	startPos: Vector3,
+	endPos: Vector3,
+	duration: number?,
+}
+
+export type EWDroneViewEvent = {
+	kind: "DroneView",
+	dronePosition: Vector3?,
+	duration: number?,
+	targetId: string?,
+}
+
+export type EWDroneOffEvent = {
+	kind: "DroneOff",
+	reason: string?,
+}
+
+export type EWGadgetFeedbackEvent = {
+	kind: "GadgetFeedback",
+	actionType: string?,
+	success: boolean?,
+	message: string?,
+	cooldownRemaining: number?,
+}
+
+export type EWActionClientEvent =
+	EWZipHookCommitEvent
+	| EWZipHookRejectEvent
+	| EWZipHookReleaseEvent
+	| EWEnemyPullAppliedEvent
+	| EWZiplineCommitEvent
+	| EWDroneViewEvent
+	| EWDroneOffEvent
+	| EWGadgetFeedbackEvent
+
+export type VehicleFireWeaponPayload = {
 	vehicleId: string,
 	seatName: string,
-	action: string,
+	action: "FireWeapon",
+	direction: Vector3?,
+	targetPos: Vector3?,
+	turretYaw: number?,
+	barrelPitch: number?,
+}
+
+export type VehicleStandardActionPayload = {
+	vehicleId: string,
+	seatName: string,
+	action: "Enter" | "Exit" | "SwitchSeat" | "DeployCountermeasure" | string,
+	direction: Vector3?,
+	targetPos: Vector3?,
+	turretYaw: number?,
+	barrelPitch: number?,
+}
+
+export type VehicleInteractPayload = VehicleFireWeaponPayload | VehicleStandardActionPayload
+
+export type VehicleBoardTransitionPayload = {
+	kind: "BoardTransition",
+	token: number,
+	state: "OnFoot" | "Boarding" | "Mounted" | "Exiting",
+	vehicleId: string,
+	seatName: string,
+	duration: number,
 }
 
 export type SquadSpotOrOrderPayload = {
