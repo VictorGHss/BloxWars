@@ -2,12 +2,12 @@
 
 local function deepFreeze<T>(target: T): T
 	if type(target) == "table" and not table.isfrozen(target) then
-		for _, value in pairs(target :: { [any]: any }) do
+		for _, value in pairs(target :: { [unknown]: unknown }) do
 			if type(value) == "table" then
 				deepFreeze(value)
 			end
 		end
-		table.freeze(target :: any)
+		table.freeze((target :: unknown) :: { [unknown]: unknown })
 	end
 	return target
 end
@@ -43,6 +43,12 @@ local Constants = {
 	} :: { [Enum.Material]: boolean },
 
 	-- Stamina & Mobilidade (TEC-05)
+	WALK_SPEED = 18,
+	SPRINT_SPEED = 27,
+	TAC_SPRINT_SPEED = 31,
+	SLIDE_BURST_SPEED = 42,
+	DIVE_HORIZONTAL_SPEED = 36,
+	DIVE_VERTICAL_IMPULSE = 18,
 	STAMINA_MIN = 0,
 	STAMINA_MAX = 100,
 	SPRINT_STAMINA_DRAIN = 0,
