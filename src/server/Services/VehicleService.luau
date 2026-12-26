@@ -1187,9 +1187,6 @@ local function stepVehicles(dt: number)
 				result
 			)
 		end
-		if record.Config.CanRamDestructibleHouses and nowLocal - record.RamMotionAt > 1.2 then
-			ramDiagnostic("no recent qualifying forward displacement", nil, nil, nil)
-		end
 		if
 			record.Config.CanRamDestructibleHouses
 			and destruction ~= nil
@@ -1215,7 +1212,7 @@ local function stepVehicles(dt: number)
 			params.FilterType = Enum.RaycastFilterType.Exclude
 			params.FilterDescendantsInstances = { record.Model }
 			params.RespectCanCollide = true
-			if #candidates == 0 then
+			if #candidates == 0 and chassis.AssemblyLinearVelocity.Magnitude >= RAM_MIN_SPEED_STUDS then
 				ramDiagnostic("no frontal overlap", nil, nil, nil)
 			end
 			for _, part in ipairs(candidates) do
