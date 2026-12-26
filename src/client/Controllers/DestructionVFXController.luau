@@ -3,6 +3,7 @@
 local Debris = game:GetService("Debris")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
@@ -505,10 +506,29 @@ local function createImpactEffects(
 	return anchor, scale, normal
 end
 
-local function getVisibleImpactPosition(payload: { [string]: unknown }): Vector3?
+local function getImpactPosition(payload: { [string]: unknown }): Vector3?
 	local position = extractVector3(payload, "ImpactPos")
 		or extractVector3(payload, "impactPos")
 		or extractVector3(payload, "position")
+		or extractVector3(payload, "center")
+	if position ~= nil then
+		return position
+	end
+	local boxes = payload.RemovedBoxes
+	if type(boxes) == "table" then
+		local first = (boxes :: { unknown })[1]
+		if type(first) == "table" then
+			local frame = (first :: { [string]: unknown }).CFrame
+			if typeof(frame) == "CFrame" then
+				return (frame :: CFrame).Position
+			end
+		end
+	end
+	return nil
+end
+
+local function getVisibleImpactPosition(payload: { [string]: unknown }): Vector3?
+	local position = getImpactPosition(payload)
 	local camera = Workspace.CurrentCamera
 	if position == nil or camera == nil or (camera.CFrame.Position - position).Magnitude > MAX_SHAKE_DISTANCE then
 		return nil
@@ -538,43 +558,199 @@ local function handleChunkDamaged(payload: { [string]: unknown })
 	startCameraShake(position, 0.14, 0.15 * scale)
 end
 
+type Fragment = {
+	Part: Part,
+	Generation: number,
+	Lease: number,
+	Expires: number,
+	TTL: number,
+}
+
+local fragments: { Fragment } = {}
+
+local function releaseFragment(fragment: Fragment, generation: number)
+	if fragment.Lease ~= generation or generation == 0 then
+		return
+	end
+	fragment.Lease = 0
+	local part = fragment.Part
+	part.CanCollide = false
+	part.CanTouch = false
+	part.CanQuery = false
+	part.AssemblyLinearVelocity = Vector3.zero
+	part.AssemblyAngularVelocity = Vector3.zero
+	part.Anchored = true
+	part.Transparency = 1
+	part:SetAttribute("FragmentGeneration", nil)
+	part:SetAttribute("FragmentExpires", nil)
+end
+
+local function acquireFragment(): Fragment?
+	local folder = effectsFolder
+	if folder == nil then
+		return nil
+	end
+	local limit = if UserInputService.TouchEnabled then 24 else 64
+	local now = os.clock()
+	local oldest: Fragment? = nil
+	for _, fragment in ipairs(fragments) do
+		if fragment.Lease == 0 or fragment.Expires <= now then
+			if fragment.Lease ~= 0 then
+				releaseFragment(fragment, fragment.Lease)
+			end
+			return fragment
+		end
+		if oldest == nil or fragment.Expires < oldest.Expires then
+			oldest = fragment
+		end
+	end
+	if #fragments >= limit then
+		if oldest ~= nil then
+			releaseFragment(oldest, oldest.Lease)
+		end
+		return oldest
+	end
+	local part = Instance.new("Part")
+	part.Name = "VoxelFragment"
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanTouch = false
+	part.CanQuery = false
+	part.CastShadow = false
+	part.Massless = true
+	part.Transparency = 1
+	part.Parent = folder
+	local fragment: Fragment = { Part = part, Generation = 0, Lease = 0, Expires = 0, TTL = 0 }
+	table.insert(fragments, fragment)
+	return fragment
+end
+
+local function emitFragment(
+	frame: CFrame,
+	size: Vector3,
+	color: Color3,
+	material: Enum.Material,
+	variant: string,
+	center: Vector3
+)
+	local fragment = acquireFragment()
+	if fragment == nil then
+		return
+	end
+	fragment.Generation += 1
+	fragment.Lease = fragment.Generation
+	fragment.TTL = if UserInputService.TouchEnabled then 0.6 else 1
+	fragment.Expires = os.clock() + fragment.TTL
+	local part = fragment.Part
+	part.Size = size
+	part.CFrame = frame
+	part.Color = color
+	part.Material = material
+	part.MaterialVariant = variant
+	part.Transparency = 0
+	part:SetAttribute("FragmentGeneration", fragment.Lease)
+	part:SetAttribute("FragmentExpires", fragment.Expires)
+	part.Anchored = false
+	local direction = frame.Position - center
+	if direction.Magnitude < 0.1 then
+		direction = Vector3.new(rng:NextNumber(-1, 1), 1, rng:NextNumber(-1, 1))
+	end
+	part.AssemblyLinearVelocity = direction.Unit * rng:NextNumber(10, 22) + Vector3.new(0, rng:NextNumber(3, 8), 0)
+	part.AssemblyAngularVelocity =
+		Vector3.new(rng:NextNumber(-12, 12), rng:NextNumber(-12, 12), rng:NextNumber(-12, 12))
+end
+
+local function stepFragmentPool()
+	local now = os.clock()
+	for _, fragment in ipairs(fragments) do
+		local generation = fragment.Lease
+		if generation == 0 then
+			continue
+		end
+		local remaining = fragment.Expires - now
+		if remaining <= 0 then
+			releaseFragment(fragment, generation)
+		else
+			fragment.Part.Transparency = 1 - math.clamp(remaining / (fragment.TTL * 0.25), 0, 1)
+		end
+	end
+end
+
+local function emitRemovedBoxes(payload: { [string]: unknown })
+	local boxes = payload.RemovedBoxes
+	if type(boxes) ~= "table" then
+		return
+	end
+	local entries = boxes :: { unknown }
+	local center = getImpactPosition(payload)
+	local camera = Workspace.CurrentCamera
+	if center == nil or camera == nil or (camera.CFrame.Position - center).Magnitude > MAX_SHAKE_DISTANCE then
+		return
+	end
+	local limit = if UserInputService.TouchEnabled then 4 else 10
+	local count = if #entries > 0 then limit else 0
+	for index = 1, count do
+		local raw = entries[math.min(#entries, math.floor((index - 0.5) * #entries / count) + 1)]
+		if type(raw) ~= "table" then
+			continue
+		end
+		local box = raw :: { [string]: unknown }
+		local frame, size = box.CFrame, box.Size
+		if typeof(frame) ~= "CFrame" or typeof(size) ~= "Vector3" then
+			continue
+		end
+		local dimensions = size :: Vector3
+		if dimensions.X <= 0 or dimensions.Y <= 0 or dimensions.Z <= 0 then
+			continue
+		end
+		local offset = Vector3.new(rng:NextNumber(-0.4, 0.4), rng:NextNumber(-0.4, 0.4), rng:NextNumber(-0.4, 0.4))
+			* dimensions
+		local fragmentSize = Vector3.new(
+			math.clamp(dimensions.X * 0.45, 0.15, 1.2),
+			math.clamp(dimensions.Y * 0.45, 0.15, 1.2),
+			math.clamp(dimensions.Z * 0.45, 0.15, 1.2)
+		)
+		emitFragment(
+			(frame :: CFrame) * CFrame.new(offset),
+			fragmentSize,
+			extractColor(box, "Color", Color3.fromRGB(145, 138, 128)),
+			extractMaterial(box, "Material", Enum.Material.Concrete),
+			extractString(box, "MaterialVariant") or "",
+			center
+		)
+	end
+end
+
 local function handleChunkDestroyed(payload: { [string]: unknown })
 	local position = getVisibleImpactPosition(payload)
 	if position == nil then
 		return
 	end
-
 	local color = extractColor(payload, "color", Color3.fromRGB(145, 138, 128))
 	local material = extractMaterial(payload, "material", Enum.Material.Concrete)
 	local size = extractVector3(payload, "size") or Vector3.new(4, 4, 4)
 	local anchor, scale, normal = createImpactEffects(payload, position, size, color, true)
 	attachSound(anchor, "ChunkRupture", 0.75, rng:NextNumber(0.85, 1.05))
 	startCameraShake(position, 0.18, 0.26 * scale)
-
-	for _ = 1, math.clamp(math.ceil(5 * scale), 2, 6) do
-		local fragment = Instance.new("Part")
-		fragment.Name = "DestructionDebris"
-		fragment.Size = Vector3.new(rng:NextNumber(0.35, 0.8), rng:NextNumber(0.35, 0.8), rng:NextNumber(0.35, 0.8))
-			* scale
-		fragment.Color = color
-		fragment.Material = material
-		fragment.CanCollide = false
-		fragment.CanQuery = false
-		fragment.CanTouch = false
-		fragment.CastShadow = false
-		fragment.CFrame = CFrame.new(anchor.Position + normal * 0.12)
+	if type(payload.RemovedBoxes) == "table" then
+		emitRemovedBoxes(payload)
+		return
+	end
+	local count = if UserInputService.TouchEnabled then 4 else math.clamp(math.ceil(5 * scale), 4, 10)
+	for _ = 1, count do
+		local fragmentSize = Vector3.new(
+			rng:NextNumber(0.35, 0.8),
+			rng:NextNumber(0.35, 0.8),
+			rng:NextNumber(0.35, 0.8)
+		) * scale
+		local frame = CFrame.new(position + normal * 0.12)
 			* CFrame.Angles(rng:NextNumber(0, math.pi), rng:NextNumber(0, math.pi), rng:NextNumber(0, math.pi))
-		fragment.Parent = effectsFolder
-		fragment.AssemblyLinearVelocity = normal * rng:NextNumber(10, 18)
-			+ Vector3.new(rng:NextNumber(-5, 5), rng:NextNumber(2, 8), rng:NextNumber(-5, 5))
-		fragment.AssemblyAngularVelocity =
-			Vector3.new(rng:NextNumber(-14, 14), rng:NextNumber(-14, 14), rng:NextNumber(-14, 14))
-		Debris:AddItem(fragment, 0.28 + 0.45 * scale)
+		emitFragment(frame, fragmentSize, color, material, "", position - normal)
 	end
 end
 
 local function handleStructureCollapseWarning(payload: { [string]: unknown })
-	local center = extractVector3(payload, "center") or extractVector3(payload, "position")
+	local center = getImpactPosition(payload)
 	if center == nil then
 		return
 	end
@@ -596,7 +772,7 @@ local function handleStructureCollapseWarning(payload: { [string]: unknown })
 end
 
 local function handleStructureCollapsed(payload: { [string]: unknown })
-	local center = extractVector3(payload, "center") or extractVector3(payload, "position")
+	local center = getImpactPosition(payload)
 	if center == nil then
 		return
 	end
@@ -634,128 +810,6 @@ local function handleTerrainDug(payload: { [string]: unknown })
 	attachSound(anchor, "TerrainDig", 0.6, rng:NextNumber(0.92, 1.12))
 end
 
-type VoxelDebris = {
-	Frame: CFrame,
-	Size: Vector3,
-	Color: Color3,
-	Material: Enum.Material,
-	Variant: string,
-	Center: Vector3,
-}
-local pendingVoxels: { VoxelDebris } = {}
-local activeVoxels = 0
-local MAX_ACTIVE_VOXELS = 72
-local MAX_PENDING_VOXELS = 144
-local VOXELS_PER_FRAME = 10
-
-local function queueVoxels(payload: { [string]: unknown })
-	local center = extractVector3(payload, "center")
-	local boxes = payload.RemovedBoxes
-	local camera = Workspace.CurrentCamera
-	if
-		not center
-		or type(boxes) ~= "table"
-		or not camera
-		or (camera.CFrame.Position - center).Magnitude > MAX_SHAKE_DISTANCE
-	then
-		return
-	end
-	local entries = boxes :: { unknown }
-	local available = MAX_PENDING_VOXELS - #pendingVoxels
-	local stride = math.max(1, math.ceil(#entries / math.max(available, 1)))
-	local perBox = math.max(1, math.floor(available / math.max(1, math.min(#entries, available))))
-	for index = 1, #entries, stride do
-		if #pendingVoxels >= MAX_PENDING_VOXELS then
-			break
-		end
-		local raw = entries[index]
-		if type(raw) ~= "table" then
-			continue
-		end
-		local box = raw :: { [string]: unknown }
-		local frame, size = box.CFrame, box.Size
-		if typeof(frame) ~= "CFrame" or typeof(size) ~= "Vector3" then
-			continue
-		end
-		local dimensions = size :: Vector3
-		if dimensions.X <= 0 or dimensions.Y <= 0 or dimensions.Z <= 0 then
-			continue
-		end
-		local nx = math.max(1, math.ceil(dimensions.X / 3))
-		local ny = math.max(1, math.ceil(dimensions.Y / 3))
-		local nz = math.max(1, math.ceil(dimensions.Z / 3))
-		local cell = Vector3.new(dimensions.X / nx, dimensions.Y / ny, dimensions.Z / nz)
-		local total = nx * ny * nz
-		local samples = math.min(total, perBox, MAX_PENDING_VOXELS - #pendingVoxels)
-		for sample = 0, samples - 1 do
-			-- Sample evenly across the removed volume when the effects budget is tight.
-			local n = math.min(total - 1, math.floor((sample + 0.5) * total / samples))
-			local x = n % nx
-			local y = math.floor(n / nx) % ny
-			local z = math.floor(n / (nx * ny))
-			local offset = Vector3.new((x + 0.5) * cell.X, (y + 0.5) * cell.Y, (z + 0.5) * cell.Z) - dimensions / 2
-			table.insert(pendingVoxels, {
-				Frame = (frame :: CFrame) * CFrame.new(offset),
-				Size = cell,
-				Color = extractColor(box, "Color", Color3.fromRGB(145, 138, 128)),
-				Material = extractMaterial(box, "Material", Enum.Material.Concrete),
-				Variant = extractString(box, "MaterialVariant") or "",
-				Center = center,
-			})
-		end
-	end
-	local anchor = createAnchorPart(center, 1.1)
-	emitDustBurst(anchor, Color3.fromRGB(155, 145, 135), 18, 0.8, 2.5, 5, 16, 0.2, 0.7, true)
-	attachSound(anchor, "ChunkRupture", 0.75, rng:NextNumber(0.85, 1.05))
-	startCameraShake(center, 0.18, 0.3)
-end
-
-local function stepVoxels()
-	if activeVoxels >= MAX_ACTIVE_VOXELS then
-		return
-	end
-	local folder = effectsFolder
-	if not folder then
-		return
-	end
-	local count = math.min(VOXELS_PER_FRAME, MAX_ACTIVE_VOXELS - activeVoxels, #pendingVoxels)
-	for _ = 1, count do
-		local item = table.remove(pendingVoxels, 1) :: VoxelDebris
-		local part = Instance.new("Part")
-		part.Name = "VoxelDebris"
-		part.Size = item.Size
-		part.CFrame = item.Frame
-		part.Color = item.Color
-		part.Material = item.Material
-		part.MaterialVariant = item.Variant
-		part.Anchored = false
-		part.CanCollide = false
-		part.CanQuery = false
-		part.CanTouch = false
-		part.CastShadow = false
-		part.Massless = true
-		part.Parent = folder
-		local direction = part.Position - item.Center
-		if direction.Magnitude < 0.1 then
-			direction = Vector3.new(rng:NextNumber(-1, 1), 1, rng:NextNumber(-1, 1))
-		end
-		part.AssemblyLinearVelocity = direction.Unit * rng:NextNumber(12, 28) + Vector3.new(0, rng:NextNumber(4, 10), 0)
-		part.AssemblyAngularVelocity =
-			Vector3.new(rng:NextNumber(-12, 12), rng:NextNumber(-12, 12), rng:NextNumber(-12, 12))
-		activeVoxels += 1
-		part.Destroying:Once(function()
-			activeVoxels = math.max(0, activeVoxels - 1)
-		end)
-		task.delay(1.8, function()
-			if part.Parent then
-				local tween = game:GetService("TweenService"):Create(part, TweenInfo.new(0.7), { Transparency = 1 })
-				tween:Play()
-			end
-		end)
-		Debris:AddItem(part, 2.5)
-	end
-end
-
 local function onDestructionEvent(rawPayload: unknown)
 	if typeof(rawPayload) ~= "table" then
 		return
@@ -765,16 +819,15 @@ local function onDestructionEvent(rawPayload: unknown)
 	local eventType = extractString(payload, "eventType")
 	local action = extractString(payload, "Action")
 
-	if eventType == "VoxelCarved" then
-		queueVoxels(payload)
+	if action == "Collapse" or eventType == "StructureCollapsed" then
+		emitRemovedBoxes(payload)
+		handleStructureCollapsed(payload)
+	elseif action == "Carve" or eventType == "VoxelCarved" or action == "Break" or eventType == "ChunkDestroyed" then
+		handleChunkDestroyed(payload)
 	elseif action == "Hit" or eventType == "ChunkDamaged" then
 		handleChunkDamaged(payload)
-	elseif action == "Break" or eventType == "ChunkDestroyed" then
-		handleChunkDestroyed(payload)
 	elseif eventType == "StructureCollapseWarning" then
 		handleStructureCollapseWarning(payload)
-	elseif eventType == "StructureCollapsed" then
-		handleStructureCollapsed(payload)
 	end
 end
 
@@ -845,7 +898,7 @@ function DestructionVFXController.Start()
 	local destructionRemote = Remotes.GetRemoteEvent("Destruction_Damage")
 	local terrainRemote = Remotes.GetRemoteEvent("Terrain_DigRequest")
 
-	trove:Add(RunService.Heartbeat:Connect(stepVoxels))
+	trove:Add(RunService.Heartbeat:Connect(stepFragmentPool))
 	trove:Add(destructionRemote.OnClientEvent:Connect(onDestructionEvent))
 	trove:Add(terrainRemote.OnClientEvent:Connect(onTerrainEvent))
 end
@@ -859,8 +912,7 @@ function DestructionVFXController.Destroy()
 	end
 
 	effectsFolder = nil
-	table.clear(pendingVoxels)
-	activeVoxels = 0
+	table.clear(fragments)
 	initialized = false
 	started = false
 end
