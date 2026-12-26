@@ -191,7 +191,7 @@ function CameraRecoilController.AddImpactShake(intensity: number)
 end
 
 local function isSupineProne(): boolean
-	if supineMovement.IsSupineProne and supineMovement.IsSupineProne() then
+	if type(supineMovement.IsSupineProne) == "function" and supineMovement.IsSupineProne() then
 		return true
 	end
 	return (MovementController.GetState() :: string) == "SupineProne"
@@ -328,6 +328,9 @@ local function stepCamera(dt: number)
 
 	if math.abs(totalPitch) > 0.0001 or math.abs(totalYaw) > 0.0001 or math.abs(totalRoll) > 0.0001 then
 		camera.CFrame = camera.CFrame * CFrame.Angles(totalPitch, totalYaw, totalRoll)
+	end
+	if supine or state == "ProneLanding" then
+		camera.CFrame = stabilizeHorizon(camera.CFrame)
 	end
 end
 

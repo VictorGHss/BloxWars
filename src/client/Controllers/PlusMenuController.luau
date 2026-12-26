@@ -182,6 +182,9 @@ local function setOpen(open: boolean)
 		return
 	end
 	isOpen = open
+	if open then
+		localPlayer:SetAttribute("GadgetMenuOpen", false)
+	end
 	localPlayer:SetAttribute("PlusMenuOpen", open)
 	if rootFrame ~= nil then
 		rootFrame.Visible = open
@@ -284,6 +287,21 @@ function PlusMenuController.Start()
 		end
 	end)
 	trove:Add(unsubscribe)
+
+	trove:Connect(localPlayer:GetAttributeChangedSignal("GadgetMenuOpen"), function()
+		if isOpen and localPlayer:GetAttribute("GadgetMenuOpen") == true then
+			setOpen(false)
+		end
+	end)
+
+	trove:Connect(localPlayer:GetAttributeChangedSignal("PlusMenuOpen"), function()
+		if isOpen and localPlayer:GetAttribute("PlusMenuOpen") == false then
+			isOpen = false
+			if rootFrame ~= nil then
+				rootFrame.Visible = false
+			end
+		end
+	end)
 
 	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processedObj: unknown)
 		if processedObj == true then
