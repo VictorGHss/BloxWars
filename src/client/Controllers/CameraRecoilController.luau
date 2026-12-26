@@ -19,7 +19,10 @@ type TroveLike = {
 
 local HIPFIRE_FOV = 75
 local SPRINT_FOV = 86
-local ACTION_FOV = 92
+local SLIDE_FOV = HIPFIRE_FOV + 4
+local DIVE_FOV = HIPFIRE_FOV + 5
+local LANDING_SECONDS = 0.10
+local supineMovement = (MovementController :: unknown) :: { IsSupineProne: (() -> boolean)? }
 
 local OPTIC_TARGET_FOV: { [string]: number } = {
 	IronSights = 58,
@@ -113,6 +116,10 @@ local impactShakeTime = 0
 
 local bobTime = 0
 local bobOffset = Vector3.zero
+local movementHeight = 0
+local movementPitch = 0
+local movementRoll = 0
+local lastUprightRight = Vector3.xAxis
 
 local isInitialized = false
 local isStarted = false
@@ -169,8 +176,10 @@ end
 
 local function getMovementTargetFOV(): number
 	local moveState = MovementController.GetState()
-	if moveState == "Slide" or moveState == "DolphinDive" then
-		return ACTION_FOV
+	if moveState == "Slide" then
+		return SLIDE_FOV
+	elseif moveState == "DolphinDive" then
+		return DIVE_FOV
 	elseif moveState == "Sprint" then
 		return SPRINT_FOV
 	end
@@ -179,6 +188,27 @@ end
 
 function CameraRecoilController.AddImpactShake(intensity: number)
 	impactShakeIntensity = math.clamp(impactShakeIntensity + intensity, 0, 1.5)
+end
+
+local function isSupineProne(): boolean
+	if supineMovement.IsSupineProne and supineMovement.IsSupineProne() then
+		return true
+	end
+	return (MovementController.GetState() :: string) == "SupineProne"
+end
+
+local function stabilizeHorizon(frame: CFrame): CFrame
+	local look = frame.LookVector
+	local right = look:Cross(Vector3.yAxis)
+	if right.Magnitude < 0.001 then
+		right = lastUprightRight - look * lastUprightRight:Dot(look)
+		if right.Magnitude < 0.001 then
+			right = Vector3.zAxis - look * look.Z
+		end
+	end
+	right = right.Unit
+	lastUprightRight = right
+	return CFrame.fromMatrix(frame.Position, right, right:Cross(look).Unit, -look)
 end
 
 local function stepCamera(dt: number)
@@ -256,16 +286,44 @@ local function stepCamera(dt: number)
 		bobOffset = bobOffset:Lerp(Vector3.zero, math.clamp(dt * 10, 0, 1))
 	end
 
+	local state = MovementController.GetState() :: string
+	local supine = isSupineProne()
+	local targetHeight = MovementController.GetCameraHeightOffset()
+	local targetPitch = 0
+	local targetRoll = MovementController.GetCameraRollRadians()
+	if state == "Slide" then
+		targetHeight = -1.15
+		targetRoll = math.clamp(targetRoll, -math.rad(3), math.rad(3))
+	elseif state == "DolphinDive" then
+		targetHeight = -0.8
+		targetPitch = -math.rad(4)
+		targetRoll = math.clamp(targetRoll * (5 / 2.2), -math.rad(5), math.rad(5))
+	elseif state == "ProneLanding" or state == "Prone" or supine then
+		targetHeight = MovementController.GetCameraHeightOffset()
+		targetRoll = 0
+	end
+	local previousPitch = movementPitch
+	local tau = if state == "ProneLanding" then LANDING_SECONDS else 0.08
+	local movementAlpha = 1 - math.exp(-dt / tau)
+	movementHeight += (targetHeight - movementHeight) * movementAlpha
+	movementPitch += (targetPitch - movementPitch) * movementAlpha
+	movementRoll += (targetRoll - movementRoll) * movementAlpha
+	if supine or state == "ProneLanding" then
+		movementRoll = 0
+		shakeRoll = 0
+	end
+
 	local character = localPlayer.Character
 	local humanoid = if character ~= nil then character:FindFirstChildOfClass("Humanoid") else nil
 	if humanoid ~= nil then
-		local heightOffset = MovementController.GetCameraHeightOffset()
-		humanoid.CameraOffset = Vector3.new(bobOffset.X, heightOffset + bobOffset.Y, 0)
+		humanoid.CameraOffset = Vector3.new(bobOffset.X, movementHeight + bobOffset.Y, 0)
 	end
 
-	local rollRad = MovementController.GetCameraRollRadians() * (1 - adsAlpha)
-	local totalRoll = rollRad + shakeRoll
-	local totalPitch = recoilPitch * dt * 2.2 + shakePitch
+	if supine or state == "ProneLanding" then
+		camera.CFrame = stabilizeHorizon(camera.CFrame)
+	end
+	local totalRoll = movementRoll * (1 - adsAlpha) + shakeRoll
+	local totalPitch = recoilPitch * dt * 2.2 + shakePitch + movementPitch - previousPitch
 	local totalYaw = recoilYaw * dt * 2.2 + shakeYaw
 
 	if math.abs(totalPitch) > 0.0001 or math.abs(totalYaw) > 0.0001 or math.abs(totalRoll) > 0.0001 then
@@ -368,6 +426,15 @@ function CameraRecoilController.Destroy()
 	suppressionBlur = nil
 	impactShakeIntensity = 0
 	bobOffset = Vector3.zero
+	movementHeight = 0
+	movementPitch = 0
+	movementRoll = 0
+	lastUprightRight = Vector3.xAxis
+	local character = localPlayer.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	if humanoid then
+		humanoid.CameraOffset = Vector3.zero
+	end
 	local trove = controllerTrove
 	if trove ~= nil then
 		controllerTrove = nil
