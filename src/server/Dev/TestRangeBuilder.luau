@@ -329,7 +329,6 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	local floor2SlabY = floor1BaseY + floorHeight + slabThickness * 0.5
 	local floor2BaseY = floor1BaseY + floorHeight + slabThickness
 	local roofY = floor2BaseY + floorHeight + slabThickness * 0.5
-	local totalColumnHeight = (floorHeight * floors) + slabThickness
 
 	local foundation = createPart(
 		"Foundation",
@@ -444,12 +443,11 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		{ Name = "Column_MidBack", X = 0, Z = -colHalfD },
 	}
 
-	local columnCenterY = floor1BaseY + totalColumnHeight * 0.5
-	for _, info in ipairs(columnOffsets) do
+	local function createPillar(name: string, xOffset: number, centerY: number, zOffset: number)
 		local column = createPart(
-			info.Name,
-			Vector3.new(4, totalColumnHeight, 4),
-			CFrame.new(position.X + info.X, columnCenterY, position.Z + info.Z),
+			name,
+			Vector3.new(4, floorHeight, 4),
+			CFrame.new(position.X + xOffset, centerY, position.Z + zOffset),
 			Color3.fromRGB(84, 88, 94),
 			Enum.Material.Metal,
 			columnsFolder
@@ -460,6 +458,13 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		column:SetAttribute("MaxHP", 500)
 		column:SetAttribute("HP", 500)
 		column:SetAttribute("IsStructuralColumn", true)
+	end
+
+	local floor1ColCenterY = floor1BaseY + floorHeight * 0.5
+	local floor2ColCenterY = floor2BaseY + floorHeight * 0.5
+	for _, info in ipairs(columnOffsets) do
+		createPillar(info.Name .. "_F1", info.X, floor1ColCenterY, info.Z)
+		createPillar(info.Name .. "_F2", info.X, floor2ColCenterY, info.Z)
 	end
 
 	local stairs = ensureFolder(building, "Stairs")
@@ -479,7 +484,7 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		)
 		step:SetAttribute("Destructible", false)
 	end
-	building:SetAttribute("TotalStructuralColumns", #columnOffsets)
+	building:SetAttribute("TotalStructuralColumns", #columnOffsets * floors)
 	building.Parent = parent
 
 	local entranceCFrame =

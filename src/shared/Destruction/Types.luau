@@ -2,6 +2,7 @@
 
 export type BuildingId = string
 export type MemberId = string
+export type ComponentId = string
 export type ChunkKey = string
 export type CellId = number
 
@@ -93,11 +94,41 @@ export type CarveResult = {
 	RemovedCellIds: { CellId },
 }
 
+export type ComponentNode = {
+	ComponentId: ComponentId,
+	MemberId: MemberId,
+	LocalIndex: number,
+	IsIntactFull: boolean,
+	CellIds: { CellId },
+	SolidCount: number,
+	Mass: number,
+	Capacity: number,
+	MinCrossSectionRatio: number,
+	WorldMin: Vector3,
+	WorldMax: Vector3,
+	TouchesBottom: boolean,
+	TouchesTop: boolean,
+	IsFoundation: boolean,
+}
+
 export type ContactPort = {
 	FromMemberId: MemberId,
 	ToMemberId: MemberId,
 	ContactArea: number,
 	IsHorizontal: boolean,
+	FromComponentId: ComponentId?,
+	ToComponentId: ComponentId?,
+}
+
+export type DisconnectedIsland = {
+	Components: { ComponentNode },
+	CellsByMember: { [MemberId]: { CellId } },
+	FullMemberIds: { MemberId },
+	TotalSolidCells: number,
+	HasSubstantialSlab: boolean,
+	WorldMin: Vector3,
+	WorldMax: Vector3,
+	Reason: "Disconnected" | "Overload",
 }
 
 export type RemovedBoxSnapshot = {
