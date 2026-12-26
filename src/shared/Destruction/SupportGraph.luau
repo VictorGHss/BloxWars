@@ -1165,6 +1165,96 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 	if #q3.OverloadedIds < 2 or #q3.FailedOverloadIds < 2 then
 		return false, "2 pilares restantes deveriam sobrecarregar e falhar em cascata."
 	end
+
+	-- 6. R3: Geometria real do TestBuilding_01 (36x24, 6 pilares 4x12x4 por andar, cap=80.64, peso=15.36)
+	local tbCap = 192 * 0.42
+	local tbColW = 192 * 0.08
+	local tbMembers: { [MemberId]: MemberData } = {
+		TBFound = makeMember(
+			"TBFound",
+			"Foundation",
+			Vector3.new(0, 0.5, 0),
+			Vector3.new(38, 1, 26),
+			Vector3.new(4, 1, 4),
+			true,
+			9999,
+			0
+		),
+		TBS2 = makeMember(
+			"TBS2",
+			"Slab",
+			Vector3.new(0, 13.5, 0),
+			Vector3.new(36, 1, 24),
+			Vector3.new(4, 1, 4),
+			false,
+			160,
+			69.12
+		),
+		TBRoof = makeMember(
+			"TBRoof",
+			"Slab",
+			Vector3.new(0, 26.5, 0),
+			Vector3.new(37, 1, 25),
+			Vector3.new(4, 1, 4),
+			false,
+			165,
+			74.0
+		),
+	}
+	local tbCols = {
+		{ "FL", -14, 8 },
+		{ "FR", 14, 8 },
+		{ "BL", -14, -8 },
+		{ "BR", 14, -8 },
+		{ "MF", -9, 8 },
+		{ "MB", 0, -8 },
+	}
+	for _, c in ipairs(tbCols) do
+		local id1 = "C_" .. c[1] .. "_F1"
+		local id2 = "C_" .. c[1] .. "_F2"
+		tbMembers[id1] = makeMember(
+			id1,
+			"Pillar",
+			Vector3.new(c[2], 7, c[3]),
+			Vector3.new(4, 12, 4),
+			Vector3.new(2, 4, 2),
+			false,
+			tbCap,
+			tbColW
+		)
+		tbMembers[id2] = makeMember(
+			id2,
+			"Pillar",
+			Vector3.new(c[2], 20, c[3]),
+			Vector3.new(4, 12, 4),
+			Vector3.new(2, 4, 2),
+			false,
+			tbCap,
+			tbColW
+		)
+	end
+	local tbPorts = SupportGraph.BuildContactPorts(tbMembers)
+	local tbBroken: { [MemberId]: boolean } = {}
+	local tbTimers: { [string]: number } = {}
+	local tbAC: AnalysisCache = {}
+	local tbCC: ContactCache = {}
+
+	local tb1 = SupportGraph.EvaluateBuilding(tbMembers, tbPorts, tbBroken, tbTimers, 0.2, tbAC, tbCC)
+	if #tb1.FailedOverloadIds > 0 then
+		return false, "TestBuilding intacto (6 colunas F1) não deveria falhar."
+	end
+	tbBroken["C_FL_F1"] = true
+	tbBroken["C_FR_F1"] = true
+	local tb2 = SupportGraph.EvaluateBuilding(tbMembers, tbPorts, tbBroken, tbTimers, 0.2, tbAC, tbCC)
+	if #tb2.FailedOverloadIds > 0 then
+		return false, "TestBuilding com 4 colunas F1 ainda deveria se sustentar."
+	end
+	tbBroken["C_BL_F1"] = true
+	tbBroken["C_BR_F1"] = true
+	local tb3 = SupportGraph.EvaluateBuilding(tbMembers, tbPorts, tbBroken, tbTimers, 0.2, tbAC, tbCC)
+	if #tb3.OverloadedIds < 2 or #tb3.FailedOverloadIds < 2 then
+		return false, "TestBuilding com apenas 2 colunas F1 deveria entrar em sobrecarga e colapsar."
+	end
 	if #ringEval.DisconnectedIslands ~= 1 or ringEval.DisconnectedIslands[1].TotalSolidCells ~= 8 then
 		return false,
 			string.format("Anel deveria gerar 1 ilha de 8 células, obtido %d ilha(s).", #ringEval.DisconnectedIslands)
