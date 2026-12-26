@@ -36,7 +36,7 @@ type Cable = {
 	Owner: Player,
 	Health: number,
 	Scope: Cleanup,
-	Riders: { [Player]: boolean },
+	Riders: { [Player]: { Destination: Vector3, Expires: number } },
 }
 type LogicalAnchor = { MemberId: string, CellId: number, LocalPoint: Vector3 }
 type HookSession = { Seq: number, Epoch: number, RailId: string?, PullId: string? }
@@ -843,7 +843,8 @@ local function traverseEndpoints(player: Player, part: BasePart, fromPos: Vector
 		return
 	end
 	local railId = tostring(part:GetAttribute("RailId"))
-	cable.Riders[player] = true
+	cable.Riders[player] =
+		{ Destination = toPos, Expires = clock() + (toPos - fromPos).Magnitude / Tuning.RailMinSpeed + 3 }
 	Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
 		kind = "ZiplineCommit",
 		startPos = fromPos,
@@ -1022,6 +1023,13 @@ end
 local function endHook(player: Player, notify: boolean, reason: string)
 	local session = hookSessions[player]
 	hookSessions[player] = nil
+	if session and session.RailId then
+		for _, cable in pairs(cables) do
+			if cable.Part:GetAttribute("RailId") == session.RailId then
+				cable.Riders[player] = nil
+			end
+		end
+	end
 	clearHookAnchor(player)
 	if notify and session ~= nil and player.Parent == Players then
 		Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
@@ -1054,7 +1062,13 @@ local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: u
 	local remote = Remotes.GetRemoteEvent("EW_Action")
 	local seq, epoch = raw.actionSeq, raw.spawnEpoch
 	local function reject(reason: string)
-		remote:FireClient(player, { kind = "ZipHookReject", actionSeq = seq, spawnEpoch = epoch, reason = reason })
+		remote:FireClient(player, {
+			kind = "ZipHookReject",
+			actionSeq = seq,
+			spawnEpoch = epoch,
+			reason = reason,
+			readyAt = state.Ready.ZipHook or 0,
+		})
 	end
 	if
 		type(seq) ~= "number"
@@ -1132,6 +1146,7 @@ local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: u
 			PullId = if type(data.pullId) == "string" then data.pullId else nil,
 		}
 		state.Ready.ZipHook = clock() + Tuning.HookCooldownHit
+		data.readyAt = state.Ready.ZipHook
 		data.kind = "ZipHookCommit"
 		data.actionSeq = seq
 		data.spawnEpoch = epoch
@@ -1142,7 +1157,10 @@ local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: u
 		local cable = resolveCable(hit.Instance)
 		if cable ~= nil then
 			local closest, destination = computeZiplineSpan(cable.Part, hit.Position)
-			cable.Riders[player] = true
+			cable.Riders[player] = {
+				Destination = destination,
+				Expires = clock() + (destination - closest).Magnitude / Tuning.RailMinSpeed + 5,
+			}
 			commit({
 				mode = "Rail",
 				startPos = closest,
@@ -1889,6 +1907,9 @@ local function bindPlayer(player: Player)
 	child:Connect(player.CharacterRemoving, function()
 		stopDrone(player)
 		endHook(player, false, "CharacterRemoving")
+		for _, cable in pairs(cables) do
+			cable.Riders[player] = nil
+		end
 	end)
 	if player.Character then
 		task.spawn(bindCharacter, player.Character)
@@ -2000,6 +2021,25 @@ function Service.Start()
 			tickMines(stamp)
 		end
 		if stamp - lastTick >= 0.25 then
+			for _, cable in pairs(cables) do
+				for rider, ride in pairs(cable.Riders) do
+					local _, hum, root = characterParts(rider)
+					if
+						rider.Parent ~= Players
+						or not hum
+						or hum.Health <= 0
+						or not root
+						or stamp >= ride.Expires
+						or (root.Position - ride.Destination).Magnitude <= 5
+					then
+						cable.Riders[rider] = nil
+						local session = hookSessions[rider]
+						if session and session.RailId == cable.Part:GetAttribute("RailId") then
+							endHook(rider, false, "RailArrived")
+						end
+					end
+				end
+			end
 			lastTick = stamp
 			tickDevices()
 		end
