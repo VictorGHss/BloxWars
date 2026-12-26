@@ -530,10 +530,15 @@ local function updateHud()
 			info.Text = "  DRONE · WASD: mover · Espaço/Ctrl: subir/descer\nClique: hack · R: PEM · E/Esc: sair"
 		else
 			local function slotText(slot: number): string
+				local ready = player:GetAttribute("GadgetReadyAt" .. slot)
+				local remaining = if type(ready) == "number"
+					then math.max(0, ready - workspace:GetServerTimeNow())
+					else 0
 				return tostring(player:GetAttribute("GadgetSlot" .. slot) or "—")
 					.. " ("
 					.. tostring(player:GetAttribute("GadgetCharges" .. slot) or 0)
 					.. ")"
+					.. (if remaining > 0 then string.format(" %.1fs", remaining) else "")
 			end
 			info.Text = "  [Q] "
 				.. slotText(1)
@@ -603,6 +608,12 @@ function Controller.Start()
 	end
 	started = true
 	local trove = scope :: Cleanup
+	trove:Connect(player:GetAttributeChangedSignal("GadgetReadyAt1"), function()
+		local ready = player:GetAttribute("GadgetReadyAt1")
+		if player:GetAttribute("GadgetSlot1") == "ZipHook" and type(ready) == "number" then
+			hookReadyAt = ready
+		end
+	end)
 	trove:Connect(Remotes.GetRemoteEvent("EW_Action").OnClientEvent, function(raw: unknown)
 		if type(raw) ~= "table" then
 			return

@@ -27,6 +27,8 @@ type Loadout = {
 	Slots: { string },
 	Charges: { [string]: number },
 	Ready: { [string]: number },
+	LastUse: { [string]: number },
+	BaseCooldown: { [string]: number },
 }
 type Drone = { Part: BasePart, LastUpdate: number, Scope: Cleanup }
 type Cable = {
@@ -200,10 +202,37 @@ local function allowed(class: string, id: string): boolean
 	return config ~= nil and (table.find(config.Gadgets, id) ~= nil or table.find(extraClass[class] or {}, id) ~= nil)
 end
 
+local playtestGadgets: { [string]: boolean } = {
+	ZipHook = true,
+	RPG7 = true,
+	FragM67 = true,
+	GrenadeLauncher = true,
+	BidirectionalZipline = true,
+}
+
+local function playtestEnabled(): boolean
+	return RunService:IsStudio() and workspace:GetAttribute("BloxPlaytestMode") == true
+end
+
+local function effectiveCooldown(id: string, base: number): number
+	if playtestEnabled() and playtestGadgets[id] then
+		return if id == "ZipHook" then 0.25 else 0.5
+	end
+	return base
+end
+
+local function startCooldown(state: Loadout, id: string, base: number)
+	local stamp = clock()
+	state.LastUse[id] = stamp
+	state.BaseCooldown[id] = base
+	state.Ready[id] = stamp + effectiveCooldown(id, base)
+end
+
 local function sync(player: Player, state: Loadout)
 	for index, id in ipairs(state.Slots) do
 		player:SetAttribute("GadgetSlot" .. index, id)
 		player:SetAttribute("GadgetCharges" .. index, state.Charges[id] or 0)
+		player:SetAttribute("GadgetReadyAt" .. index, state.Ready[id] or 0)
 	end
 end
 
@@ -219,6 +248,8 @@ local function stateFor(player: Player): Loadout
 		Slots = { defaults[1], defaults[2], tactical[1] },
 		Charges = {},
 		Ready = {},
+		LastUse = {},
+		BaseCooldown = {},
 	}
 	for _, id in ipairs(state.Slots) do
 		state.Charges[id] = maxCharges[id] or 1
@@ -1134,7 +1165,8 @@ local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: u
 	local hit =
 		workspace:Raycast(origin, direction.Unit * Tuning.HookMaxRangeStructure, RaycastUtil.CreateParams({ char }))
 	if hit == nil then
-		state.Ready.ZipHook = clock() + Tuning.HookCooldownMiss
+		startCooldown(state, "ZipHook", Tuning.HookCooldownMiss)
+		sync(player, state)
 		reject("NoAnchor")
 		return
 	end
@@ -1145,7 +1177,8 @@ local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: u
 			RailId = if type(data.railId) == "string" then data.railId else nil,
 			PullId = if type(data.pullId) == "string" then data.pullId else nil,
 		}
-		state.Ready.ZipHook = clock() + Tuning.HookCooldownHit
+		startCooldown(state, "ZipHook", Tuning.HookCooldownHit)
+		sync(player, state)
 		data.readyAt = state.Ready.ZipHook
 		data.kind = "ZipHookCommit"
 		data.actionSeq = seq
@@ -1234,7 +1267,8 @@ local function resolveZipHook(player: Player, state: Loadout, raw: { [string]: u
 		})
 		return
 	end
-	state.Ready.ZipHook = clock() + Tuning.HookCooldownMiss
+	startCooldown(state, "ZipHook", Tuning.HookCooldownMiss)
+	sync(player, state)
 	reject("NoAnchor")
 end
 
@@ -1311,14 +1345,19 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 			return
 		end
 	end
-	if (state.Charges[id] or 0) <= 0 or clock() < (state.Ready[id] or 0) then
+	if
+		(not (playtestEnabled() and playtestGadgets[id]) and (state.Charges[id] or 0) <= 0)
+		or clock() < (state.Ready[id] or 0)
+	then
 		return
 	end
 	local function consume()
-		if not reusable[id] then
+		if playtestEnabled() and playtestGadgets[id] then
+			state.Charges[id] = maxCharges[id] or 1
+		elseif not reusable[id] then
 			state.Charges[id] = math.max(0, (state.Charges[id] or 0) - 1)
 		end
-		state.Ready[id] = clock() + (cooldowns[id] or 1)
+		startCooldown(state, id, cooldowns[id] or 1)
 		sync(player, state)
 	end
 	local hit = hitAt(player, position, 300)
@@ -1894,6 +1933,8 @@ local function bindPlayer(player: Player)
 			end
 		end
 		table.clear(state.Ready)
+		table.clear(state.LastUse)
+		table.clear(state.BaseCooldown)
 		lastMovementState[player] = nil
 		sync(player, state)
 	end
@@ -1933,6 +1974,26 @@ function Service.Start()
 	end
 	started = true
 	local trove = scope :: Cleanup
+	trove:Connect(workspace:GetAttributeChangedSignal("BloxPlaytestMode"), function()
+		if not RunService:IsStudio() then
+			return
+		end
+		for player, state in pairs(states) do
+			for id, base in pairs(state.BaseCooldown) do
+				if playtestGadgets[id] then
+					state.Ready[id] = (state.LastUse[id] or clock()) + effectiveCooldown(id, base)
+				end
+			end
+			if playtestEnabled() then
+				for _, id in ipairs(state.Slots) do
+					if playtestGadgets[id] then
+						state.Charges[id] = maxCharges[id] or 1
+					end
+				end
+			end
+			sync(player, state)
+		end
+	end)
 	for _, instance in ipairs(workspace:GetDescendants()) do
 		observeVoxel(instance)
 	end
