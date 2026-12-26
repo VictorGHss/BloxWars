@@ -49,9 +49,20 @@ local PIECE_LABELS: { [PieceType]: string } = {
 
 local WorldToolsClientController = {}
 
+type ViewmodelPartEntry = {
+	part: Part,
+	offset: CFrame,
+}
+
 local activeTrove: TroveLike? = nil
 local previewPart: Part? = nil
 local previewConnection: RBXScriptConnection? = nil
+local viewmodelModel: Model? = nil
+local viewmodelParts: { ViewmodelPartEntry } = {}
+local viewmodelConnection: RBXScriptConnection? = nil
+local viewmodelTool: ToolMode = "None"
+local swingStartTime = -10
+local swingDuration = 0.44
 local hudGui: ScreenGui? = nil
 local hudLabel: TextLabel? = nil
 local statusLabel: TextLabel? = nil
@@ -377,6 +388,209 @@ local function ensurePreview()
 	end
 end
 
+local function destroyViewmodel()
+	if viewmodelConnection ~= nil then
+		viewmodelConnection:Disconnect()
+		viewmodelConnection = nil
+	end
+	if viewmodelModel ~= nil then
+		viewmodelModel:Destroy()
+		viewmodelModel = nil
+	end
+	table.clear(viewmodelParts)
+	viewmodelTool = "None"
+end
+
+local function addViewmodelPart(
+	model: Model,
+	name: string,
+	size: Vector3,
+	color: Color3,
+	material: Enum.Material,
+	offset: CFrame
+)
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.Color = color
+	part.Material = material
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part.Parent = model
+	table.insert(viewmodelParts, {
+		part = part,
+		offset = offset,
+	})
+end
+
+local function computeSwingOffset(mode: ToolMode, elapsed: number): CFrame
+	if elapsed < 0 or elapsed > swingDuration then
+		return CFrame.new()
+	end
+
+	if mode == "Sledgehammer" then
+		if elapsed <= 0.11 then
+			local t = elapsed / 0.11
+			return CFrame.new(0.05 * t, 0.18 * t, 0.15 * t) * CFrame.Angles(math.rad(38 * t), 0, math.rad(-10 * t))
+		elseif elapsed <= 0.22 then
+			local t = (elapsed - 0.11) / 0.11
+			return CFrame.new(0.05 - 0.14 * t, 0.18 - 0.42 * t, 0.15 - 0.48 * t)
+				* CFrame.Angles(math.rad(38 - 102 * t), 0, math.rad(-10 + 18 * t))
+		else
+			local t = (elapsed - 0.22) / 0.22
+			local inv = 1 - t
+			return CFrame.new(-0.09 * inv, -0.24 * inv, -0.33 * inv)
+				* CFrame.Angles(math.rad(-64 * inv), 0, math.rad(8 * inv))
+		end
+	elseif mode == "Shovel" then
+		if elapsed <= 0.16 then
+			local t = elapsed / 0.16
+			return CFrame.new(-0.06 * t, -0.18 * t, -0.36 * t) * CFrame.Angles(math.rad(-32 * t), 0, 0)
+		elseif elapsed <= 0.30 then
+			local t = (elapsed - 0.16) / 0.14
+			return CFrame.new(-0.06 + 0.12 * t, -0.18 + 0.30 * t, -0.36 + 0.24 * t)
+				* CFrame.Angles(math.rad(-32 + 56 * t), math.rad(-12 * t), 0)
+		else
+			local t = (elapsed - 0.30) / 0.16
+			local inv = 1 - t
+			return CFrame.new(0.06 * inv, 0.12 * inv, -0.12 * inv)
+				* CFrame.Angles(math.rad(24 * inv), math.rad(-12 * inv), 0)
+		end
+	end
+
+	return CFrame.new()
+end
+
+local function updateViewmodelPose()
+	local camera = Workspace.CurrentCamera
+	local model = viewmodelModel
+	if camera == nil or model == nil then
+		return
+	end
+
+	if model.Parent ~= camera then
+		model.Parent = camera
+	end
+
+	local now = os.clock()
+	local swayX = math.sin(now * 2.1) * 0.018
+	local swayY = math.cos(now * 4.2) * 0.012
+	local baseOffset = CFrame.new(1.05 + swayX, -0.82 + swayY, -1.65)
+	local swingOffset = computeSwingOffset(viewmodelTool, now - swingStartTime)
+	local rootCFrame = camera.CFrame * baseOffset * swingOffset
+
+	for _, entry in ipairs(viewmodelParts) do
+		entry.part.CFrame = rootCFrame * entry.offset
+	end
+end
+
+local function buildViewmodelForTool(mode: ToolMode)
+	destroyViewmodel()
+
+	local camera = Workspace.CurrentCamera
+	if camera == nil or mode == "None" then
+		return
+	end
+
+	local model = Instance.new("Model")
+	model.Name = "WorldToolViewmodel"
+	model.Parent = camera
+	viewmodelModel = model
+	viewmodelTool = mode
+
+	if mode == "Sledgehammer" then
+		addViewmodelPart(
+			model,
+			"Handle",
+			Vector3.new(0.18, 2.2, 0.18),
+			Color3.fromRGB(48, 52, 58),
+			Enum.Material.Metal,
+			CFrame.new(0, 0.25, 0) * CFrame.Angles(math.rad(-14), 0, math.rad(10))
+		)
+		addViewmodelPart(
+			model,
+			"Grip",
+			Vector3.new(0.22, 0.65, 0.22),
+			Color3.fromRGB(28, 30, 34),
+			Enum.Material.Rubber,
+			CFrame.new(0.08, -0.45, 0.18) * CFrame.Angles(math.rad(-14), 0, math.rad(10))
+		)
+		addViewmodelPart(
+			model,
+			"Collar",
+			Vector3.new(0.28, 0.22, 0.28),
+			Color3.fromRGB(110, 114, 120),
+			Enum.Material.Metal,
+			CFrame.new(-0.14, 1.08, -0.22) * CFrame.Angles(math.rad(-14), 0, math.rad(10))
+		)
+		addViewmodelPart(
+			model,
+			"HammerHead",
+			Vector3.new(0.55, 0.45, 1.15),
+			Color3.fromRGB(82, 86, 92),
+			Enum.Material.DiamondPlate,
+			CFrame.new(-0.19, 1.32, -0.28) * CFrame.Angles(math.rad(-14), 0, math.rad(10))
+		)
+	elseif mode == "Shovel" then
+		addViewmodelPart(
+			model,
+			"WoodShaft",
+			Vector3.new(0.14, 2.35, 0.14),
+			Color3.fromRGB(122, 86, 52),
+			Enum.Material.Wood,
+			CFrame.new(0, 0.2, 0) * CFrame.Angles(math.rad(-22), 0, math.rad(8))
+		)
+		addViewmodelPart(
+			model,
+			"DHandleTop",
+			Vector3.new(0.42, 0.10, 0.10),
+			Color3.fromRGB(45, 48, 52),
+			Enum.Material.Metal,
+			CFrame.new(0.14, -0.78, 0.36) * CFrame.Angles(math.rad(-22), 0, math.rad(8))
+		)
+		addViewmodelPart(
+			model,
+			"Blade",
+			Vector3.new(0.62, 0.85, 0.08),
+			Color3.fromRGB(95, 100, 108),
+			Enum.Material.Metal,
+			CFrame.new(-0.16, 1.34, -0.52) * CFrame.Angles(math.rad(-6), 0, math.rad(8))
+		)
+	elseif mode == "Fortification" then
+		addViewmodelPart(
+			model,
+			"TabletBody",
+			Vector3.new(0.68, 0.48, 0.08),
+			Color3.fromRGB(36, 40, 46),
+			Enum.Material.Metal,
+			CFrame.new(0, 0.08, 0) * CFrame.Angles(math.rad(-26), math.rad(-18), 0)
+		)
+		addViewmodelPart(
+			model,
+			"TabletScreen",
+			Vector3.new(0.56, 0.36, 0.02),
+			Color3.fromRGB(46, 204, 113),
+			Enum.Material.Neon,
+			CFrame.new(-0.01, 0.09, -0.04) * CFrame.Angles(math.rad(-26), math.rad(-18), 0)
+		)
+	end
+
+	viewmodelConnection = RunService.RenderStepped:Connect(updateViewmodelPose)
+	updateViewmodelPose()
+end
+
+local function triggerToolSwing(mode: ToolMode)
+	swingStartTime = os.clock()
+	if mode == "Shovel" then
+		swingDuration = 0.46
+	else
+		swingDuration = 0.44
+	end
+end
+
 local function setToolMode(mode: ToolMode)
 	if currentTool == mode then
 		currentTool = "None"
@@ -395,6 +609,12 @@ local function setToolMode(mode: ToolMode)
 		destroyPreview()
 	end
 
+	if currentTool ~= "None" then
+		buildViewmodelForTool(currentTool)
+	else
+		destroyViewmodel()
+	end
+
 	updateHUDText()
 end
 
@@ -405,6 +625,7 @@ function WorldToolsClientController.EquipPrimary()
 		localPlayer:SetAttribute("ActiveToolSlot", "Primary")
 	end
 	destroyPreview()
+	destroyViewmodel()
 	updateHUDText()
 end
 
@@ -425,6 +646,8 @@ local function handlePrimaryAction()
 	end
 
 	if currentTool == "Sledgehammer" then
+		triggerToolSwing("Sledgehammer")
+
 		local result = castFromCamera({ character })
 		if result == nil or not result.Instance:IsA("BasePart") then
 			return
@@ -449,6 +672,8 @@ local function handlePrimaryAction()
 			impactPos = result.Position,
 		})
 	elseif currentTool == "Shovel" then
+		triggerToolSwing("Shovel")
+
 		local result = castFromCamera({ character })
 		if result == nil or result.Instance ~= Workspace.Terrain then
 			return
@@ -461,6 +686,7 @@ local function handlePrimaryAction()
 		local remote = Remotes.GetRemoteEvent("Terrain_DigRequest")
 		remote:FireServer({
 			targetPos = result.Position,
+			surfaceNormal = result.Normal,
 		})
 	elseif currentTool == "Fortification" then
 		if previewPart == nil or not previewValid then
@@ -487,8 +713,18 @@ local function onInputBegan(input: InputObject, gameProcessed: boolean)
 	end
 
 	if input.UserInputType == Enum.UserInputType.Keyboard then
-		if input.KeyCode == Enum.KeyCode.One or input.KeyCode == Enum.KeyCode.Zero then
+		if
+			input.KeyCode == Enum.KeyCode.One
+			or input.KeyCode == Enum.KeyCode.Zero
+			or input.KeyCode == Enum.KeyCode.Six
+			or input.KeyCode == Enum.KeyCode.Seven
+			or input.KeyCode == Enum.KeyCode.Eight
+			or input.KeyCode == Enum.KeyCode.Nine
+		then
 			WorldToolsClientController.EquipPrimary()
+		elseif input.KeyCode == Enum.KeyCode.T then
+			destroyPreview()
+			destroyViewmodel()
 		elseif input.KeyCode == Enum.KeyCode.Three then
 			setToolMode("Sledgehammer")
 		elseif input.KeyCode == Enum.KeyCode.Four then
@@ -532,6 +768,28 @@ local function onFortificationFeedback(rawPayload: unknown)
 	end
 end
 
+local function onTerrainDigFeedback(rawPayload: unknown)
+	if typeof(rawPayload) ~= "table" then
+		return
+	end
+
+	local payload = rawPayload :: { [string]: unknown }
+	if payload.Success ~= false then
+		return
+	end
+
+	local reason = payload.Reason
+	if reason == "Asphalt" then
+		setStatus("Asfalto não pode ser escavado", 1.8)
+	elseif reason == "BlockedMaterial" then
+		setStatus("Solo rochoso/pavimentado não pode ser escavado", 1.8)
+	elseif reason == "MaxDepth" then
+		setStatus("Limite máximo de profundidade atingido (12 studs)", 2.0)
+	else
+		setStatus("Não é possível escavar aqui", 1.8)
+	end
+end
+
 function WorldToolsClientController.Init()
 	if initialized then
 		return
@@ -559,17 +817,41 @@ function WorldToolsClientController.Start()
 	local localPlayer = Players.LocalPlayer
 	if localPlayer ~= nil then
 		localPlayer:SetAttribute("ActiveToolSlot", "Primary")
+		trove:Add(localPlayer:GetAttributeChangedSignal("PlusMenuOpen"):Connect(function()
+			local isOpen = localPlayer:GetAttribute("PlusMenuOpen") == true
+			if isOpen then
+				destroyPreview()
+				destroyViewmodel()
+			elseif currentTool ~= "None" then
+				if currentTool == "Fortification" then
+					ensurePreview()
+				end
+				buildViewmodelForTool(currentTool)
+			end
+		end))
+		trove:Add(localPlayer:GetAttributeChangedSignal("ActiveToolSlot"):Connect(function()
+			if currentTool == "None" then
+				return
+			end
+			local slot = localPlayer:GetAttribute("ActiveToolSlot")
+			if slot ~= currentTool then
+				WorldToolsClientController.EquipPrimary()
+			end
+		end))
 	end
 
 	createHUD()
 
 	local fortificationRemote = Remotes.GetRemoteEvent("Fortification_Place")
+	local terrainRemote = Remotes.GetRemoteEvent("Terrain_DigRequest")
 	trove:Add(UserInputService.InputBegan:Connect(onInputBegan))
 	trove:Add(fortificationRemote.OnClientEvent:Connect(onFortificationFeedback))
+	trove:Add(terrainRemote.OnClientEvent:Connect(onTerrainDigFeedback))
 end
 
 function WorldToolsClientController.Destroy()
 	destroyPreview()
+	destroyViewmodel()
 
 	if hudGui ~= nil then
 		hudGui:Destroy()
