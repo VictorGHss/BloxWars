@@ -1299,6 +1299,12 @@ end
 
 -- API de integração com GadgetClientController
 
+local function debugHookLog(stage: string, detail: string)
+	if localPlayer:GetAttribute("DebugZipHook") == true then
+		print(string.format("[ZipHook:%s] %s", stage, detail))
+	end
+end
+
 function MovementController.RequestZipHook(
 	aimOrigin: Vector3,
 	aimDirection: Vector3,
@@ -1347,10 +1353,12 @@ function MovementController.RequestZipHook(
 	motorState.Hook.RailEnd = nil
 	motorState.Mode = "HookPending"
 	motorState.ModeElapsed = 0
+	debugHookLog("Request", string.format("seq=%d epoch=%d", actionSeq, spawnEpoch))
 	return true
 end
 
 function MovementController.CancelZipHook()
+	debugHookLog("Cancel", string.format("mode=%s seq=%d", motorState.Mode, motorState.Hook.ActionSeq))
 	StateReducer.ReleaseHook(motorState, partSensor ~= nil and partSensor.SensedPart ~= nil, nil)
 	hideHookVisuals()
 end
@@ -1363,6 +1371,18 @@ function MovementController.OnZipHookCommit(payload: Types.ZipHookCommitPayload)
 		or payload.actionSeq ~= hook.ActionSeq
 		or payload.spawnEpoch ~= hook.SpawnEpoch
 	then
+		debugHookLog(
+			"CommitIgnored",
+			string.format(
+				"mode=%s active=%s seq=%s/%d epoch=%s/%d",
+				motorState.Mode,
+				tostring(hook.Active),
+				tostring(payload.actionSeq),
+				hook.ActionSeq,
+				tostring(payload.spawnEpoch),
+				hook.SpawnEpoch
+			)
+		)
 		return
 	end
 	if payload.mode == "EnemyPull" then
@@ -1401,16 +1421,22 @@ function MovementController.OnZipHookCommit(payload: Types.ZipHookCommitPayload)
 	end
 	hook.Mode = payload.mode
 	hook.Committed = true
+	debugHookLog("Commit", string.format("mode=%s seq=%d", payload.mode, hook.ActionSeq))
 end
 
-function MovementController.OnZipHookReject(actionSeq: number, _reason: string?)
+function MovementController.OnZipHookReject(actionSeq: number, reason: string?)
+	debugHookLog("Reject", string.format("seq=%d/%d reason=%s", actionSeq, motorState.Hook.ActionSeq, tostring(reason)))
 	if actionSeq ~= motorState.Hook.ActionSeq or motorState.Mode ~= "HookPending" then
 		return
 	end
 	MovementController.CancelZipHook()
 end
 
-function MovementController.OnZipHookRelease(_reason: string?, actionSeq: number?, spawnEpoch: number?)
+function MovementController.OnZipHookRelease(reason: string?, actionSeq: number?, spawnEpoch: number?)
+	debugHookLog(
+		"ServerRelease",
+		string.format("seq=%s/%d reason=%s", tostring(actionSeq), motorState.Hook.ActionSeq, tostring(reason))
+	)
 	if actionSeq == nil or actionSeq ~= motorState.Hook.ActionSeq or spawnEpoch ~= motorState.Hook.SpawnEpoch then
 		return
 	end
