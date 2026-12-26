@@ -22,20 +22,43 @@ type TroveLike = {
 	Destroy: (self: TroveLike) -> (),
 }
 
-local BASE_WALK_SPEED = 16
-local SPRINT_WALK_SPEED = 23
-local DEFAULT_JUMP_POWER = 50
-local EXHAUSTED_JUMP_POWER = 32
-local SLIDE_DURATION_SECONDS = 0.55
-local SLIDE_SPEED_NORMAL = 34
-local SLIDE_SPEED_EXHAUSTED = SLIDE_SPEED_NORMAL * 0.4
-local DIVE_DURATION_SECONDS = 0.65
-local DIVE_RECOVERY_EXHAUSTED = 0.35
-local DIVE_SPEED = 30
+local WALK_SPEED = Constants.WALK_SPEED
+local SPRINT_SPEED = Constants.SPRINT_SPEED
+local TAC_SPRINT_SPEED = Constants.TAC_SPRINT_SPEED
+local TAC_SPRINT_DELAY_SECONDS = 0.85
+local MIN_SPRINT_SPEED = 22
+
+local DEFAULT_JUMP_POWER = 52
+local EXHAUSTED_JUMP_POWER = 34
+
+local SLIDE_DURATION_SECONDS = 0.65
+local SLIDE_BURST_SPEED = Constants.SLIDE_BURST_SPEED
+local SLIDE_END_SPEED = 18
+local SLIDE_EXHAUSTED_FACTOR = 0.4
+local SLIDE_CANCEL_BUFFER_SECONDS = 0.08
+local SLIDE_CANCEL_JUMP_MOMENTUM = 24
+local SLIDE_CAM_OFFSET = -2.2
+local SLIDE_CAM_ROLL_RAD = math.rad(3.5)
+local STRAFE_CAM_ROLL_RAD = math.rad(1.2)
+local SLIDE_LINEAR_MAX_FORCE = 120000
+
+local DIVE_HOLD_THRESHOLD_SECONDS = 0.22
+local DIVE_HORIZONTAL_SPEED = Constants.DIVE_HORIZONTAL_SPEED
+local DIVE_VERTICAL_IMPULSE = Constants.DIVE_VERTICAL_IMPULSE
+local DIVE_AIR_MAX_SECONDS = 1.1
+local DIVE_RECOVERY_SECONDS = 0.35
+local DIVE_RECOVERY_EXHAUSTED_EXTRA = 0.3
+local DIVE_CAM_OFFSET = -2.2
+local DIVE_CAM_ROLL_RAD = math.rad(2.2)
+
 local VAULT_DURATION_SECONDS = 0.28
 local VAULT_MAX_HEIGHT = 2.2
 local VAULT_MIN_HEIGHT = 0.5
-local LOCKOUT_DURATION = (Constants.STAMINA_EXHAUSTION_LOCKOUT_MIN + Constants.STAMINA_EXHAUSTION_LOCKOUT_MAX) * 0.5
+
+local STAMINA_COST_SLIDE = 32
+local STAMINA_COST_JUMP = 28
+local STAMINA_COST_DIVE = 40
+local LOCKOUT_DURATION = Constants.STAMINA_EXHAUSTION_LOCKOUT_MIN
 local STAMINA_REGEN_PER_SEC = Constants.STAMINA_MAX / LOCKOUT_DURATION
 local SYNC_INTERVAL_SECONDS = 1 / 15
 
@@ -53,6 +76,10 @@ local function createFallbackTrove(): TroveLike
 	function trove:Add<T>(object: T, _cleanupMethod: string?): T
 		if type(object) == "function" then
 			table.insert(cleanups, object :: () -> ())
+		elseif typeof(object) == "Instance" then
+			table.insert(cleanups, function()
+				(object :: Instance):Destroy()
+			end)
 		end
 		return object
 	end
@@ -101,14 +128,35 @@ local stamina = Constants.STAMINA_MAX
 local isExhausted = false
 local exhaustedUntil = 0
 local lastAcrobaticTime = 0
+
 local sprintHeld = false
+local sprintElapsed = 0
 local moveSpeedModifier = 1.0
 
-local stateTimer = 0
+local crouchHoldActive = false
+local crouchHoldStart = 0
+
+local slideElapsed = 0
+local slideRemaining = 0
 local slideDirection = Vector3.zero
+local slideRollSign = 1
+local slideVelocity: LinearVelocity? = nil
+local slideAttachment: Attachment? = nil
+
+local divePhase: "None" | "Air" | "Recovery" = "None"
+local diveElapsed = 0
+local diveRecoveryRemaining = 0
+local diveHasLeftGround = false
 local diveDirection = Vector3.zero
+
+local vaultRemaining = 0
+local slideCancelRemaining = 0
+
 local currentCamOffset = 0
 local targetCamOffset = 0
+local currentCamRoll = 0
+local targetCamRoll = 0
+local currentHorizontalSpeed = 0
 local syncAccum = 0
 local isInitialized = false
 local isStarted = false
@@ -126,8 +174,75 @@ local function getCharacterParts(): (Model?, Humanoid?, BasePart?)
 	return character, humanoid, rootPart
 end
 
+local function getHorizontalDirection(humanoid: Humanoid, rootPart: BasePart): Vector3
+	local moveDir = humanoid.MoveDirection
+	local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if flatMove.Magnitude > 0.05 then
+		return flatMove.Unit
+	end
+
+	local camera = workspace.CurrentCamera
+	if camera ~= nil then
+		local camLook = camera.CFrame.LookVector
+		local flatCam = Vector3.new(camLook.X, 0, camLook.Z)
+		if flatCam.Magnitude > 0.05 then
+			return flatCam.Unit
+		end
+	end
+
+	local rootLook = rootPart.CFrame.LookVector
+	local flatRoot = Vector3.new(rootLook.X, 0, rootLook.Z)
+	if flatRoot.Magnitude > 0.05 then
+		return flatRoot.Unit
+	end
+
+	return Vector3.new(0, 0, -1)
+end
+
+local function computeSprintSpeed(): number
+	local baseSprint = if sprintElapsed >= TAC_SPRINT_DELAY_SECONDS then TAC_SPRINT_SPEED else SPRINT_SPEED
+	return math.max(MIN_SPRINT_SPEED, baseSprint * moveSpeedModifier)
+end
+
+local function clearSlideConstraint()
+	if slideVelocity ~= nil then
+		slideVelocity:Destroy()
+		slideVelocity = nil
+	end
+	if slideAttachment ~= nil then
+		slideAttachment:Destroy()
+		slideAttachment = nil
+	end
+end
+
+local function ensureSlideConstraint(rootPart: BasePart): LinearVelocity
+	clearSlideConstraint()
+
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "BloxWarsSlideAttachment"
+	attachment.Parent = rootPart
+
+	local linearVel = Instance.new("LinearVelocity")
+	linearVel.Name = "BloxWarsSlideVelocity"
+	linearVel.Attachment0 = attachment
+	linearVel.RelativeTo = Enum.ActuatorRelativeTo.World
+	linearVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	linearVel.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+	linearVel.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+	linearVel.MaxForce = SLIDE_LINEAR_MAX_FORCE
+	linearVel.PlaneVelocity = Vector2.zero
+	linearVel.Parent = rootPart
+
+	slideAttachment = attachment
+	slideVelocity = linearVel
+	return linearVel
+end
+
 local function consumeStamina(cost: number)
 	local now = os.clock()
+	if now - lastAcrobaticTime > Constants.STAMINA_COMBO_WINDOW_SECONDS then
+		stamina = math.min(Constants.STAMINA_MAX, stamina + 20)
+	end
 	lastAcrobaticTime = now
 
 	stamina = math.max(Constants.STAMINA_MIN, stamina - cost)
@@ -135,6 +250,15 @@ local function consumeStamina(cost: number)
 		isExhausted = true
 		exhaustedUntil = now + LOCKOUT_DURATION
 	end
+end
+
+local function canTriggerFastManeuver(humanoid: Humanoid, rootPart: BasePart): boolean
+	if currentState == "Sprint" or sprintHeld then
+		return true
+	end
+	local vel = rootPart.AssemblyLinearVelocity
+	local flatSpeed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+	return flatSpeed >= WALK_SPEED * 0.85 or humanoid.MoveDirection.Magnitude > 0.1
 end
 
 local function tryVault(): boolean
@@ -146,16 +270,16 @@ local function tryVault(): boolean
 		return false
 	end
 
-	local forward = rootPart.CFrame.LookVector
+	local forward = getHorizontalDirection(humanoid, rootPart)
 	local params = RaycastUtil.CreateParams({ character }, Enum.RaycastFilterType.Exclude, true, nil)
 	local lowOrigin = rootPart.Position - Vector3.new(0, 1.8, 0)
-	local lowHit = RaycastUtil.CastFiltered(lowOrigin, forward * 3.8, params)
+	local lowHit = RaycastUtil.CastFiltered(lowOrigin, forward * 4.0, params)
 	if lowHit == nil then
 		return false
 	end
 
 	local highOrigin = rootPart.Position + Vector3.new(0, VAULT_MAX_HEIGHT, 0)
-	local highHit = RaycastUtil.CastFiltered(highOrigin, forward * 3.8, params)
+	local highHit = RaycastUtil.CastFiltered(highOrigin, forward * 4.0, params)
 	if highHit ~= nil then
 		return false
 	end
@@ -171,75 +295,168 @@ local function tryVault(): boolean
 		return false
 	end
 
+	clearSlideConstraint()
 	currentState = "Vault"
-	stateTimer = VAULT_DURATION_SECONDS
+	vaultRemaining = VAULT_DURATION_SECONDS
 	targetCamOffset = 0.25
+	targetCamRoll = 0
 	rootPart.AssemblyLinearVelocity =
-		Vector3.new(forward.X * 20, math.clamp(22 + heightDelta * 6, 22, 34), forward.Z * 20)
+		Vector3.new(forward.X * 24, math.clamp(24 + heightDelta * 6, 24, 36), forward.Z * 24)
 	return true
 end
 
 local function startSlide()
 	local _, humanoid, rootPart = getCharacterParts()
-	if humanoid == nil or rootPart == nil or humanoid.FloorMaterial == Enum.Material.Air then
+	if humanoid == nil or rootPart == nil or humanoid.Health <= 0 then
+		return
+	end
+	if humanoid.FloorMaterial == Enum.Material.Air then
 		return
 	end
 	if currentState == "Slide" or currentState == "DolphinDive" or currentState == "Vault" then
 		return
 	end
-
-	local moveDir = humanoid.MoveDirection
-	if moveDir.Magnitude < 0.1 then
-		moveDir = rootPart.CFrame.LookVector
-	end
-	slideDirection = Vector3.new(moveDir.X, 0, moveDir.Z).Unit
-	consumeStamina(Constants.STAMINA_COSTS.Slide)
-	currentState = "Slide"
-	stateTimer = SLIDE_DURATION_SECONDS
-	targetCamOffset = -1.55
-end
-
-local function cancelSlide()
-	if currentState ~= "Slide" then
+	if not canTriggerFastManeuver(humanoid, rootPart) then
 		return
 	end
-	currentState = "SlideCancel"
-	stateTimer = 0.12
+
+	slideDirection = getHorizontalDirection(humanoid, rootPart)
+
+	local camera = workspace.CurrentCamera
+	if camera ~= nil then
+		local rightDot = camera.CFrame.RightVector:Dot(slideDirection)
+		slideRollSign = if rightDot >= 0 then -1 else 1
+	else
+		slideRollSign = 1
+	end
+
+	consumeStamina(STAMINA_COST_SLIDE)
+	currentState = "Slide"
+	slideElapsed = 0
+	slideRemaining = SLIDE_DURATION_SECONDS
+	targetCamOffset = SLIDE_CAM_OFFSET
+	targetCamRoll = SLIDE_CAM_ROLL_RAD * slideRollSign
+
+	local burstSpeed = SLIDE_BURST_SPEED * moveSpeedModifier
+	if isExhausted then
+		burstSpeed *= SLIDE_EXHAUSTED_FACTOR
+	end
+
+	local constraint = ensureSlideConstraint(rootPart)
+	constraint.PlaneVelocity = Vector2.new(slideDirection.X * burstSpeed, slideDirection.Z * burstSpeed)
+	local curVel = rootPart.AssemblyLinearVelocity
+	rootPart.AssemblyLinearVelocity =
+		Vector3.new(slideDirection.X * burstSpeed, curVel.Y, slideDirection.Z * burstSpeed)
+end
+
+local function performSlideCancel(mode: "Sprint" | "Jump" | "ADS")
+	if currentState ~= "Slide" or slideElapsed < SLIDE_CANCEL_BUFFER_SECONDS then
+		return
+	end
+
+	local _, humanoid, rootPart = getCharacterParts()
+	clearSlideConstraint()
+	crouchHoldActive = false
 	targetCamOffset = 0
+	targetCamRoll = 0
+	currentCamOffset = 0
+	currentCamRoll = 0
+
+	if mode == "Sprint" then
+		sprintHeld = true
+		currentState = "Sprint"
+		slideCancelRemaining = 0
+		if humanoid ~= nil and rootPart ~= nil then
+			local sprintSpd = computeSprintSpeed()
+			humanoid.WalkSpeed = sprintSpd
+			local curVel = rootPart.AssemblyLinearVelocity
+			rootPart.AssemblyLinearVelocity =
+				Vector3.new(slideDirection.X * sprintSpd, curVel.Y, slideDirection.Z * sprintSpd)
+		end
+	elseif mode == "Jump" then
+		currentState = "SlideCancel"
+		slideCancelRemaining = 0.1
+		if humanoid ~= nil and rootPart ~= nil then
+			local jumpPower = if isExhausted then EXHAUSTED_JUMP_POWER else DEFAULT_JUMP_POWER
+			humanoid.UseJumpPower = true
+			humanoid.JumpPower = jumpPower
+			humanoid.WalkSpeed = computeSprintSpeed()
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+			rootPart.AssemblyLinearVelocity = Vector3.new(
+				slideDirection.X * SLIDE_CANCEL_JUMP_MOMENTUM,
+				jumpPower,
+				slideDirection.Z * SLIDE_CANCEL_JUMP_MOMENTUM
+			)
+		end
+	else
+		currentState = "SlideCancel"
+		slideCancelRemaining = 0.06
+		if humanoid ~= nil then
+			humanoid.WalkSpeed = WALK_SPEED * moveSpeedModifier
+		end
+	end
 end
 
 local function startDolphinDive()
 	local _, humanoid, rootPart = getCharacterParts()
-	if humanoid == nil or rootPart == nil or humanoid.FloorMaterial == Enum.Material.Air then
+	if humanoid == nil or rootPart == nil or humanoid.Health <= 0 then
 		return
 	end
 	if currentState == "DolphinDive" or currentState == "Vault" then
 		return
 	end
-
-	local moveDir = humanoid.MoveDirection
-	if moveDir.Magnitude < 0.1 then
-		moveDir = rootPart.CFrame.LookVector
+	if humanoid.FloorMaterial == Enum.Material.Air and currentState ~= "Slide" then
+		return
 	end
-	diveDirection = Vector3.new(moveDir.X, 0, moveDir.Z).Unit
+
+	clearSlideConstraint()
+	crouchHoldActive = false
+	diveDirection = getHorizontalDirection(humanoid, rootPart)
+
+	local camera = workspace.CurrentCamera
+	local rollSign = 1
+	if camera ~= nil then
+		rollSign = if camera.CFrame.RightVector:Dot(diveDirection) >= 0 then -1 else 1
+	end
+
 	local wasExhausted = isExhausted
-	consumeStamina(Constants.STAMINA_COSTS.DolphinDive)
+	consumeStamina(STAMINA_COST_DIVE)
+
 	currentState = "DolphinDive"
-	stateTimer = DIVE_DURATION_SECONDS + (if wasExhausted then DIVE_RECOVERY_EXHAUSTED else 0)
-	targetCamOffset = -2.0
-	rootPart.AssemblyLinearVelocity = Vector3.new(diveDirection.X * DIVE_SPEED, 16, diveDirection.Z * DIVE_SPEED)
+	divePhase = "Air"
+	diveElapsed = 0
+	diveHasLeftGround = false
+	diveRecoveryRemaining = DIVE_RECOVERY_SECONDS + (if wasExhausted then DIVE_RECOVERY_EXHAUSTED_EXTRA else 0)
+	targetCamOffset = -0.8
+	targetCamRoll = DIVE_CAM_ROLL_RAD * rollSign
+
+	local horizSpeed = DIVE_HORIZONTAL_SPEED * (if wasExhausted then 0.72 else 1.0)
+	rootPart.AssemblyLinearVelocity =
+		Vector3.new(diveDirection.X * horizSpeed, DIVE_VERTICAL_IMPULSE, diveDirection.Z * horizSpeed)
 end
 
 local function stepMovement(dt: number)
 	local now = os.clock()
 	local _, humanoid, rootPart = getCharacterParts()
 
+	if crouchHoldActive then
+		if now - crouchHoldStart >= DIVE_HOLD_THRESHOLD_SECONDS then
+			crouchHoldActive = false
+			if humanoid ~= nil and rootPart ~= nil and canTriggerFastManeuver(humanoid, rootPart) then
+				startDolphinDive()
+			else
+				startSlide()
+			end
+		end
+	end
+
 	if isExhausted and now >= exhaustedUntil and stamina >= Constants.STAMINA_MAX * 0.99 then
 		isExhausted = false
 	end
 
+	-- Sprint e Tac-Sprint NUNCA drenam stamina
 	if currentState ~= "Slide" and currentState ~= "DolphinDive" then
-		if now - lastAcrobaticTime >= 0.45 and stamina < Constants.STAMINA_MAX then
+		if now - lastAcrobaticTime >= 0.35 and stamina < Constants.STAMINA_MAX then
 			stamina = math.min(Constants.STAMINA_MAX, stamina + STAMINA_REGEN_PER_SEC * dt)
 			if stamina >= Constants.STAMINA_MAX then
 				isExhausted = false
@@ -251,46 +468,114 @@ local function stepMovement(dt: number)
 		humanoid.UseJumpPower = true
 		humanoid.JumpPower = if isExhausted then EXHAUSTED_JUMP_POWER else DEFAULT_JUMP_POWER
 
+		local flatVel = rootPart.AssemblyLinearVelocity
+		currentHorizontalSpeed = Vector3.new(flatVel.X, 0, flatVel.Z).Magnitude
+
 		if currentState == "Slide" then
-			stateTimer -= dt
-			local slideSpeed = (if isExhausted then SLIDE_SPEED_EXHAUSTED else SLIDE_SPEED_NORMAL) * moveSpeedModifier
-			local currentVel = rootPart.AssemblyLinearVelocity
-			rootPart.AssemblyLinearVelocity =
-				Vector3.new(slideDirection.X * slideSpeed, currentVel.Y, slideDirection.Z * slideSpeed)
-			if stateTimer <= 0 then
-				currentState = if sprintHeld then "Sprint" else "Run"
-				targetCamOffset = 0
+			slideElapsed += dt
+			slideRemaining -= dt
+			sprintElapsed = 0
+
+			local progress = math.clamp(slideElapsed / SLIDE_DURATION_SECONDS, 0, 1)
+			local eased = 1 - ((1 - progress) ^ 2)
+			local startSpeed = SLIDE_BURST_SPEED * moveSpeedModifier
+			if isExhausted then
+				startSpeed *= SLIDE_EXHAUSTED_FACTOR
 			end
-		elseif currentState == "DolphinDive" or currentState == "Vault" then
-			stateTimer -= dt
-			if stateTimer <= 0 then
-				currentState = if sprintHeld then "Sprint" else "Run"
+			local slideSpeed = startSpeed + (SLIDE_END_SPEED - startSpeed) * eased
+
+			if slideVelocity ~= nil then
+				slideVelocity.PlaneVelocity = Vector2.new(slideDirection.X * slideSpeed, slideDirection.Z * slideSpeed)
+			else
+				local curVel = rootPart.AssemblyLinearVelocity
+				rootPart.AssemblyLinearVelocity =
+					Vector3.new(slideDirection.X * slideSpeed, curVel.Y, slideDirection.Z * slideSpeed)
+			end
+
+			targetCamOffset = SLIDE_CAM_OFFSET
+			targetCamRoll = SLIDE_CAM_ROLL_RAD * slideRollSign
+
+			if slideRemaining <= 0 then
+				clearSlideConstraint()
 				targetCamOffset = 0
+				targetCamRoll = 0
+				currentState = if sprintHeld then "Sprint" else "Run"
+			end
+		elseif currentState == "DolphinDive" then
+			diveElapsed += dt
+			sprintElapsed = 0
+
+			if divePhase == "Air" then
+				if humanoid.FloorMaterial == Enum.Material.Air then
+					diveHasLeftGround = true
+				end
+				local landed = diveHasLeftGround and humanoid.FloorMaterial ~= Enum.Material.Air and diveElapsed > 0.12
+				if landed or diveElapsed >= DIVE_AIR_MAX_SECONDS then
+					divePhase = "Recovery"
+					targetCamOffset = DIVE_CAM_OFFSET
+				end
+			else
+				diveRecoveryRemaining -= dt
+				humanoid.WalkSpeed = WALK_SPEED * 0.45
+				targetCamOffset = DIVE_CAM_OFFSET * math.clamp(diveRecoveryRemaining / DIVE_RECOVERY_SECONDS, 0, 1)
+				if diveRecoveryRemaining <= 0 then
+					divePhase = "None"
+					targetCamOffset = 0
+					targetCamRoll = 0
+					currentState = if sprintHeld then "Sprint" else "Run"
+				end
+			end
+		elseif currentState == "Vault" then
+			vaultRemaining -= dt
+			if vaultRemaining <= 0 then
+				targetCamOffset = 0
+				targetCamRoll = 0
+				currentState = if sprintHeld then "Sprint" else "Run"
 			end
 		elseif currentState == "SlideCancel" then
-			stateTimer -= dt
-			if stateTimer <= 0 then
-				currentState = if sprintHeld and humanoid.MoveDirection.Magnitude > 0.1 then "Sprint" else "Idle"
+			slideCancelRemaining -= dt
+			if slideCancelRemaining <= 0 then
 				targetCamOffset = 0
+				targetCamRoll = 0
+				currentState = if sprintHeld and humanoid.MoveDirection.Magnitude > 0.1 then "Sprint" else "Run"
 			end
 		else
 			local moving = humanoid.MoveDirection.Magnitude > 0.1
 			if moving and sprintHeld then
+				sprintElapsed += dt
 				currentState = "Sprint"
-				humanoid.WalkSpeed = SPRINT_WALK_SPEED * moveSpeedModifier
+				humanoid.WalkSpeed = computeSprintSpeed()
 			elseif moving then
+				sprintElapsed = 0
 				currentState = "Run"
-				humanoid.WalkSpeed = BASE_WALK_SPEED * moveSpeedModifier
+				humanoid.WalkSpeed = WALK_SPEED * moveSpeedModifier
 			else
+				sprintElapsed = 0
 				currentState = "Idle"
-				humanoid.WalkSpeed = BASE_WALK_SPEED * moveSpeedModifier
+				humanoid.WalkSpeed = WALK_SPEED * moveSpeedModifier
 			end
+
 			targetCamOffset = 0
+			local camera = workspace.CurrentCamera
+			if moving and camera ~= nil then
+				local strafeDot = camera.CFrame.RightVector:Dot(humanoid.MoveDirection)
+				targetCamRoll = -strafeDot * STRAFE_CAM_ROLL_RAD
+			else
+				targetCamRoll = 0
+			end
 		end
+	else
+		clearSlideConstraint()
+		currentHorizontalSpeed = 0
+		targetCamOffset = 0
+		targetCamRoll = 0
 	end
 
-	local lerpAlpha = math.clamp(dt * 12, 0, 1)
-	currentCamOffset += (targetCamOffset - currentCamOffset) * lerpAlpha
+	local offsetAlpha = math.clamp(dt * 15, 0, 1)
+	currentCamOffset += (targetCamOffset - currentCamOffset) * offsetAlpha
+
+	local rollAlpha = math.clamp(dt * 12, 0, 1)
+	currentCamRoll += (targetCamRoll - currentCamRoll) * rollAlpha
 
 	syncAccum += dt
 	if syncAccum >= SYNC_INTERVAL_SECONDS then
@@ -320,8 +605,20 @@ function MovementController.IsExhausted(): boolean
 	return isExhausted
 end
 
+function MovementController.IsSprinting(): boolean
+	return currentState == "Sprint"
+end
+
+function MovementController.GetHorizontalSpeed(): number
+	return currentHorizontalSpeed
+end
+
 function MovementController.GetCameraHeightOffset(): number
 	return currentCamOffset
+end
+
+function MovementController.GetCameraRollRadians(): number
+	return currentCamRoll
 end
 
 function MovementController.SetMoveSpeedModifier(mod: number)
@@ -330,7 +627,7 @@ end
 
 function MovementController.NotifyADSStarted()
 	if currentState == "Slide" then
-		cancelSlide()
+		performSlideCancel("ADS")
 	end
 end
 
@@ -364,20 +661,30 @@ function MovementController.Start()
 		end
 		local input = inputObj :: InputObject
 		if input.KeyCode == Enum.KeyCode.LeftShift then
-			sprintHeld = true
-		elseif input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then
-			if currentState == "Sprint" then
-				startSlide()
+			if currentState == "Slide" then
+				performSlideCancel("Sprint")
+			else
+				sprintHeld = true
 			end
-		elseif input.KeyCode == Enum.KeyCode.Z then
-			if currentState == "Sprint" then
+		elseif input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then
+			local _, humanoid, rootPart = getCharacterParts()
+			if currentState == "Slide" or currentState == "DolphinDive" or currentState == "Vault" then
+				return
+			end
+			if humanoid ~= nil and rootPart ~= nil and canTriggerFastManeuver(humanoid, rootPart) then
+				crouchHoldActive = true
+				crouchHoldStart = os.clock()
+			end
+		elseif input.KeyCode == Enum.KeyCode.LeftAlt then
+			local _, humanoid, rootPart = getCharacterParts()
+			if humanoid ~= nil and rootPart ~= nil and canTriggerFastManeuver(humanoid, rootPart) then
 				startDolphinDive()
 			end
 		elseif input.KeyCode == Enum.KeyCode.Space then
 			if currentState == "Slide" then
-				cancelSlide()
+				performSlideCancel("Jump")
 			elseif not tryVault() then
-				consumeStamina(Constants.STAMINA_COSTS.Jump)
+				consumeStamina(STAMINA_COST_JUMP)
 			end
 		end
 	end)
@@ -386,7 +693,22 @@ function MovementController.Start()
 		local input = inputObj :: InputObject
 		if input.KeyCode == Enum.KeyCode.LeftShift then
 			sprintHeld = false
+		elseif input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then
+			if crouchHoldActive then
+				local heldDuration = os.clock() - crouchHoldStart
+				crouchHoldActive = false
+				if heldDuration < DIVE_HOLD_THRESHOLD_SECONDS then
+					startSlide()
+				end
+			end
 		end
+	end)
+
+	trove:Connect(localPlayer.CharacterRemoving, function(_charObj: unknown)
+		clearSlideConstraint()
+		crouchHoldActive = false
+		divePhase = "None"
+		currentState = "Idle"
 	end)
 
 	trove:Connect(RunService.RenderStepped, function(dtObj: unknown)
@@ -395,6 +717,8 @@ function MovementController.Start()
 end
 
 function MovementController.Destroy()
+	clearSlideConstraint()
+	crouchHoldActive = false
 	local trove = controllerTrove
 	if trove ~= nil then
 		controllerTrove = nil
