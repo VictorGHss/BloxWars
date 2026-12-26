@@ -117,13 +117,14 @@ end
 local function attachSound(parent: Instance, soundKey: string, volume: number, playbackSpeed: number): Sound
 	local sound = Instance.new("Sound")
 	sound.Name = soundKey
-	sound.SoundId = ""
+	sound.SoundId = "rbxasset://sounds/collide.wav"
 	sound.Volume = volume
 	sound.PlaybackSpeed = playbackSpeed
 	sound.RollOffMode = Enum.RollOffMode.InverseTapered
 	sound.RollOffMaxDistance = MAX_SHAKE_DISTANCE
 	sound:SetAttribute("SoundKey", soundKey)
 	sound.Parent = parent
+	sound:Play()
 	return sound
 end
 
@@ -300,6 +301,9 @@ local function cachePartBaseline(part: BasePart)
 end
 
 local function getCrackFaces(part: BasePart): { Enum.NormalId }
+	if part.Size.Y <= part.Size.X and part.Size.Y <= part.Size.Z then
+		return { Enum.NormalId.Top, Enum.NormalId.Bottom }
+	end
 	if part.Size.Z > part.Size.X then
 		return { Enum.NormalId.Left, Enum.NormalId.Right }
 	end
@@ -329,13 +333,43 @@ local function addCrackLine(
 	frame.Parent = parent
 end
 
-local function updateCrackOverlay(part: BasePart, stage: number)
+local function updateCrackOverlay(part: BasePart, stage: number, impact: Vector3?)
 	local faces = getCrackFaces(part)
 	local clampedStage = math.clamp(stage, 1, 3)
 
 	for _, face in ipairs(faces) do
-		local width = if face == Enum.NormalId.Left or face == Enum.NormalId.Right then part.Size.Z else part.Size.X
-		local scale = math.clamp(math.min(width, part.Size.Y) / 3, 0.1, 2)
+		local horizontal = face == Enum.NormalId.Top or face == Enum.NormalId.Bottom
+		local side = face == Enum.NormalId.Left or face == Enum.NormalId.Right
+		local width = if side then part.Size.Z else part.Size.X
+		local height = if horizontal then part.Size.Z else part.Size.Y
+		local p = if impact then part.CFrame:PointToObjectSpace(impact) else Vector3.zero
+		local u = if side then p.Z / math.max(width, 0.01) else p.X / math.max(width, 0.01)
+		local v = if horizontal then p.Z / math.max(height, 0.01) else -p.Y / math.max(height, 0.01)
+		local centerU, centerV = math.clamp(0.5 + u, 0.05, 0.95), math.clamp(0.5 + v, 0.05, 0.95)
+		local scale = math.clamp(math.min(width, height) / 3, 0.1, 2)
+		local function localLine(
+			parent: Instance,
+			lineScale: number,
+			name: string,
+			x: number,
+			y: number,
+			length: number,
+			thickness: number,
+			rotation: number,
+			transparency: number
+		)
+			addCrackLine(
+				parent,
+				lineScale,
+				name,
+				x + centerU - 0.5,
+				y + centerV - 0.5,
+				length,
+				thickness,
+				rotation,
+				transparency
+			)
+		end
 		local guiName = CRACK_OVERLAY_NAME .. "_" .. face.Name
 		local existing = part:FindFirstChild(guiName)
 		local gui: SurfaceGui
@@ -355,25 +389,25 @@ local function updateCrackOverlay(part: BasePart, stage: number)
 		end
 
 		if clampedStage == 1 then
-			addCrackLine(gui, scale, "Crack1", 0.44, 0.48, 22, 2, 28, 0.28)
-			addCrackLine(gui, scale, "Crack2", 0.58, 0.55, 18, 2, -36, 0.32)
+			localLine(gui, scale, "Crack1", 0.44, 0.48, 22, 2, 28, 0.28)
+			localLine(gui, scale, "Crack2", 0.58, 0.55, 18, 2, -36, 0.32)
 		elseif clampedStage == 2 then
-			addCrackLine(gui, scale, "Crack1", 0.40, 0.44, 28, 3, 24, 0.18)
-			addCrackLine(gui, scale, "Crack2", 0.60, 0.56, 26, 3, -32, 0.2)
-			addCrackLine(gui, scale, "Crack3", 0.52, 0.36, 22, 2, 74, 0.24)
-			addCrackLine(gui, scale, "Crack4", 0.46, 0.66, 20, 2, -62, 0.26)
+			localLine(gui, scale, "Crack1", 0.40, 0.44, 28, 3, 24, 0.18)
+			localLine(gui, scale, "Crack2", 0.60, 0.56, 26, 3, -32, 0.2)
+			localLine(gui, scale, "Crack3", 0.52, 0.36, 22, 2, 74, 0.24)
+			localLine(gui, scale, "Crack4", 0.46, 0.66, 20, 2, -62, 0.26)
 		else
-			addCrackLine(gui, scale, "Crack1", 0.38, 0.44, 34, 4, 22, 0.1)
-			addCrackLine(gui, scale, "Crack2", 0.62, 0.56, 32, 4, -34, 0.1)
-			addCrackLine(gui, scale, "Crack3", 0.50, 0.34, 28, 3, 76, 0.14)
-			addCrackLine(gui, scale, "Crack4", 0.46, 0.68, 26, 3, -64, 0.14)
-			addCrackLine(gui, scale, "Crack5", 0.30, 0.60, 24, 3, -18, 0.18)
-			addCrackLine(gui, scale, "Crack6", 0.68, 0.38, 22, 3, 42, 0.18)
+			localLine(gui, scale, "Crack1", 0.38, 0.44, 34, 4, 22, 0.1)
+			localLine(gui, scale, "Crack2", 0.62, 0.56, 32, 4, -34, 0.1)
+			localLine(gui, scale, "Crack3", 0.50, 0.34, 28, 3, 76, 0.14)
+			localLine(gui, scale, "Crack4", 0.46, 0.68, 26, 3, -64, 0.14)
+			localLine(gui, scale, "Crack5", 0.30, 0.60, 24, 3, -18, 0.18)
+			localLine(gui, scale, "Crack6", 0.68, 0.38, 22, 3, 42, 0.18)
 
 			local smudge = Instance.new("Frame")
 			smudge.Name = "ImpactSmudge"
 			smudge.AnchorPoint = Vector2.new(0.5, 0.5)
-			smudge.Position = UDim2.fromScale(0.5, 0.5)
+			smudge.Position = UDim2.fromScale(centerU, centerV)
 			smudge.Size = UDim2.fromOffset(18 * scale, 18 * scale)
 			smudge.BackgroundColor3 = Color3.fromRGB(22, 18, 16)
 			smudge.BackgroundTransparency = 0.28
@@ -415,7 +449,7 @@ local function applyMicroRecoil(part: BasePart)
 	end)
 end
 
-local function applyProgressiveDamage(part: BasePart, stage: number)
+local function applyProgressiveDamage(part: BasePart, stage: number, impact: Vector3?)
 	cachePartBaseline(part)
 	local baseColor = originalColors[part]
 	if baseColor ~= nil then
@@ -428,7 +462,7 @@ local function applyProgressiveDamage(part: BasePart, stage: number)
 		part.Color = baseColor:Lerp(DAMAGE_TINT_COLOR, alpha)
 	end
 
-	updateCrackOverlay(part, stage)
+	updateCrackOverlay(part, stage, impact)
 	applyMicroRecoil(part)
 end
 
@@ -490,7 +524,7 @@ local function handleChunkDamaged(payload: { [string]: unknown })
 		extractNumber(payload, "DamageStage", extractNumber(payload, "stage", extractNumber(payload, "Stage", 1)))
 	)
 	if part ~= nil and stage > 0 then
-		applyProgressiveDamage(part, stage)
+		applyProgressiveDamage(part, stage, extractVector3(payload, "ImpactPos"))
 	end
 
 	local position = getVisibleImpactPosition(payload)
@@ -600,6 +634,128 @@ local function handleTerrainDug(payload: { [string]: unknown })
 	attachSound(anchor, "TerrainDig", 0.6, rng:NextNumber(0.92, 1.12))
 end
 
+type VoxelDebris = {
+	Frame: CFrame,
+	Size: Vector3,
+	Color: Color3,
+	Material: Enum.Material,
+	Variant: string,
+	Center: Vector3,
+}
+local pendingVoxels: { VoxelDebris } = {}
+local activeVoxels = 0
+local MAX_ACTIVE_VOXELS = 72
+local MAX_PENDING_VOXELS = 144
+local VOXELS_PER_FRAME = 10
+
+local function queueVoxels(payload: { [string]: unknown })
+	local center = extractVector3(payload, "center")
+	local boxes = payload.RemovedBoxes
+	local camera = Workspace.CurrentCamera
+	if
+		not center
+		or type(boxes) ~= "table"
+		or not camera
+		or (camera.CFrame.Position - center).Magnitude > MAX_SHAKE_DISTANCE
+	then
+		return
+	end
+	local entries = boxes :: { unknown }
+	local available = MAX_PENDING_VOXELS - #pendingVoxels
+	local stride = math.max(1, math.ceil(#entries / math.max(available, 1)))
+	local perBox = math.max(1, math.floor(available / math.max(1, math.min(#entries, available))))
+	for index = 1, #entries, stride do
+		if #pendingVoxels >= MAX_PENDING_VOXELS then
+			break
+		end
+		local raw = entries[index]
+		if type(raw) ~= "table" then
+			continue
+		end
+		local box = raw :: { [string]: unknown }
+		local frame, size = box.CFrame, box.Size
+		if typeof(frame) ~= "CFrame" or typeof(size) ~= "Vector3" then
+			continue
+		end
+		local dimensions = size :: Vector3
+		if dimensions.X <= 0 or dimensions.Y <= 0 or dimensions.Z <= 0 then
+			continue
+		end
+		local nx = math.max(1, math.ceil(dimensions.X / 3))
+		local ny = math.max(1, math.ceil(dimensions.Y / 3))
+		local nz = math.max(1, math.ceil(dimensions.Z / 3))
+		local cell = Vector3.new(dimensions.X / nx, dimensions.Y / ny, dimensions.Z / nz)
+		local total = nx * ny * nz
+		local samples = math.min(total, perBox, MAX_PENDING_VOXELS - #pendingVoxels)
+		for sample = 0, samples - 1 do
+			-- Sample evenly across the removed volume when the effects budget is tight.
+			local n = math.min(total - 1, math.floor((sample + 0.5) * total / samples))
+			local x = n % nx
+			local y = math.floor(n / nx) % ny
+			local z = math.floor(n / (nx * ny))
+			local offset = Vector3.new((x + 0.5) * cell.X, (y + 0.5) * cell.Y, (z + 0.5) * cell.Z) - dimensions / 2
+			table.insert(pendingVoxels, {
+				Frame = (frame :: CFrame) * CFrame.new(offset),
+				Size = cell,
+				Color = extractColor(box, "Color", Color3.fromRGB(145, 138, 128)),
+				Material = extractMaterial(box, "Material", Enum.Material.Concrete),
+				Variant = extractString(box, "MaterialVariant") or "",
+				Center = center,
+			})
+		end
+	end
+	local anchor = createAnchorPart(center, 1.1)
+	emitDustBurst(anchor, Color3.fromRGB(155, 145, 135), 18, 0.8, 2.5, 5, 16, 0.2, 0.7, true)
+	attachSound(anchor, "ChunkRupture", 0.75, rng:NextNumber(0.85, 1.05))
+	startCameraShake(center, 0.18, 0.3)
+end
+
+local function stepVoxels()
+	if activeVoxels >= MAX_ACTIVE_VOXELS then
+		return
+	end
+	local folder = effectsFolder
+	if not folder then
+		return
+	end
+	local count = math.min(VOXELS_PER_FRAME, MAX_ACTIVE_VOXELS - activeVoxels, #pendingVoxels)
+	for _ = 1, count do
+		local item = table.remove(pendingVoxels, 1) :: VoxelDebris
+		local part = Instance.new("Part")
+		part.Name = "VoxelDebris"
+		part.Size = item.Size
+		part.CFrame = item.Frame
+		part.Color = item.Color
+		part.Material = item.Material
+		part.MaterialVariant = item.Variant
+		part.Anchored = false
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Massless = true
+		part.Parent = folder
+		local direction = part.Position - item.Center
+		if direction.Magnitude < 0.1 then
+			direction = Vector3.new(rng:NextNumber(-1, 1), 1, rng:NextNumber(-1, 1))
+		end
+		part.AssemblyLinearVelocity = direction.Unit * rng:NextNumber(12, 28) + Vector3.new(0, rng:NextNumber(4, 10), 0)
+		part.AssemblyAngularVelocity =
+			Vector3.new(rng:NextNumber(-12, 12), rng:NextNumber(-12, 12), rng:NextNumber(-12, 12))
+		activeVoxels += 1
+		part.Destroying:Once(function()
+			activeVoxels = math.max(0, activeVoxels - 1)
+		end)
+		task.delay(1.8, function()
+			if part.Parent then
+				local tween = game:GetService("TweenService"):Create(part, TweenInfo.new(0.7), { Transparency = 1 })
+				tween:Play()
+			end
+		end)
+		Debris:AddItem(part, 2.5)
+	end
+end
+
 local function onDestructionEvent(rawPayload: unknown)
 	if typeof(rawPayload) ~= "table" then
 		return
@@ -609,7 +765,9 @@ local function onDestructionEvent(rawPayload: unknown)
 	local eventType = extractString(payload, "eventType")
 	local action = extractString(payload, "Action")
 
-	if action == "Hit" or eventType == "ChunkDamaged" then
+	if eventType == "VoxelCarved" then
+		queueVoxels(payload)
+	elseif action == "Hit" or eventType == "ChunkDamaged" then
 		handleChunkDamaged(payload)
 	elseif action == "Break" or eventType == "ChunkDestroyed" then
 		handleChunkDestroyed(payload)
@@ -687,6 +845,7 @@ function DestructionVFXController.Start()
 	local destructionRemote = Remotes.GetRemoteEvent("Destruction_Damage")
 	local terrainRemote = Remotes.GetRemoteEvent("Terrain_DigRequest")
 
+	trove:Add(RunService.Heartbeat:Connect(stepVoxels))
 	trove:Add(destructionRemote.OnClientEvent:Connect(onDestructionEvent))
 	trove:Add(terrainRemote.OnClientEvent:Connect(onTerrainEvent))
 end
@@ -700,6 +859,8 @@ function DestructionVFXController.Destroy()
 	end
 
 	effectsFolder = nil
+	table.clear(pendingVoxels)
+	activeVoxels = 0
 	initialized = false
 	started = false
 end

@@ -195,13 +195,9 @@ local function buildDestructibleHouse(position: Vector3, parent: Folder): (Model
 	local wallHeight = 12
 	local wallThickness = 1.5
 	local foundationHeight = 1
-	local cols = 4
-	local rows = 3
-
-	local chunkWidth = width / cols
-	local chunkHeight = wallHeight / rows
 	local floorTopY = position.Y + foundationHeight
-
+	local chunkHeight = wallHeight / 3
+	local halfD = (depth - wallThickness) * 0.5
 	local foundation = createPart(
 		"Foundation",
 		Vector3.new(width + 2, foundationHeight, depth + 2),
@@ -219,50 +215,50 @@ local function buildDestructibleHouse(position: Vector3, parent: Folder): (Model
 	markGenerated(wallsFolder)
 	wallsFolder.Parent = house
 
-	local function addWallGrid(
-		wallName: string,
-		startCenter: Vector3,
-		axisRight: Vector3,
-		isXAligned: boolean,
-		skipDoorway: boolean
-	)
-		for row = 1, rows do
-			for col = 1, cols do
-				if skipDoorway and (row == 1 or row == 2) and (col == 2 or col == 3) then
-					continue
-				end
-
-				local offsetAlong = ((col - 0.5) - (cols * 0.5)) * chunkWidth
-				local offsetUp = ((row - 0.5) * chunkHeight)
-				local chunkPos = startCenter + axisRight * offsetAlong + Vector3.new(0, offsetUp, 0)
-				local chunkSize = if isXAligned
-					then Vector3.new(chunkWidth - 0.05, chunkHeight - 0.05, wallThickness)
-					else Vector3.new(wallThickness, chunkHeight - 0.05, chunkWidth - 0.05)
-
-				local chunk = createPart(
-					string.format("Chunk_%s_%d_%d", wallName, row, col),
-					chunkSize,
-					CFrame.new(chunkPos),
-					Color3.fromRGB(186, 152, 122),
-					Enum.Material.Brick,
-					wallsFolder
-				)
-				chunk:SetAttribute("DestructibleChunk", true)
-				chunk:SetAttribute("MaxHP", 100)
-				chunk:SetAttribute("HP", 100)
-				chunk:SetAttribute("SledgehammerHits", 4)
-				chunk:SetAttribute("StructureType", "House")
-			end
-		end
+	local function panel(name: string, size: Vector3, offset: Vector3)
+		local wall = createPart(
+			name,
+			size,
+			CFrame.new(position.X + offset.X, floorTopY + offset.Y, position.Z + offset.Z),
+			Color3.fromRGB(186, 152, 122),
+			Enum.Material.Brick,
+			wallsFolder
+		)
+		wall:SetAttribute("DestructibleChunk", true)
+		wall:SetAttribute("MaxHP", 100)
+		wall:SetAttribute("HP", 100)
+		wall:SetAttribute("StructureType", "House")
 	end
 
-	local halfW = (width - wallThickness) * 0.5
-	local halfD = (depth - wallThickness) * 0.5
-
-	addWallGrid("Front", Vector3.new(position.X, floorTopY, position.Z + halfD), Vector3.xAxis, true, true)
-	addWallGrid("Back", Vector3.new(position.X, floorTopY, position.Z - halfD), Vector3.xAxis, true, false)
-	addWallGrid("Left", Vector3.new(position.X - halfW, floorTopY, position.Z), Vector3.zAxis, false, false)
-	addWallGrid("Right", Vector3.new(position.X + halfW, floorTopY, position.Z), Vector3.zAxis, false, false)
+	local doorWidth, doorHeight = 6, 8
+	local sideWidth = (width - doorWidth) / 2
+	panel(
+		"Front_Left",
+		Vector3.new(sideWidth, wallHeight, wallThickness),
+		Vector3.new(-(doorWidth + sideWidth) / 2, wallHeight / 2, halfD)
+	)
+	panel(
+		"Front_Right",
+		Vector3.new(sideWidth, wallHeight, wallThickness),
+		Vector3.new((doorWidth + sideWidth) / 2, wallHeight / 2, halfD)
+	)
+	panel(
+		"Front_Lintel",
+		Vector3.new(doorWidth, wallHeight - doorHeight, wallThickness),
+		Vector3.new(0, doorHeight + (wallHeight - doorHeight) / 2, halfD)
+	)
+	panel("Back", Vector3.new(width, wallHeight, wallThickness), Vector3.new(0, wallHeight / 2, -halfD))
+	local halfW = (width - wallThickness) / 2
+	panel(
+		"Left",
+		Vector3.new(wallThickness, wallHeight, depth - 2 * wallThickness),
+		Vector3.new(-halfW, wallHeight / 2, 0)
+	)
+	panel(
+		"Right",
+		Vector3.new(wallThickness, wallHeight, depth - 2 * wallThickness),
+		Vector3.new(halfW, wallHeight / 2, 0)
+	)
 
 	local roof = createPart(
 		"Roof",
@@ -272,7 +268,9 @@ local function buildDestructibleHouse(position: Vector3, parent: Folder): (Model
 		Enum.Material.Slate,
 		house
 	)
-	roof:SetAttribute("Destructible", false)
+	roof:SetAttribute("DestructibleChunk", true)
+	roof:SetAttribute("MaxHP", 100)
+	roof:SetAttribute("HP", 100)
 
 	house.Parent = parent
 
@@ -322,7 +320,10 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		Enum.Material.Concrete,
 		building
 	)
-	floor2Slab:SetAttribute("Destructible", false)
+	floor2Slab:SetAttribute("DestructibleChunk", true)
+	floor2Slab:SetAttribute("MaxHP", 150)
+	floor2Slab:SetAttribute("HP", 150)
+	floor2Slab:SetAttribute("StructureType", "BuildingWall")
 
 	local roofSlab = createPart(
 		"Roof_Slab",
@@ -332,7 +333,10 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		Enum.Material.Concrete,
 		building
 	)
-	roofSlab:SetAttribute("Destructible", false)
+	roofSlab:SetAttribute("DestructibleChunk", true)
+	roofSlab:SetAttribute("MaxHP", 150)
+	roofSlab:SetAttribute("HP", 150)
+	roofSlab:SetAttribute("StructureType", "BuildingWall")
 
 	local wallsFolder = Instance.new("Folder")
 	wallsFolder.Name = "Walls"
@@ -345,80 +349,55 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	columnsFolder.Parent = building
 
 	local function addFloorWalls(floorIndex: number, baseY: number)
-		local colsX = 6
-		local colsZ = 4
-		local rows = 2
-		local panelWidthX = width / colsX
-		local panelWidthZ = depth / colsZ
-		local panelHeight = floorHeight / rows
-		local halfW = (width - wallThickness) * 0.5
-		local halfD = (depth - wallThickness) * 0.5
-
-		for row = 1, rows do
-			local y = baseY + (row - 0.5) * panelHeight
-			for col = 1, colsX do
-				local x = position.X + ((col - 0.5) - colsX * 0.5) * panelWidthX
-
-				local isEntrance = floorIndex == 1 and (col == 3 or col == 4)
-				if not isEntrance then
-					local frontChunk = createPart(
-						string.format("Wall_F%d_Front_%d_%d", floorIndex, row, col),
-						Vector3.new(panelWidthX - 0.05, panelHeight - 0.05, wallThickness),
-						CFrame.new(x, y, position.Z + halfD),
-						Color3.fromRGB(168, 172, 178),
-						Enum.Material.Concrete,
-						wallsFolder
-					)
-					frontChunk:SetAttribute("DestructibleChunk", true)
-					frontChunk:SetAttribute("MaxHP", 150)
-					frontChunk:SetAttribute("HP", 150)
-					frontChunk:SetAttribute("StructureType", "BuildingWall")
-				end
-
-				local backChunk = createPart(
-					string.format("Wall_F%d_Back_%d_%d", floorIndex, row, col),
-					Vector3.new(panelWidthX - 0.05, panelHeight - 0.05, wallThickness),
-					CFrame.new(x, y, position.Z - halfD),
-					Color3.fromRGB(168, 172, 178),
-					Enum.Material.Concrete,
-					wallsFolder
-				)
-				backChunk:SetAttribute("DestructibleChunk", true)
-				backChunk:SetAttribute("MaxHP", 150)
-				backChunk:SetAttribute("HP", 150)
-				backChunk:SetAttribute("StructureType", "BuildingWall")
-			end
-
-			for col = 1, colsZ do
-				local z = position.Z + ((col - 0.5) - colsZ * 0.5) * panelWidthZ
-
-				local leftChunk = createPart(
-					string.format("Wall_F%d_Left_%d_%d", floorIndex, row, col),
-					Vector3.new(wallThickness, panelHeight - 0.05, panelWidthZ - 0.05),
-					CFrame.new(position.X - halfW, y, z),
-					Color3.fromRGB(168, 172, 178),
-					Enum.Material.Concrete,
-					wallsFolder
-				)
-				leftChunk:SetAttribute("DestructibleChunk", true)
-				leftChunk:SetAttribute("MaxHP", 150)
-				leftChunk:SetAttribute("HP", 150)
-				leftChunk:SetAttribute("StructureType", "BuildingWall")
-
-				local rightChunk = createPart(
-					string.format("Wall_F%d_Right_%d_%d", floorIndex, row, col),
-					Vector3.new(wallThickness, panelHeight - 0.05, panelWidthZ - 0.05),
-					CFrame.new(position.X + halfW, y, z),
-					Color3.fromRGB(168, 172, 178),
-					Enum.Material.Concrete,
-					wallsFolder
-				)
-				rightChunk:SetAttribute("DestructibleChunk", true)
-				rightChunk:SetAttribute("MaxHP", 150)
-				rightChunk:SetAttribute("HP", 150)
-				rightChunk:SetAttribute("StructureType", "BuildingWall")
-			end
+		local color = Color3.fromRGB(168, 172, 178)
+		local function panel(name: string, size: Vector3, offset: Vector3)
+			local wall = createPart(
+				"Wall_F" .. tostring(floorIndex) .. "_" .. name,
+				size,
+				CFrame.new(position.X + offset.X, baseY + offset.Y, position.Z + offset.Z),
+				color,
+				Enum.Material.Concrete,
+				wallsFolder
+			)
+			wall:SetAttribute("DestructibleChunk", true)
+			wall:SetAttribute("MaxHP", 150)
+			wall:SetAttribute("HP", 150)
+			wall:SetAttribute("StructureType", "BuildingWall")
 		end
+		local halfD = (depth - wallThickness) / 2
+		local halfW = (width - wallThickness) / 2
+		if floorIndex == 1 then
+			local doorWidth, doorHeight = 8, 8
+			local side = (width - doorWidth) / 2
+			panel(
+				"Front_Left",
+				Vector3.new(side, floorHeight, wallThickness),
+				Vector3.new(-(doorWidth + side) / 2, floorHeight / 2, halfD)
+			)
+			panel(
+				"Front_Right",
+				Vector3.new(side, floorHeight, wallThickness),
+				Vector3.new((doorWidth + side) / 2, floorHeight / 2, halfD)
+			)
+			panel(
+				"Front_Lintel",
+				Vector3.new(doorWidth, floorHeight - doorHeight, wallThickness),
+				Vector3.new(0, doorHeight + (floorHeight - doorHeight) / 2, halfD)
+			)
+		else
+			panel("Front", Vector3.new(width, floorHeight, wallThickness), Vector3.new(0, floorHeight / 2, halfD))
+		end
+		panel("Back", Vector3.new(width, floorHeight, wallThickness), Vector3.new(0, floorHeight / 2, -halfD))
+		panel(
+			"Left",
+			Vector3.new(wallThickness, floorHeight, depth - 2 * wallThickness),
+			Vector3.new(-halfW, floorHeight / 2, 0)
+		)
+		panel(
+			"Right",
+			Vector3.new(wallThickness, floorHeight, depth - 2 * wallThickness),
+			Vector3.new(halfW, floorHeight / 2, 0)
+		)
 	end
 
 	addFloorWalls(1, floor1BaseY)
