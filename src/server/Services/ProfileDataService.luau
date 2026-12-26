@@ -15,11 +15,7 @@ export type ClassLoadout = ProfileTypes.ClassLoadout
 export type GunsmithPreset = ProfileTypes.GunsmithPreset
 
 type TroveLike = {
-	Connect: (
-		self: TroveLike,
-		signal: RBXScriptSignal,
-		callback: (...unknown) -> ()
-	) -> RBXScriptConnection,
+	Connect: (self: TroveLike, signal: RBXScriptSignal, callback: (...unknown) -> ()) -> RBXScriptConnection,
 	Add: <T>(self: TroveLike, object: T, cleanupMethod: string?) -> T,
 	Destroy: (self: TroveLike) -> (),
 }
@@ -64,13 +60,13 @@ local DEFAULT_WAIT_TIMEOUT_SECONDS = 15
 
 local function makeDefaultGunsmithPreset(): GunsmithPreset
 	return {
-		Barrel = "Default",
-		Stock = "Default",
+		Barrel = "DefaultBarrel",
+		Stock = "DefaultStock",
 		PlusPresets = {
 			Optic = { "IronSights" },
-			Muzzle = { "Standard" },
-			Underbarrel = { "None" },
-			MagAmmo = { "StandardMag" },
+			Muzzle = { "DefaultMuzzle" },
+			Underbarrel = { "DefaultUnderbarrel" },
+			MagAmmo = { "DefaultMag" },
 		},
 		EquippedCamoId = nil,
 	}
@@ -105,12 +101,12 @@ local DEFAULT_PROFILE_TEMPLATE: PlayerProfile = {
 		Recon = { Level = 1, XP = 0, ActivePath = nil },
 	},
 	Loadouts = {
-		Assault = makeDefaultClassLoadout("M4A1", "M9", "FragM67", { "Defibrillator", "MedBag" }),
-		Engineer = makeDefaultClassLoadout("MP-5A", "M9", "FragM67", { "RepairTorch", "RPG7" }),
-		Support = makeDefaultClassLoadout("M249_SAW", "M9", "FragM67", { "AmmoBox", "FortificationTool" }),
-		Recon = makeDefaultClassLoadout("M40A5", "M9", "ThrowingKnife", { "SpawnBeacon", "Zipline" }),
+		Assault = makeDefaultClassLoadout("MP-5A", "M9", "FragM67", { "Defibrillator", "MedBag" }),
+		Engineer = makeDefaultClassLoadout("M4A1", "M9", "FragM67", { "RepairTool", "RPG7" }),
+		Support = makeDefaultClassLoadout("M249 SAW", "M9", "FragM67", { "AmmoCrate", "FreeFortifications" }),
+		Recon = makeDefaultClassLoadout("M40A5", "M9", "ThrowingKnife", { "SpawnBeacon", "BidirectionalZipline" }),
 	},
-	ScorestreakSlots = { "UAV", "ArtilleryStrike", "AttackHelicopter" },
+	ScorestreakSlots = { "UAV", "ArtilleryBarrage", "AttackHelicopter" },
 	CamoProgress = {},
 	BattlePass = {
 		SeasonId = 1,
@@ -199,8 +195,8 @@ local function createFallbackSignal<T...>(): SignalLike<T...>
 
 	function signal:Connect(callback: (T...) -> ()): SignalConnectionLike
 		listeners[callback] = true
-		local connection = {}
-		function connection:Disconnect()
+		local connection = {} :: SignalConnectionLike
+		connection.Disconnect = function(_conn: SignalConnectionLike)
 			listeners[callback] = nil
 		end
 		return connection
@@ -312,10 +308,7 @@ local function createInternalMockStore(template: PlayerProfile): ProfileStoreHan
 
 	local store = {} :: ProfileStoreHandleLike
 
-	function store:StartSessionAsync(
-		key: string,
-		params: { Cancel: (() -> boolean)? }?
-	): ProfileSessionLike?
+	function store:StartSessionAsync(key: string, params: { Cancel: (() -> boolean)? }?): ProfileSessionLike?
 		if params ~= nil and params.Cancel ~= nil and params.Cancel() then
 			return nil
 		end
@@ -341,13 +334,13 @@ local function createInternalMockStore(template: PlayerProfile): ProfileStoreHan
 		session.Data = (rawData :: unknown) :: PlayerProfile
 		session.OnSessionEnd = onSessionEnd :: SignalLike<>
 
-		function session:AddUserId(_userId: number)
+		session.AddUserId = function(_session: ProfileSessionLike, _userId: number)
 			-- Sem operação adicional no mock em memória.
 		end
 
-		function session:Reconcile()
+		session.Reconcile = function(targetSession: ProfileSessionLike)
 			local templateMap = (template :: unknown) :: { [string]: unknown }
-			local dataMap = (session.Data :: unknown) :: { [string]: unknown }
+			local dataMap = (targetSession.Data :: unknown) :: { [string]: unknown }
 			for fieldKey, fieldValue in pairs(templateMap) do
 				if dataMap[fieldKey] == nil then
 					if type(fieldValue) == "table" then
@@ -359,12 +352,12 @@ local function createInternalMockStore(template: PlayerProfile): ProfileStoreHan
 			end
 		end
 
-		function session:EndSession()
+		session.EndSession = function(targetSession: ProfileSessionLike)
 			if ended then
 				return
 			end
 			ended = true
-			savedRecords[key] = deepCopyTable((session.Data :: unknown) :: { [string]: unknown })
+			savedRecords[key] = deepCopyTable((targetSession.Data :: unknown) :: { [string]: unknown })
 			activeLocks[key] = nil
 			onSessionEnd:Fire()
 			onSessionEnd:Destroy()
@@ -670,14 +663,14 @@ function ProfileDataService.RunSelfTest(): (boolean, string)
 	if defaultProfile.SchemaVersion ~= CURRENT_SCHEMA_VERSION then
 		return false, "SchemaVersion padrão inválida."
 	end
-	if defaultProfile.Loadouts.Assault.PrimaryWeaponId ~= "M4A1" then
-		return false, "Arma inicial de Assault esperada: M4A1."
+	if defaultProfile.Loadouts.Assault.PrimaryWeaponId ~= "MP-5A" then
+		return false, "Arma inicial de Assault esperada: MP-5A."
 	end
-	if defaultProfile.Loadouts.Engineer.PrimaryWeaponId ~= "MP-5A" then
-		return false, "Arma inicial de Engineer esperada: MP-5A."
+	if defaultProfile.Loadouts.Engineer.PrimaryWeaponId ~= "M4A1" then
+		return false, "Arma inicial de Engineer esperada: M4A1."
 	end
-	if defaultProfile.Loadouts.Support.PrimaryWeaponId ~= "M249_SAW" then
-		return false, "Arma inicial de Support esperada: M249_SAW."
+	if defaultProfile.Loadouts.Support.PrimaryWeaponId ~= "M249 SAW" then
+		return false, "Arma inicial de Support esperada: M249 SAW."
 	end
 	if defaultProfile.Loadouts.Recon.PrimaryWeaponId ~= "M40A5" then
 		return false, "Arma inicial de Recon esperada: M40A5."
@@ -694,10 +687,8 @@ function ProfileDataService.RunSelfTest(): (boolean, string)
 			TotalKills = 42,
 		},
 	}
-	local reconciled = ProfileDataService.ReconcileProfile(
-		partialData,
-		(DEFAULT_PROFILE_TEMPLATE :: unknown) :: { [string]: unknown }
-	)
+	local reconciled =
+		ProfileDataService.ReconcileProfile(partialData, (DEFAULT_PROFILE_TEMPLATE :: unknown) :: { [string]: unknown })
 	local reconciledStats = reconciled["Stats"] :: { [string]: unknown }
 	if reconciled["SchemaVersion"] ~= CURRENT_SCHEMA_VERSION then
 		return false, "ReconcileProfile não atualizou SchemaVersion."
@@ -740,10 +731,7 @@ function ProfileDataService.RunSelfTest(): (boolean, string)
 
 	if persistedXP ~= 250 then
 		return false,
-			string.format(
-				"Mock não preservou SoldierXP após EndSession (esperado 250, obtido %d).",
-				persistedXP
-			)
+			string.format("Mock não preservou SoldierXP após EndSession (esperado 250, obtido %d).", persistedXP)
 	end
 
 	return true, "Self-test concluído: template, reconciliação e session locking validados."

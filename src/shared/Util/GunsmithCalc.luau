@@ -29,14 +29,23 @@ export type WeaponInput = {
 	Id: string,
 	Category: WeaponCategory,
 	ClassRestriction: { SoldierClass }?,
-	BaseADSTime: number,
+	ADSTime: number?,
+	MoveSpeedMod: number?,
+	RecoilV: number?,
+	RecoilH: number?,
+	MuzzleVelocity: number?,
+	MaxRange: number?,
+	ReloadTime: number?,
+	MagazineSize: number?,
+	HasScopeGlint: boolean?,
+	BaseADSTime: number?,
 	BaseMoveSpeedMod: number?,
-	BaseRecoilV: number,
-	BaseRecoilH: number,
-	BaseMuzzleVelocity: number,
-	BaseMaxRange: number,
-	BaseReloadTime: number,
-	BaseMagazineSize: number,
+	BaseRecoilV: number?,
+	BaseRecoilH: number?,
+	BaseMuzzleVelocity: number?,
+	BaseMaxRange: number?,
+	BaseReloadTime: number?,
+	BaseMagazineSize: number?,
 }
 
 export type AttachmentInput = {
@@ -46,6 +55,11 @@ export type AttachmentInput = {
 	WeaponCategories: { WeaponCategory }?,
 	ClassRestriction: { SoldierClass }?,
 	Modifiers: AttachmentModifiers?,
+	GrantsScopeGlint: boolean?,
+	SuppressesMinimap: boolean?,
+	ConvertsToSlug: boolean?,
+	IsArmorPiercing: boolean?,
+	MagazineSizeDelta: number?,
 	ScopeGlint: boolean?,
 	Suppressed: boolean?,
 	UsesSlug: boolean?,
@@ -168,8 +182,7 @@ function GunsmithCalc.ValidateAttachmentForLoadout(
 ): (boolean, string?)
 	if weapon.ClassRestriction ~= nil and #weapon.ClassRestriction > 0 and soldierClass ~= nil then
 		if not containsString(weapon.ClassRestriction :: { string }, soldierClass) then
-			return false,
-				string.format("Weapon '%s' is restricted for class '%s'", weapon.Id, soldierClass)
+			return false, string.format("Weapon '%s' is restricted for class '%s'", weapon.Id, soldierClass)
 		end
 	end
 
@@ -187,14 +200,10 @@ function GunsmithCalc.ValidateAttachmentForLoadout(
 	if attachment.ClassRestriction ~= nil and #attachment.ClassRestriction > 0 then
 		if soldierClass == nil then
 			return false,
-				string.format(
-					"Attachment '%s' requires a soldier class to validate ClassRestriction",
-					attachment.Id
-				)
+				string.format("Attachment '%s' requires a soldier class to validate ClassRestriction", attachment.Id)
 		end
 		if not containsString(attachment.ClassRestriction :: { string }, soldierClass) then
-			return false,
-				string.format("Attachment '%s' is restricted for class '%s'", attachment.Id, soldierClass)
+			return false, string.format("Attachment '%s' is restricted for class '%s'", attachment.Id, soldierClass)
 		end
 	end
 
@@ -221,22 +230,14 @@ function GunsmithCalc.ValidatePlusPresets(
 		if #optionIds > maxOptions then
 			table.insert(
 				errors,
-				string.format(
-					"Plus axis '%s' has %d options, exceeding maximum of %d",
-					axis,
-					#optionIds,
-					maxOptions
-				)
+				string.format("Plus axis '%s' has %d options, exceeding maximum of %d", axis, #optionIds, maxOptions)
 			)
 		end
 
 		local seenInAxis: { [string]: boolean } = {}
 		for _, attachmentId in ipairs(optionIds) do
 			if seenInAxis[attachmentId] then
-				table.insert(
-					errors,
-					string.format("Duplicate attachment '%s' in Plus axis '%s'", attachmentId, axis)
-				)
+				table.insert(errors, string.format("Duplicate attachment '%s' in Plus axis '%s'", attachmentId, axis))
 				continue
 			end
 			seenInAxis[attachmentId] = true
@@ -264,10 +265,7 @@ function GunsmithCalc.ValidatePlusPresets(
 			end
 
 			if attachment.IsPlusSlot == false then
-				table.insert(
-					errors,
-					string.format("Attachment '%s' is not allowed in the Plus System", attachment.Id)
-				)
+				table.insert(errors, string.format("Attachment '%s' is not allowed in the Plus System", attachment.Id))
 				continue
 			end
 
@@ -304,7 +302,9 @@ function GunsmithCalc.CalculateFinalStats(
 	local sumReloadMod = 0
 	local magazineDelta = 0
 
-	local hasScopeGlint = false
+	local hasScopeGlint = weapon.HasScopeGlint == true
+	local hasEquippedOptic = false
+	local opticGrantsScopeGlint = false
 	local isSuppressed = false
 	local usesSlug = false
 	local isArmorPiercing = false
@@ -347,17 +347,25 @@ function GunsmithCalc.CalculateFinalStats(
 			sumReloadMod += modifiers.ReloadMod or 0
 			magazineDelta += modifiers.MagazineDelta or 0
 		end
+		if attachment.MagazineSizeDelta ~= nil then
+			magazineDelta += attachment.MagazineSizeDelta
+		end
 
-		if attachment.ScopeGlint == true then
+		if attachment.Slot == "Optic" then
+			hasEquippedOptic = true
+			if attachment.GrantsScopeGlint == true or attachment.ScopeGlint == true then
+				opticGrantsScopeGlint = true
+			end
+		elseif attachment.GrantsScopeGlint == true or attachment.ScopeGlint == true then
 			hasScopeGlint = true
 		end
-		if attachment.Suppressed == true then
+		if attachment.SuppressesMinimap == true or attachment.Suppressed == true then
 			isSuppressed = true
 		end
-		if attachment.UsesSlug == true then
+		if attachment.ConvertsToSlug == true or attachment.UsesSlug == true then
 			usesSlug = true
 		end
-		if attachment.ArmorPiercing == true then
+		if attachment.IsArmorPiercing == true or attachment.ArmorPiercing == true then
 			isArmorPiercing = true
 		end
 	end
@@ -429,21 +437,28 @@ function GunsmithCalc.CalculateFinalStats(
 		then customClamps.MaxReload
 		else DEFAULT_CLAMPS.MaxReload
 
-	local baseMoveSpeed = weapon.BaseMoveSpeedMod or 1.0
+	local baseADSTime = weapon.ADSTime or weapon.BaseADSTime or 0.25
+	local baseMoveSpeed = weapon.MoveSpeedMod or weapon.BaseMoveSpeedMod or 1.0
+	local baseRecoilV = weapon.RecoilV or weapon.BaseRecoilV or 0.4
+	local baseRecoilH = weapon.RecoilH or weapon.BaseRecoilH or 0.2
+	local baseMuzzleVelocity = weapon.MuzzleVelocity or weapon.BaseMuzzleVelocity or 600
+	local baseMaxRange = weapon.MaxRange or weapon.BaseMaxRange or 300
+	local baseReloadTime = weapon.ReloadTime or weapon.BaseReloadTime or 2.2
+	local baseMagazineSize = weapon.MagazineSize or weapon.BaseMagazineSize or 30
 
-	local finalADSTime = math.clamp(weapon.BaseADSTime * (1 + totalModifiers.ADSMod), minADS, maxADS)
-	local finalMoveSpeedMod =
-		math.clamp(baseMoveSpeed * (1 + totalModifiers.MoveSpeedMod), minMoveSpeed, maxMoveSpeed)
-	local finalRecoilV = math.clamp(weapon.BaseRecoilV * (1 + totalModifiers.RecoilVMod), minRecoil, maxRecoil)
-	local finalRecoilH = math.clamp(weapon.BaseRecoilH * (1 + totalModifiers.RecoilHMod), minRecoil, maxRecoil)
-	local finalMuzzleVelocity = math.clamp(
-		weapon.BaseMuzzleVelocity * (1 + totalModifiers.BulletSpeedMod),
-		minBulletSpeed,
-		maxBulletSpeed
-	)
-	local finalMaxRange = math.clamp(weapon.BaseMaxRange * (1 + totalModifiers.RangeMod), minRange, maxRange)
-	local finalReloadTime = math.clamp(weapon.BaseReloadTime * (1 + totalModifiers.ReloadMod), minReload, maxReload)
-	local finalMagazineSize = math.max(1, math.floor(weapon.BaseMagazineSize + magazineDelta))
+	if hasEquippedOptic then
+		hasScopeGlint = opticGrantsScopeGlint
+	end
+
+	local finalADSTime = math.clamp(baseADSTime * (1 + totalModifiers.ADSMod), minADS, maxADS)
+	local finalMoveSpeedMod = math.clamp(baseMoveSpeed * (1 + totalModifiers.MoveSpeedMod), minMoveSpeed, maxMoveSpeed)
+	local finalRecoilV = math.clamp(baseRecoilV * (1 + totalModifiers.RecoilVMod), minRecoil, maxRecoil)
+	local finalRecoilH = math.clamp(baseRecoilH * (1 + totalModifiers.RecoilHMod), minRecoil, maxRecoil)
+	local finalMuzzleVelocity =
+		math.clamp(baseMuzzleVelocity * (1 + totalModifiers.BulletSpeedMod), minBulletSpeed, maxBulletSpeed)
+	local finalMaxRange = math.clamp(baseMaxRange * (1 + totalModifiers.RangeMod), minRange, maxRange)
+	local finalReloadTime = math.clamp(baseReloadTime * (1 + totalModifiers.ReloadMod), minReload, maxReload)
+	local finalMagazineSize = math.max(1, math.floor(baseMagazineSize + magazineDelta))
 
 	return {
 		TotalModifiers = totalModifiers,

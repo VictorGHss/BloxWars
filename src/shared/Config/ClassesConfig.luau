@@ -15,18 +15,19 @@ export type ClassConfig = {
 	RoleSummary: string,
 	PrimaryCategories: { WeaponCategory },
 	ExclusiveCategory: WeaponCategory?,
+	ExclusiveAttachmentCategories: { WeaponCategory }?,
 	Gadgets: { string },
 	TrainingPaths: { TrainingPathConfig },
 }
 
 local function deepFreeze<T>(target: T): T
 	if type(target) == "table" and not table.isfrozen(target) then
-		for _, value in pairs(target :: { [any]: any }) do
+		for _, value in pairs(target :: { [unknown]: unknown }) do
 			if type(value) == "table" then
 				deepFreeze(value)
 			end
 		end
-		table.freeze(target :: any)
+		table.freeze((target :: unknown) :: { [unknown]: unknown })
 	end
 	return target
 end
@@ -36,8 +37,9 @@ local Classes: { [SoldierClass]: ClassConfig } = {
 		Id = "Assault",
 		DisplayName = "Assalto / Médico",
 		RoleSummary = "Linha de frente, reanimação e mobilidade vertical.",
-		PrimaryCategories = { "AssaultRifle", "SMG" },
-		ExclusiveCategory = nil,
+		PrimaryCategories = { "SMG", "Shotgun", "DMR" },
+		ExclusiveCategory = "SMG",
+		ExclusiveAttachmentCategories = nil,
 		Gadgets = {
 			"Defibrillator",
 			"RevivePistol",
@@ -64,8 +66,9 @@ local Classes: { [SoldierClass]: ClassConfig } = {
 		Id = "Engineer",
 		DisplayName = "Engenheiro",
 		RoleSummary = "Antiveículo, reparos e DMRs táticos com telêmetro e AP.",
-		PrimaryCategories = { "SMG", "DMR" },
-		ExclusiveCategory = "DMR",
+		PrimaryCategories = { "AssaultRifle", "Shotgun", "DMR" },
+		ExclusiveCategory = "AssaultRifle",
+		ExclusiveAttachmentCategories = { "DMR" },
 		Gadgets = {
 			"RepairTool",
 			"RPG7",
@@ -92,15 +95,19 @@ local Classes: { [SoldierClass]: ClassConfig } = {
 		Id = "Support",
 		DisplayName = "Suporte",
 		RoleSummary = "Supressão, reposição universal de munição/gadgets e fortificações.",
-		PrimaryCategories = { "LMG", "AssaultRifle" },
-		ExclusiveCategory = nil,
+		PrimaryCategories = { "LMG", "Shotgun", "DMR" },
+		ExclusiveCategory = "LMG",
+		ExclusiveAttachmentCategories = nil,
 		Gadgets = {
 			"AmmoCrate",
+			"AmmoBag",
+			"FreeFortifications",
 			"TrophySystem",
 			"Mortar",
+			"AirburstLauncher",
+			"MountedMG",
 			"C4",
-			"FreeFortifications",
-			"TrenchShovel",
+			"Claymore",
 		},
 		TrainingPaths = {
 			{
@@ -119,14 +126,19 @@ local Classes: { [SoldierClass]: ClassConfig } = {
 		Id = "Recon",
 		DisplayName = "Reconhecimento",
 		RoleSummary = "Snipers, Escopetas Spec Ops exclusivas e guerra eletrônica.",
-		PrimaryCategories = { "Sniper", "Shotgun" },
-		ExclusiveCategory = "Shotgun",
+		PrimaryCategories = { "Sniper", "Shotgun", "DMR" },
+		ExclusiveCategory = "Sniper",
+		ExclusiveAttachmentCategories = { "Shotgun" },
 		Gadgets = {
 			"SpawnBeacon",
-			"BidirectionalZipline",
 			"HackerDrone",
 			"EMPGrenade",
+			"BidirectionalZipline",
+			"LaserDesignator",
+			"FlareGun",
 			"TracerDart",
+			"C4",
+			"SniperDecoy",
 		},
 		TrainingPaths = {
 			{
