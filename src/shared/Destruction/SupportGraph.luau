@@ -44,7 +44,7 @@ export type EvaluationResult = {
 }
 
 local OVERLOAD_DURATION_SECONDS = 0.15
-local CONTACT_TOLERANCE_STUDS = 1.0
+local CONTACT_TOLERANCE_STUDS = 0.35
 
 local SupportGraph = {}
 
@@ -396,45 +396,95 @@ function SupportGraph.BuildContactPorts(members: { [MemberId]: MemberData }): { 
 	return ports
 end
 
-local function worldPointHitsComponent(
+local function boxesTouchWithFace(
+	aMin: Vector3,
+	aMax: Vector3,
+	bMin: Vector3,
+	bMax: Vector3,
+	isHorizontal: boolean,
+	tolerance: number
+): boolean
+	local ok, ox, oy, oz = aabbOverlap(aMin, aMax, bMin, bMax, tolerance)
+	if not ok then
+		return false
+	end
+	if isHorizontal then
+		return oy > 0.01
+			and (
+				(math.abs(ox) <= tolerance and oz > 0.01)
+				or (math.abs(oz) <= tolerance and ox > 0.01)
+				or (ox > 0.01 and oz > 0.01)
+			)
+	end
+	return ox > 0.01 and oz > 0.01
+end
+
+local function cellBoxTouchesComponent(
 	targetMember: MemberData,
 	targetComp: ComponentNode,
 	targetAnalysis: MemberAnalysis,
-	worldPoint: Vector3,
+	cMin: Vector3,
+	cMax: Vector3,
+	isHorizontal: boolean,
 	tolerance: number
 ): boolean
-	local localPt = targetMember.OriginCFrame:PointToObjectSpace(worldPoint) + targetMember.Extents * 0.5
-	local pitch = targetMember.CellPitch
-	local minGX = math.clamp(math.floor((localPt.X - tolerance) / pitch.X), 0, targetMember.GridX - 1)
-	local maxGX = math.clamp(math.floor((localPt.X + tolerance) / pitch.X), 0, targetMember.GridX - 1)
-	local minGY = math.clamp(math.floor((localPt.Y - tolerance) / pitch.Y), 0, targetMember.GridY - 1)
-	local maxGY = math.clamp(math.floor((localPt.Y + tolerance) / pitch.Y), 0, targetMember.GridY - 1)
-	local minGZ = math.clamp(math.floor((localPt.Z - tolerance) / pitch.Z), 0, targetMember.GridZ - 1)
-	local maxGZ = math.clamp(math.floor((localPt.Z + tolerance) / pitch.Z), 0, targetMember.GridZ - 1)
+	if not boxesTouchWithFace(cMin, cMax, targetComp.WorldMin, targetComp.WorldMax, isHorizontal, tolerance) then
+		return false
+	end
+	if targetComp.IsIntactFull then
+		return true
+	end
 
-	-- Evita falso positivo se o ponto estiver claramente longe da caixa do membro
+	-- Projeta a caixa da célula (expandida apenas por tolerance) no espaço local do alvo
+	local halfExt = targetMember.Extents * 0.5
+	local invCF = targetMember.OriginCFrame:Inverse()
+	local localMin = Vector3.new(math.huge, math.huge, math.huge)
+	local localMax = Vector3.new(-math.huge, -math.huge, -math.huge)
+	local xs = { cMin.X, cMax.X }
+	local ys = { cMin.Y, cMax.Y }
+	local zs = { cMin.Z, cMax.Z }
+	for _, x in ipairs(xs) do
+		for _, y in ipairs(ys) do
+			for _, z in ipairs(zs) do
+				local lp = invCF:PointToWorldSpace(Vector3.new(x, y, z)) + halfExt
+				localMin =
+					Vector3.new(math.min(localMin.X, lp.X), math.min(localMin.Y, lp.Y), math.min(localMin.Z, lp.Z))
+				localMax =
+					Vector3.new(math.max(localMax.X, lp.X), math.max(localMax.Y, lp.Y), math.max(localMax.Z, lp.Z))
+			end
+		end
+	end
+
 	if
-		localPt.X < -tolerance
-		or localPt.X > targetMember.Extents.X + tolerance
-		or localPt.Y < -tolerance
-		or localPt.Y > targetMember.Extents.Y + tolerance
-		or localPt.Z < -tolerance
-		or localPt.Z > targetMember.Extents.Z + tolerance
+		localMax.X < -tolerance
+		or localMin.X > targetMember.Extents.X + tolerance
+		or localMax.Y < -tolerance
+		or localMin.Y > targetMember.Extents.Y + tolerance
+		or localMax.Z < -tolerance
+		or localMin.Z > targetMember.Extents.Z + tolerance
 	then
 		return false
 	end
+
+	local pitch = targetMember.CellPitch
+	local minGX = math.clamp(math.floor((localMin.X - tolerance) / pitch.X), 0, targetMember.GridX - 1)
+	local maxGX = math.clamp(math.floor((localMax.X + tolerance) / pitch.X), 0, targetMember.GridX - 1)
+	local minGY = math.clamp(math.floor((localMin.Y - tolerance) / pitch.Y), 0, targetMember.GridY - 1)
+	local maxGY = math.clamp(math.floor((localMax.Y + tolerance) / pitch.Y), 0, targetMember.GridY - 1)
+	local minGZ = math.clamp(math.floor((localMin.Z - tolerance) / pitch.Z), 0, targetMember.GridZ - 1)
+	local maxGZ = math.clamp(math.floor((localMax.Z + tolerance) / pitch.Z), 0, targetMember.GridZ - 1)
 
 	local cellToComp = targetAnalysis.CellToComponent
 	for gz = minGZ, maxGZ do
 		for gy = minGY, maxGY do
 			for gx = minGX, maxGX do
 				if GridCodec.IsMemberCellSolid(targetMember, gx, gy, gz) then
-					if targetComp.IsIntactFull or cellToComp == nil then
-						return true
-					end
 					local cid = GridCodec.PackCellId(targetMember, gx, gy, gz)
-					if cellToComp[cid] == targetComp.ComponentId then
-						return true
+					if cellToComp == nil or cellToComp[cid] == targetComp.ComponentId then
+						local _owc, oMin, oMax = computeCellWorldBounds(targetMember, gx, gy, gz)
+						if boxesTouchWithFace(cMin, cMax, oMin, oMax, isHorizontal, tolerance) then
+							return true
+						end
 					end
 				end
 			end
@@ -501,27 +551,28 @@ local function computeSolidContactArea(
 	)
 
 	local pitch = sampleMember.CellPitch
-	local otherPitch = otherMember.CellPitch
-	local pointTolerance = CONTACT_TOLERANCE_STUDS + math.max(otherPitch.X, otherPitch.Y, otherPitch.Z) * 0.5
 	local cellArea = if isHorizontal then pitch.Y * math.max(pitch.X, pitch.Z) else pitch.X * pitch.Z
 	local solidArea = 0
-
-	local function cellTouchesOther(worldCenter: Vector3, cMin: Vector3, cMax: Vector3): boolean
-		if otherComp.IsIntactFull then
-			local touches = aabbOverlap(cMin, cMax, otherComp.WorldMin, otherComp.WorldMax, CONTACT_TOLERANCE_STUDS)
-			return touches
-		end
-		return worldPointHitsComponent(otherMember, otherComp, otherAnalysis, worldCenter, pointTolerance)
-	end
 
 	if sampleComp.IsIntactFull then
 		local _sa = fromAnalysis
 		for gz = 0, sampleMember.GridZ - 1 do
 			for gy = 0, sampleMember.GridY - 1 do
 				for gx = 0, sampleMember.GridX - 1 do
-					local worldCenter, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
+					local _wc, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
 					local hitOv = aabbOverlap(cMin, cMax, ovMin, ovMax, 0)
-					if hitOv and cellTouchesOther(worldCenter, cMin, cMax) then
+					if
+						hitOv
+						and cellBoxTouchesComponent(
+							otherMember,
+							otherComp,
+							otherAnalysis,
+							cMin,
+							cMax,
+							isHorizontal,
+							CONTACT_TOLERANCE_STUDS
+						)
+					then
 						solidArea += cellArea
 					end
 				end
@@ -530,9 +581,20 @@ local function computeSolidContactArea(
 	else
 		for _, cid in ipairs(sampleComp.CellIds) do
 			local gx, gy, gz = GridCodec.UnpackCellId(sampleMember, cid)
-			local worldCenter, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
+			local _wc, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
 			local hitOv = aabbOverlap(cMin, cMax, ovMin, ovMax, 0)
-			if hitOv and cellTouchesOther(worldCenter, cMin, cMax) then
+			if
+				hitOv
+				and cellBoxTouchesComponent(
+					otherMember,
+					otherComp,
+					otherAnalysis,
+					cMin,
+					cMax,
+					isHorizontal,
+					CONTACT_TOLERANCE_STUDS
+				)
+			then
 				solidArea += cellArea
 			end
 		end
@@ -1102,7 +1164,64 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 			)
 	end
 
-	return true, "SupportGraph OK (componentes, cache, anel multi-chunk, pilares por andar, ilhas e sobrecarga 0.15s)."
+	-- 7. Regressão BLOX-HOTFIX-B-R1: duas marretadas consecutivas em parede sobre Foundation sem colapso indevido
+	local sledgeWall = makeMember(
+		"SledgeWall",
+		"Wall",
+		Vector3.new(0, 7, 0),
+		Vector3.new(12, 12, 2),
+		Vector3.new(2, 2, 1),
+		false,
+		9999,
+		20
+	)
+	local swBuilding = { Ground = members.Ground, SledgeWall = sledgeWall }
+	local swPorts = SupportGraph.BuildContactPorts(swBuilding)
+	local swChunk = sledgeWall.Chunks[GridCodec.MakeChunkKey(0, 0, 0)]
+	GridCodec.ApplyCellDamage(swChunk, 2, 2, 0, 55, 100)
+	GridCodec.ApplyCellDamage(swChunk, 2, 2, 0, 55, 100) -- 2ª marretada remove a célula frontal
+	local swEval = SupportGraph.EvaluateBuilding(swBuilding, swPorts, {}, {}, 0.1)
+	if #swEval.DisconnectedIds > 0 or #swEval.DisconnectedIslands > 0 then
+		return false, "Duas marretadas na parede sobre Foundation não podem derrubar a parede."
+	end
+
+	-- 8. Regressão BLOX-HOTFIX-B-R1: separação real de 1 célula vazia não cria contato fantasma
+	local gapPillar = makeMember(
+		"GapPillar",
+		"Pillar",
+		Vector3.new(0, 6, 0),
+		Vector3.new(4, 10, 4),
+		Vector3.new(1, 2, 1),
+		false,
+		200,
+		10
+	)
+	local gapSlab = makeMember(
+		"GapSlab",
+		"Slab",
+		Vector3.new(0, 11.5, 0),
+		Vector3.new(10, 1, 6),
+		Vector3.new(2, 1, 2),
+		false,
+		300,
+		20
+	)
+	local gapBuilding = { Ground = members.Ground, GapPillar = gapPillar, GapSlab = gapSlab }
+	local gapPorts = SupportGraph.BuildContactPorts(gapBuilding)
+	-- Remove toda a camada superior (gy = 4, 2 studs de vão real) do pilar
+	local gpChunk = gapPillar.Chunks[GridCodec.MakeChunkKey(0, 0, 0)]
+	for gz = 0, 3 do
+		for gx = 0, 3 do
+			GridCodec.ForceClearCell(gpChunk, gx, 4, gz, 160)
+		end
+	end
+	local gapEval = SupportGraph.EvaluateBuilding(gapBuilding, gapPorts, {}, {}, 0.1)
+	if #gapEval.DisconnectedIslands == 0 then
+		return false, "Separação real entre pilar e laje não pode manter contato fantasma."
+	end
+
+	return true,
+		"SupportGraph OK (componentes, cache, contato célula-a-célula, marretadas, vão real, anel, pilares e sobrecarga 0.15s)."
 end
 
 return table.freeze(SupportGraph)
