@@ -79,6 +79,12 @@ local maxCharges: { [string]: number } = {
 	MedStim = 1,
 	ThrowingKnife = 1,
 }
+local defaultSlots: { [string]: { string } } = {
+	Assault = { "ZipHook", "RevivePistol" },
+	Engineer = { "RPG7", "ATMine" },
+	Support = { "AmmoCrate", "C4" },
+	Recon = { "BidirectionalZipline", "HackerDrone" },
+}
 local extraClass: { [string]: { string } } = {
 	Assault = {},
 	Engineer = { "MBTLAW", "VehicleSupply" },
@@ -187,10 +193,10 @@ local function stateFor(player: Player): Loadout
 	if existing and existing.Class == class then
 		return existing
 	end
-	local config = Classes.Classes[class :: "Assault" | "Engineer" | "Support" | "Recon"]
+	local defaults = defaultSlots[class]
 	local state: Loadout = {
 		Class = class,
-		Slots = { config.Gadgets[1], config.Gadgets[2], tactical[1] },
+		Slots = { defaults[1], defaults[2], tactical[1] },
 		Charges = {},
 		Ready = {},
 	}
@@ -198,6 +204,9 @@ local function stateFor(player: Player): Loadout
 		state.Charges[id] = maxCharges[id] or 1
 	end
 	states[player] = state
+	for slot in ipairs(state.Slots) do
+		player:SetAttribute("GadgetVariant" .. slot, nil)
+	end
 	sync(player, state)
 	return state
 end
@@ -346,15 +355,86 @@ local function stopDrone(player: Player)
 		return
 	end
 	drones[player] = nil
-	drone.Scope:Destroy()(Remotes.GetRemoteEvent("EW_Action")):FireClient(player, { kind = "DroneOff" })
+	drone.Scope:Destroy()
+	local remote = Remotes.GetRemoteEvent("EW_Action")
+	remote:FireClient(player, { kind = "DroneOff" })
 end
 
 local Loadout = require(script.Parent:WaitForChild("LoadoutPlusService"))
 local Weapons = require(Shared:WaitForChild("Config"):WaitForChild("WeaponsConfig"))
 local Destruction = require(script.Parent:WaitForChild("DestructionService"))
 
-local deployed: { [BasePart]: { Owner: Player, Kind: string, Expires: number, Next: number } } = {}
+type Device = {
+	Owner: Player,
+	Kind: string,
+	Expires: number,
+	Next: number,
+	Model: Model?,
+	Light: PointLight?,
+	ArmedAt: number?,
+}
+local deployed: { [BasePart]: Device } = {}
+local VehicleService = require(script.Parent:WaitForChild("VehicleService"))
+
+local function isMine(kind: string): boolean
+	return kind == "M15" or kind == "SLAM" or kind == "PTKM-1R" or kind == "Claymore"
+end
+
+local function removeDevice(part: BasePart, entry: Device)
+	deployed[part] = nil
+	if entry.Model then
+		entry.Model:Destroy()
+	else
+		part:Destroy()
+	end
+end
+
+local function feedback(player: Player, message: string)
+	local remote = Remotes.GetRemoteEvent("EW_Action")
+	remote:FireClient(player, { kind = "GadgetFeedback", message = message })
+end
+
+local function vehicleModel(part: BasePart): Model?
+	local model = part:FindFirstAncestorOfClass("Model")
+	if model and (model:GetAttribute("VehicleId") ~= nil or CollectionService:HasTag(model, "Vehicle")) then
+		return model
+	end
+	return nil
+end
+
+local function vehicleTeam(vehicle: Model): string?
+	local teamName = vehicle:GetAttribute("TeamName") or vehicle:GetAttribute("Team")
+	if type(teamName) == "string" and teamName ~= "" and teamName ~= "Neutral" then
+		return teamName
+	end
+	for _, child in ipairs(vehicle:GetChildren()) do
+		if child:IsA("Seat") or child:IsA("VehicleSeat") then
+			local occupant = child.Occupant
+			local character = if occupant then occupant.Parent else nil
+			if character and character:IsA("Model") then
+				local driver = Players:GetPlayerFromCharacter(character)
+				if driver and driver.Team then
+					return driver.Team.Name
+				end
+			end
+		end
+	end
+	return nil
+end
 local deathScopes: { [Player]: Cleanup } = {}
+
+local function isMovingTestVehicle(vehicle: Model, chassis: BasePart): boolean
+	local testRange = workspace:FindFirstChild("TestRange")
+	local assignedTeam = vehicle:GetAttribute("TeamName") or vehicle:GetAttribute("Team")
+	return testRange ~= nil
+		and chassis.AssemblyLinearVelocity.Magnitude > 2
+		and (
+			vehicle:IsDescendantOf(testRange)
+			or vehicle:GetAttribute("TestRangeGenerated") == true
+			or assignedTeam == nil
+			or assignedTeam == "Neutral"
+		)
+end
 
 local function registerDevice(
 	player: Player,
@@ -380,7 +460,14 @@ local function refill(owner: Player, target: Player, full: boolean)
 	end
 end
 
-local function blast(player: Player, position: Vector3, radius: number, damage: number, teamName: string?)
+local function blast(
+	player: Player,
+	position: Vector3,
+	radius: number,
+	damage: number,
+	teamName: string?,
+	gadget: boolean?
+)
 	if teamName then
 		nearbyPlayers(position, radius, function(target: Player, hum: Humanoid)
 			if target.Team and target.Team.Name ~= teamName and hum.Health > 0 then
@@ -391,30 +478,52 @@ local function blast(player: Player, position: Vector3, radius: number, damage: 
 	else
 		areaDamage(player, position, radius, damage)
 	end
-	for _, entity in ipairs(CollectionService:GetTagged("ElectronicEntity")) do
-		if entity:GetAttribute("VehicleId") ~= nil or CollectionService:HasTag(entity, "Vehicle") then
-			local point = if entity:IsA("BasePart")
-				then entity.Position
-				elseif entity:IsA("Model") then entity:GetPivot().Position
-				else nil
-			local friendlyTeam = teamName or (if player.Team then player.Team.Name else "")
-			local hp = attrNumber(entity, "Health")
-			if
-				point
-				and (point - position).Magnitude <= radius
-				and entity:GetAttribute("TeamName") ~= friendlyTeam
-				and hp > 0
-			then
-				entity:SetAttribute("Health", math.max(0, hp - damage))
-			end
-		end
-	end
 	local params = OverlapParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { instances }
+	local damagedVehicles: { [Model]: boolean } = {}
+	local friendlyTeam = teamName or (if player.Team then player.Team.Name else "")
 	for _, part in ipairs(workspace:GetPartBoundsInRadius(position, radius, params)) do
-		if part:GetAttribute("DestructibleChunk") == true then
+		local vehicle = vehicleModel(part)
+		if vehicle and not damagedVehicles[vehicle] then
+			damagedVehicles[vehicle] = true
+			local id = vehicle:GetAttribute("VehicleId")
+			local direction = vehicle:GetPivot().Position - position
+			local testTarget = gadget and isMovingTestVehicle(vehicle, vehicle.PrimaryPart or part)
+			if type(id) == "string" and (vehicleTeam(vehicle) ~= friendlyTeam or testTarget) then
+				VehicleService.ApplyDamage(
+					id,
+					damage,
+					if direction.Magnitude > 0.01 then direction.Unit else Vector3.yAxis,
+					player,
+					true
+				)
+			end
+		end
+		if part:GetAttribute("DestructibleChunk") == true and not gadget then
 			Destruction.ApplyAuthoritativeDamage(part, damage * 2, "Explosive", player, part.Position)
+		end
+	end
+	if gadget then
+		local applyExplosion = (Destruction :: { [string]: unknown }).ApplyExplosion
+		if type(applyExplosion) == "function" then
+			local apply = applyExplosion :: (Vector3, number, number, Player, string) -> ()
+			apply(position, 7, 180, player, "Explosive")
+		else
+			for _, part in ipairs(workspace:GetPartBoundsInRadius(position, 7, params)) do
+				if part:GetAttribute("DestructibleChunk") == true or part:GetAttribute("StructuralColumn") == true then
+					Destruction.ApplyAuthoritativeDamage(part, 180, "Explosive", player, part.Position)
+				end
+			end
+		end
+	end
+	for part in pairs(deployed) do
+		if
+			part.Parent
+			and part:GetAttribute("ExplosiveGadget") == true
+			and (part.Position - position).Magnitude <= radius
+		then
+			part:SetAttribute("HP", 0)
 		end
 	end
 	local flash = partAt("Effect", position, Vector3.one * 0.5, Color3.fromRGB(255, 175, 75))
@@ -423,6 +532,73 @@ local function blast(player: Player, position: Vector3, radius: number, damage: 
 	flash.CanQuery = false
 	TweenService:Create(flash, TweenInfo.new(0.35), { Size = Vector3.one * radius * 1.5, Transparency = 1 }):Play()
 	Debris:AddItem(flash, 0.4)
+end
+
+local function detonateDevice(part: BasePart, entry: Device, attacker: Player?)
+	if deployed[part] ~= entry or not part.Parent or not instances.Parent then
+		return
+	end
+	local position = part.Position
+	removeDevice(part, entry)
+	local owner = attacker or entry.Owner
+	local teamName = if owner.Team then owner.Team.Name else nil
+	blast(
+		owner,
+		position,
+		if entry.Kind == "C4" then 16 else 12,
+		if entry.Kind == "C4" then 100 else 90,
+		teamName,
+		true
+	)
+end
+
+local function makeExplosive(part: BasePart, entry: Device, facing: Vector3)
+	part:SetAttribute("MaxHP", 25)
+	part:SetAttribute("HP", 25)
+	part:SetAttribute("ExplosiveGadget", true)
+	part:SetAttribute("ExplodableByShot", true)
+	part.CFrame = CFrame.lookAlong(part.Position, facing)
+
+	-- CombatService validates shots against Humanoids. This receiver uses that path
+	-- and signals the device without generating a soldier death or kill feed.
+	local model = Instance.new("Model")
+	model.Name = entry.Kind
+	entry.Model = model
+	model.Parent = instances
+	part.Parent = model
+	model.PrimaryPart = part
+	local receiver = Instance.new("Humanoid")
+	receiver.RequiresNeck = false
+	receiver.BreakJointsOnDeath = false
+	receiver.EvaluateStateMachine = false
+	receiver.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	receiver.MaxHealth = 10000
+	receiver.Health = receiver.MaxHealth
+	receiver.Parent = model
+	-- These signals are owned by the model and its receiver; destroying the model
+	-- disconnects them together with the device.
+	receiver.HealthChanged:Connect(function(health)
+		if health < receiver.MaxHealth and deployed[part] == entry then
+			part:SetAttribute("HP", 0)
+		end
+	end)
+	part:GetAttributeChangedSignal("HP"):Connect(function()
+		if attrNumber(part, "HP") < 25 then
+			-- Defer chain reactions so a dense group of charges cannot recurse.
+			task.defer(detonateDevice, part, entry, nil)
+		end
+	end)
+
+	if isMine(entry.Kind) then
+		entry.ArmedAt = clock() + 1
+		part:SetAttribute("Armed", false)
+		local light = Instance.new("PointLight")
+		light.Color = Color3.fromRGB(255, 55, 48)
+		light.Range = 5
+		light.Brightness = 1.5
+		light.Parent = part
+		entry.Light = light
+	end
 end
 
 local function projectile(player: Player, position: Vector3, kind: string)
@@ -477,6 +653,7 @@ local function projectile(player: Player, position: Vector3, kind: string)
 			end)
 		elseif kind == "EMPGrenade" then
 			EW.ApplyEMP(player, position, 20, 4.5)
+			feedback(player, "PEM acionado")
 		elseif kind == "Smoke" then
 			local smoke =
 				partAt("Smoke", position + Vector3.new(0, 4, 0), Vector3.one * 18, Color3.fromRGB(175, 180, 185))
@@ -664,9 +841,7 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 		local found = false
 		for part, entry in pairs(deployed) do
 			if entry.Owner == player and entry.Kind == "C4" and part.Parent then
-				blast(player, part.Position, 16, 100)
-				part:Destroy()
-				deployed[part] = nil
+				detonateDevice(part, entry, player)
 				found = true
 			end
 		end
@@ -744,12 +919,14 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 		return
 	elseif id == "ZipHook" then
 		if not hit or distance > 22 then
+			feedback(player, "Zip-Hook: mire numa superfície a até 22 studs")
 			return
 		end
 		local direction = (point - root.Position).Unit
 		player:SetAttribute("TraversalUntil", clock() + 0.7)
 		player:SetAttribute("TraversalKind", "ZipHook")
 		root.AssemblyLinearVelocity = direction * 48 + Vector3.new(0, 12, 0)
+		feedback(player, "Zip-Hook disparado")
 	elseif id == "BidirectionalZipline" then
 		local validation =
 			RaycastUtil.ValidateZiplineAnchors(root.Position, position - root.Position, 80, 8, 55, { char, instances })
@@ -760,6 +937,7 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 			or not validation.StartInstance
 			or not validation.EndInstance
 		then
+			feedback(player, "Tirolesa: faltam ancoragens válidas")
 			return
 		end
 		if
@@ -818,6 +996,12 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 			or id == "Claymore"
 		local device = registerDevice(player, point, kind, electronic, if id == "SpawnBeacon" then 180 else 60)
 		device:SetAttribute("DeviceVariant", variant)
+		if isMine(kind) or kind == "C4" then
+			local look = root.CFrame.LookVector
+			local delta = point - root.Position
+			local direction = Vector3.new(delta.X, 0, delta.Z)
+			makeExplosive(device, deployed[device], if direction.Magnitude > 0.05 then direction.Unit else look)
+		end
 		if id == "SniperDecoy" then
 			device:SetAttribute("Decoy", true)
 		end
@@ -881,15 +1065,76 @@ end
 local lastTick = 0
 local lastCableShot: { [Player]: number } = {}
 local dronePulse: { [Player]: number } = {}
+local droneCommandTimes: { [Player]: number } = {}
+
+local MINE_RADIUS = 9
+local MINE_SCAN_INTERVAL = 0.12
+local mineOverlap = OverlapParams.new()
+mineOverlap.FilterType = Enum.RaycastFilterType.Exclude
+mineOverlap.FilterDescendantsInstances = { instances }
+
+local function mineHasTarget(part: BasePart, entry: Device): boolean
+	local origin = part.Position
+	if entry.Kind == "Claymore" then
+		for _, target in ipairs(Players:GetPlayers()) do
+			local character, humanoid, root = characterParts(target)
+			if character and humanoid and root and humanoid.Health > 0 and not friendly(entry.Owner, target) then
+				local delta = root.Position - origin
+				local horizontal = Vector3.new(delta.X, 0, delta.Z)
+				if
+					delta.Magnitude <= MINE_RADIUS
+					and horizontal.Magnitude > 0.01
+					and part.CFrame.LookVector:Dot(horizontal.Unit) >= 0.65
+					and RaycastUtil.HasLineOfSight(origin, root.Position, { part }, character)
+				then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local enemyTeam = if entry.Owner.Team then entry.Owner.Team.Name else nil
+	local checked: { [Model]: boolean } = {}
+	for _, candidate in ipairs(workspace:GetPartBoundsInRadius(origin, MINE_RADIUS, mineOverlap)) do
+		local vehicle = vehicleModel(candidate)
+		if vehicle and not checked[vehicle] then
+			checked[vehicle] = true
+			local team = vehicleTeam(vehicle)
+			local chassis = vehicle.PrimaryPart or candidate
+			if (team ~= nil and team ~= enemyTeam) or isMovingTestVehicle(vehicle, chassis) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function tickMines(stamp: number)
+	local blink = math.floor(stamp * 5) % 2 == 0
+	for part, entry in pairs(deployed) do
+		local armedAt = entry.ArmedAt
+		if armedAt and part.Parent and stamp < entry.Expires then
+			local armed = stamp >= armedAt
+			if entry.Light then
+				entry.Light.Enabled = blink
+				entry.Light.Color = if armed then Color3.fromRGB(75, 255, 110) else Color3.fromRGB(255, 55, 48)
+			end
+			if armed and part:GetAttribute("Armed") ~= true then
+				part:SetAttribute("Armed", true)
+			end
+			if armed and active(part) and mineHasTarget(part, entry) then
+				detonateDevice(part, entry, nil)
+			end
+		end
+	end
+end
 
 local function tickDevices()
 	local stamp = clock()
 	for part, entry in pairs(deployed) do
 		if not part.Parent or stamp >= entry.Expires then
-			deployed[part] = nil
-			if part.Parent then
-				part:Destroy()
-			end
+			removeDevice(part, entry)
 			continue
 		end
 		if stamp < entry.Next or not active(part) then
@@ -945,72 +1190,23 @@ local function tickDevices()
 					end
 				end
 			end
-		elseif
-			entry.Kind == "Sentinel"
-			or entry.Kind == "M15"
-			or entry.Kind == "SLAM"
-			or entry.Kind == "PTKM-1R"
-			or entry.Kind == "Claymore"
-		then
-			if entry.Kind == "M15" or entry.Kind == "SLAM" or entry.Kind == "PTKM-1R" then
-				local triggered = false
-				for _, entity in ipairs(CollectionService:GetTagged("ElectronicEntity")) do
-					if entity:GetAttribute("VehicleId") ~= nil or CollectionService:HasTag(entity, "Vehicle") then
-						local point = if entity:IsA("BasePart")
-							then entity.Position
-							elseif entity:IsA("Model") then entity:GetPivot().Position
-							else nil
-						if
-							point
-							and entity:GetAttribute("TeamName") ~= teamName
-							and (point - part.Position).Magnitude <= 8
-						then
-							blast(
-								entry.Owner,
-								part.Position,
-								12,
-								65,
-								if type(teamName) == "string" then teamName else nil
-							)
-							deployed[part] = nil
-							part:Destroy()
-							triggered = true
-							break
-						end
-					end
-				end
-				if triggered then
-					continue
-				end
-			end
+		elseif entry.Kind == "Sentinel" then
 			for _, target in ipairs(Players:GetPlayers()) do
 				local char, hum, root = characterParts(target)
 				if
-					not char
-					or not hum
-					or not root
-					or hum.Health <= 0
-					or not target.Team
-					or target.Team.Name == teamName
+					char
+					and hum
+					and root
+					and hum.Health > 0
+					and target.Team
+					and target.Team.Name ~= teamName
+					and (root.Position - part.Position).Magnitude <= 45
+					and RaycastUtil.HasLineOfSight(part.Position, root.Position, { part }, char)
 				then
-					continue
-				end
-				local range = if entry.Kind == "Sentinel" then 45 else 8
-				if (root.Position - part.Position).Magnitude > range then
-					continue
-				end
-				if not RaycastUtil.HasLineOfSight(part.Position, root.Position, { part }, char) then
-					continue
-				end
-				if entry.Kind == "Sentinel" then
 					hum:TakeDamage(12)
 					Squad.MarkCombat(target)
-				else
-					blast(entry.Owner, part.Position, 12, 65, if type(teamName) == "string" then teamName else nil)
-					deployed[part] = nil
-					part:Destroy()
+					break
 				end
-				break
 			end
 		end
 	end
@@ -1068,11 +1264,16 @@ local function handle(player: Player, raw: { [string]: unknown })
 	if pos.Magnitude ~= pos.Magnitude or pos.Magnitude > 100000 then
 		return
 	end
-	local stamp = os.clock()
-	if stamp - (requestTimes[player] or -math.huge) < 0.06 then
+	if action == "DroneExit" then
+		stopDrone(player)
 		return
 	end
-	requestTimes[player] = stamp
+	local stamp = os.clock()
+	local requests = if action == "DroneHack" or action == "DroneEMP" then droneCommandTimes else requestTimes
+	if stamp - (requests[player] or -math.huge) < 0.06 then
+		return
+	end
+	requests[player] = stamp
 	local state = stateFor(player)
 	if action == "Equip" then
 		equip(player, state, raw)
@@ -1111,10 +1312,13 @@ local function handle(player: Player, raw: { [string]: unknown })
 			end
 			dronePulse[player] = clock()
 			EW.ApplyEMP(player, drone.Part.Position, 18, 4)
+			feedback(player, "Pulso PEM acionado")
 		else
 			local target = aimedEntity(player, pos, 60, drone.Part.Position)
 			if target then
-				EW.Hack(player, target)
+				if EW.Hack(player, target) then
+					feedback(player, "Hack acionado")
+				end
 			end
 		end
 		return
@@ -1204,10 +1408,10 @@ function Service.Start()
 		requestTimes[player] = nil
 		lastCableShot[player] = nil
 		dronePulse[player] = nil
+		droneCommandTimes[player] = nil
 		for part, entry in pairs(deployed) do
 			if entry.Owner == player then
-				part:Destroy()
-				deployed[part] = nil
+				removeDevice(part, entry)
 			end
 		end
 		for part, cable in pairs(cables) do
@@ -1216,8 +1420,13 @@ function Service.Start()
 			end
 		end
 	end)
+	local lastMineTick = 0
 	trove:Connect(RunService.Heartbeat, function()
 		local stamp = clock()
+		if stamp - lastMineTick >= MINE_SCAN_INTERVAL then
+			lastMineTick = stamp
+			tickMines(stamp)
+		end
 		if stamp - lastTick >= 0.25 then
 			lastTick = stamp
 			tickDevices()
@@ -1289,6 +1498,7 @@ function Service.Shutdown()
 	table.clear(requestTimes)
 	table.clear(lastCableShot)
 	table.clear(dronePulse)
+	table.clear(droneCommandTimes)
 	started = false
 end
 

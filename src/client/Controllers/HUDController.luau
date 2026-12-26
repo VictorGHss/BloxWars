@@ -22,10 +22,10 @@ type TroveLike = {
 }
 
 local PILOT_WEAPONS: { { Key: Enum.KeyCode, Id: string, Label: string } } = {
-	{ Key = Enum.KeyCode.Six, Id = "MP-5A", Label = "[6] MP-5A" },
-	{ Key = Enum.KeyCode.Seven, Id = "M4A1", Label = "[7] M4A1" },
-	{ Key = Enum.KeyCode.Eight, Id = "M249 SAW", Label = "[8] M249 SAW" },
-	{ Key = Enum.KeyCode.Nine, Id = "M40A5", Label = "[9] M40A5" },
+	{ Key = Enum.KeyCode.Six, Id = "MP-5A", Label = "[6] Assalto" },
+	{ Key = Enum.KeyCode.Seven, Id = "M4A1", Label = "[7] Engenheiro" },
+	{ Key = Enum.KeyCode.Eight, Id = "M249 SAW", Label = "[8] Suporte" },
+	{ Key = Enum.KeyCode.Nine, Id = "M40A5", Label = "[9] Recon" },
 }
 
 local function createFallbackTrove(): TroveLike
@@ -504,7 +504,13 @@ function HUDController.Start()
 	end)
 
 	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processedObj: unknown)
-		if processedObj == true or localPlayer:GetAttribute("PlusMenuOpen") == true then
+		if
+			processedObj == true
+			or localPlayer:GetAttribute("PlusMenuOpen") == true
+			or localPlayer:GetAttribute("CursorUnlocked") == true
+			or localPlayer:GetAttribute("GadgetMenuOpen") == true
+			or localPlayer:GetAttribute("InVehicleControl") == true
+		then
 			return
 		end
 		local input = inputObj :: InputObject

@@ -3,6 +3,7 @@
 local Lighting = game:GetService("Lighting")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
@@ -116,6 +117,56 @@ local bobOffset = Vector3.zero
 local isInitialized = false
 local isStarted = false
 
+function CameraRecoilController.IsCursorUnlocked(): boolean
+	return localPlayer:GetAttribute("CursorUnlocked") == true
+		or localPlayer:GetAttribute("GadgetMenuOpen") == true
+		or localPlayer:GetAttribute("PlusMenuOpen") == true
+end
+
+local menuCamera: Camera? = nil
+local menuCameraType: Enum.CameraType? = nil
+local menuMouseBehavior: Enum.MouseBehavior? = nil
+local menuMouseIcon: boolean? = nil
+
+local function releaseMenuCamera()
+	if menuCamera and menuCameraType and menuCamera.CameraType == Enum.CameraType.Scriptable then
+		menuCamera.CameraType = menuCameraType
+	end
+	menuCamera = nil
+	menuCameraType = nil
+	if menuMouseBehavior then
+		UserInputService.MouseBehavior = menuMouseBehavior
+		menuMouseBehavior = nil
+	end
+	if menuMouseIcon ~= nil then
+		UserInputService.MouseIconEnabled = menuMouseIcon
+		menuMouseIcon = nil
+	end
+end
+
+local function updateMenuCamera()
+	if not CameraRecoilController.IsCursorUnlocked() then
+		releaseMenuCamera()
+		return
+	end
+	local camera = workspace.CurrentCamera
+	if camera ~= menuCamera then
+		releaseMenuCamera()
+		menuCamera = camera
+		menuCameraType = if camera then camera.CameraType else nil
+	end
+	if camera and camera.CameraType ~= Enum.CameraType.Scriptable then
+		menuCameraType = camera.CameraType
+		camera.CameraType = Enum.CameraType.Scriptable
+	end
+	if menuMouseBehavior == nil then
+		menuMouseBehavior = UserInputService.MouseBehavior
+		menuMouseIcon = UserInputService.MouseIconEnabled
+	end
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	UserInputService.MouseIconEnabled = true
+end
+
 local function getMovementTargetFOV(): number
 	local moveState = MovementController.GetState()
 	if moveState == "Slide" or moveState == "DolphinDive" then
@@ -126,10 +177,22 @@ local function getMovementTargetFOV(): number
 	return HIPFIRE_FOV
 end
 
+function CameraRecoilController.AddImpactShake(intensity: number)
+	impactShakeIntensity = math.clamp(impactShakeIntensity + intensity, 0, 1.5)
+end
+
 local function stepCamera(dt: number)
 	local camera = workspace.CurrentCamera
-	if camera == nil then
+	local diveImpact = MovementController.ConsumeDiveImpact()
+	if
+		camera == nil
+		or CameraRecoilController.IsCursorUnlocked()
+		or camera.CameraType == Enum.CameraType.Scriptable
+	then
 		return
+	end
+	if diveImpact then
+		CameraRecoilController.AddImpactShake(0.85)
 	end
 
 	local adsRate = if currentADSTime > 0.02 then dt / currentADSTime else 1
@@ -238,10 +301,6 @@ function CameraRecoilController.ApplyRecoil(recoilV: number, recoilH: number)
 	recoilTargetYaw = math.clamp(recoilTargetYaw + yawRad, -0.18, 0.18)
 end
 
-function CameraRecoilController.AddImpactShake(intensity: number)
-	impactShakeIntensity = math.clamp(impactShakeIntensity + intensity, 0, 1.5)
-end
-
 function CameraRecoilController.GetSuppressionIntensity(): number
 	return suppressionIntensity
 end
@@ -291,8 +350,17 @@ function CameraRecoilController.Start()
 		end
 	end)
 
-	trove:Connect(RunService.RenderStepped, function(dtObj: unknown)
-		stepCamera(dtObj :: number)
+	for _, attribute in ipairs({ "CursorUnlocked", "GadgetMenuOpen", "PlusMenuOpen" }) do
+		trove:Connect(localPlayer:GetAttributeChangedSignal(attribute), updateMenuCamera)
+	end
+	local binding = "BloxWarsMenuCamera"
+	RunService:BindToRenderStep(binding, Enum.RenderPriority.Camera.Value + 1, function(dt)
+		updateMenuCamera()
+		stepCamera(dt)
+	end)
+	trove:Add(function()
+		RunService:UnbindFromRenderStep(binding)
+		releaseMenuCamera()
 	end)
 end
 

@@ -268,11 +268,18 @@ end
 
 local function isPrimaryActive(): boolean
 	local slot = localPlayer:GetAttribute("ActiveToolSlot")
-	return slot == nil or slot == "Primary"
+	if localPlayer:GetAttribute("InVehicleControl") == true or (slot ~= nil and slot ~= "Primary") then
+		return false
+	end
+	local character = localPlayer.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	local seat = if humanoid then humanoid.SeatPart else nil
+	local vehicle = if seat then seat:FindFirstAncestorOfClass("Model") else nil
+	return vehicle == nil or vehicle:GetAttribute("VehicleId") == nil
 end
 
 local function fireSingleShot()
-	if not isPrimaryActive() or localPlayer:GetAttribute("PlusMenuOpen") == true then
+	if not isPrimaryActive() or CameraRecoilController.IsCursorUnlocked() then
 		return
 	end
 	local state = currentState
@@ -352,14 +359,14 @@ local function stepViewmodel(dt: number)
 		return
 	end
 
-	local plusOpen = localPlayer:GetAttribute("PlusMenuOpen") == true
+	local menuOpen = CameraRecoilController.IsCursorUnlocked()
 	local primaryActive = isPrimaryActive()
-	if not primaryActive then
+	if not primaryActive or menuOpen then
 		fireHeld = false
 		aimHeld = false
 	end
 	local isSwapping = os.clock() < state.SwapLockUntil
-	local shouldADS = aimHeld and primaryActive and not plusOpen and not isSwapping and not state.IsReloading
+	local shouldADS = aimHeld and primaryActive and not menuOpen and not isSwapping and not state.IsReloading
 	CameraRecoilController.SetADS(shouldADS, state.FinalADSTime, state.Equipped.Optic)
 
 	local glint = scopeGlintBillboard
@@ -369,7 +376,7 @@ local function stepViewmodel(dt: number)
 		localPlayer:SetAttribute("ScopeGlintActive", glintActive)
 	end
 
-	if fireHeld and primaryActive and not plusOpen and not isSwapping and not state.IsReloading then
+	if fireHeld and primaryActive and not menuOpen and not isSwapping and not state.IsReloading then
 		local weapon = WeaponsConfig.Get(state.WeaponId)
 		if weapon ~= nil and weapon.FireMode == "Auto" then
 			fireSingleShot()
@@ -586,7 +593,7 @@ function WeaponClientController.Start()
 		if processedObj == true then
 			return
 		end
-		if localPlayer:GetAttribute("PlusMenuOpen") == true or not isPrimaryActive() then
+		if CameraRecoilController.IsCursorUnlocked() or not isPrimaryActive() then
 			return
 		end
 		local input = inputObj :: InputObject
