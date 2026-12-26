@@ -1372,8 +1372,10 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 				validation.EndInstance
 			)
 		then
+			feedback(player, "Tirolesa: distancia muito curta")
 			return
 		end
+		feedback(player, "Tirolesa criada! Aperte E para usar")
 	elseif id == "RepairTool" then
 		if not hit or distance > 8 then
 			return

@@ -148,7 +148,7 @@ local COUNTERMEASURE_SPECS: { [CountermeasureType]: { Duration: number, Cooldown
 local ENTER_MAX_DISTANCE_STUDS = 12
 local EXIT_TRANSITION_SECONDS = 0.6
 local MOBILITY_HIT_DURATION_SECONDS = 4.0
-local RAM_MIN_SPEED_STUDS = 16
+local RAM_MIN_SPEED_STUDS = 8
 local ACTIVE_VEHICLES_FOLDER_NAME = "ActiveVehicles"
 
 local function createFallbackTrove(): TroveLike
@@ -947,7 +947,21 @@ local function applyExplosiveDamageAt(
 	unitDir: Vector3
 )
 	local radius = weaponSpec.ExplosionRadius
+	-- Protege o atirador e todos os ocupantes atualmente sentados no mesmo veículo contra auto-dano AOE
+	local protectedPlayers: { [Player]: boolean } = { [attacker] = true }
+	for _, desc in ipairs(shooterRecord.Model:GetDescendants()) do
+		if (desc:IsA("Seat") or desc:IsA("VehicleSeat")) and desc.Occupant ~= nil then
+			local occupantPlayer = Players:GetPlayerFromCharacter(desc.Occupant.Parent)
+			if occupantPlayer ~= nil then
+				protectedPlayers[occupantPlayer] = true
+			end
+		end
+	end
+
 	for _, target in ipairs(Players:GetPlayers()) do
+		if protectedPlayers[target] then
+			continue
+		end
 		local char = target.Character
 		if char == nil then
 			continue
@@ -1120,62 +1134,53 @@ local function stepVehicles(dt: number)
 			record.Model:SetAttribute("Health", math.round(record.Health))
 		end
 
-		-- Atropelamento MBT/AA em DestructibleHouses e Fortifications (respeita ImmuneToRam)
+		-- Probe the moving front at a bounded rate. Only the contacted member takes ram damage.
 		if
 			record.Config.CanRamDestructibleHouses
 			and destruction ~= nil
-			and (destruction.ApplyExplosion ~= nil or destruction.ApplyAuthoritativeDamage ~= nil)
+			and destruction.ApplyAuthoritativeDamage ~= nil
 			and nowLocal >= record.RamCooldownUntil
 		then
+			record.RamCooldownUntil = nowLocal + 0.1
 			local chassis = record.Chassis
-			local speed = chassis.AssemblyLinearVelocity.Magnitude
-			if speed >= RAM_MIN_SPEED_STUDS then
-				local includeList: { Instance } = {}
-				local houses = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleHouses)
-				local fortifications = Workspace:FindFirstChild("Fortifications")
-				if houses ~= nil then
-					table.insert(includeList, houses)
-				end
-				if fortifications ~= nil then
-					table.insert(includeList, fortifications)
-				end
-				if #includeList > 0 then
-					local overlap = OverlapParams.new()
-					overlap.FilterType = Enum.RaycastFilterType.Include
-					overlap.FilterDescendantsInstances = includeList
-					local frontCF = chassis.CFrame * CFrame.new(0, 0, -(chassis.Size.Z * 0.5 + 1.4))
-					local parts = Workspace:GetPartBoundsInBox(
-						frontCF,
-						Vector3.new(chassis.Size.X * 1.1, chassis.Size.Y, 4.2),
-						overlap
-					)
-					if #parts > 0 then
-						local rammedParts: { BasePart } = {}
-						for _, part in ipairs(parts) do
-							if
-								part:HasTag(Constants.TAGS.StructuralColumn)
-								or part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) == true
-							then
-								continue
+			local velocity = chassis.AssemblyLinearVelocity
+			local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+			local forward = chassis.CFrame.LookVector
+			local flatForward = Vector3.new(forward.X, 0, forward.Z)
+			if
+				horizontal.Magnitude >= RAM_MIN_SPEED_STUDS
+				and flatForward.Magnitude > 0.01
+				and horizontal.Unit:Dot(flatForward.Unit) > 0.5
+			then
+				local direction = horizontal.Unit
+				local frame = CFrame.lookAt(chassis.Position, chassis.Position + direction)
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				params.FilterDescendantsInstances = { record.Model }
+				params.RespectCanCollide = true
+				local hit = Workspace:Blockcast(
+					frame,
+					Vector3.new(chassis.Size.X * 0.8, chassis.Size.Y * 0.6, 0.2),
+					direction * (chassis.Size.Z * 0.5 + 0.35),
+					params
+				)
+				if hit and hit.Instance:IsA("BasePart") then
+					local part = hit.Instance
+					if
+						not part:HasTag(Constants.TAGS.StructuralColumn)
+						and part:GetAttribute("IsStructuralColumn") ~= true
+						and part:GetAttribute(Constants.ATTRIBUTES.ImmuneToRam) ~= true
+						and part:GetAttribute("IsFoundation") ~= true
+					then
+						local driver: Player? = nil
+						for _, control in pairs(vehicleControls) do
+							if control.Record == record and isDriver(control.Seat) then
+								driver = Players:GetPlayerFromCharacter(control.Humanoid.Parent)
+								break
 							end
-							table.insert(rammedParts, part)
 						end
-						if #rammedParts > 0 then
-							record.RamCooldownUntil = nowLocal + 0.3
-							local driverSeat = record.Model:FindFirstChild("Driver")
-							local driver: Player? = nil
-							if driverSeat ~= nil and driverSeat:IsA("Seat") and driverSeat.Occupant ~= nil then
-								driver = Players:GetPlayerFromCharacter(driverSeat.Occupant.Parent)
-							end
-							local contactPoint = chassis.Position + chassis.CFrame.LookVector * (chassis.Size.Z * 0.5)
-							local ramRadius = math.max(chassis.Size.X * 0.65, 5.5)
-							if destruction.ApplyExplosion ~= nil then
-								destruction.ApplyExplosion(contactPoint, ramRadius, 200, driver, "Ram")
-							elseif destruction.ApplyAuthoritativeDamage ~= nil then
-								for _, part in ipairs(rammedParts) do
-									destruction.ApplyAuthoritativeDamage(part, 200, "Ram", driver, contactPoint)
-								end
-							end
+						if destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, hit.Position) then
+							record.RamCooldownUntil = nowLocal + 0.6
 						end
 					end
 				end
