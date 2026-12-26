@@ -4,11 +4,14 @@
 		"$className": "DataModel",
 		"ReplicatedStorage": {
 			"$className": "ReplicatedStorage",
+			"BuildInfo": {
+				"$path": ".build/BuildInfo.luau"
+			},
 			"Shared": {
 				"$path": "src/shared"
 			},
 			"Packages": {
-				"$path": "Packages",
+				"$path": ".build/deps/Packages",
 				"$ignoreUnknownInstances": true
 			}
 		},
@@ -18,7 +21,7 @@
 				"$path": "src/server"
 			},
 			"ServerPackages": {
-				"$path": "ServerPackages",
+				"$path": ".build/deps/ServerPackages",
 				"$ignoreUnknownInstances": true
 			}
 		},

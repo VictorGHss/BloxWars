@@ -19,3 +19,6 @@ sourcemap.json
 .DS_Store
 Thumbs.db
 *.log
+
+# Generated build identity, dependencies and validation artifacts
+.build/
