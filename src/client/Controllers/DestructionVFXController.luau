@@ -34,6 +34,7 @@ local TERRAIN_MATERIAL_COLORS: { [Enum.Material]: Color3 } = {
 local DestructionVFXController = {}
 
 local activeTrove: TroveLike? = nil
+local effectsFolder: Folder? = nil
 local shakeConnection: RBXScriptConnection? = nil
 local shakeTimeRemaining = 0
 local shakeTotalDuration = 0
@@ -41,7 +42,7 @@ local shakePeakIntensity = 0
 local shakeCenter = Vector3.zero
 local originalColors: { [BasePart]: Color3 } = {}
 local originalCFrames: { [BasePart]: CFrame } = {}
-local trackedParts: { [BasePart]: boolean } = {}
+local trackedParts: { [BasePart]: RBXScriptConnection } = {}
 local recoilTokens: { [BasePart]: number } = {}
 local initialized = false
 local started = false
@@ -108,7 +109,7 @@ local function createAnchorPart(position: Vector3, lifetime: number): Part
 	anchor.CanTouch = false
 	anchor.CastShadow = false
 	anchor.Transparency = 1
-	anchor.Parent = Workspace
+	anchor.Parent = effectsFolder
 	Debris:AddItem(anchor, lifetime)
 	return anchor
 end
@@ -242,7 +243,8 @@ local function emitDustBurst(
 	speedMin: number,
 	speedMax: number,
 	lifeMin: number,
-	lifeMax: number
+	lifeMax: number,
+	directed: boolean?
 )
 	local emitter = Instance.new("ParticleEmitter")
 	emitter.Color = ColorSequence.new(color)
@@ -254,7 +256,8 @@ local function emitDustBurst(
 	})
 	emitter.Lifetime = NumberRange.new(lifeMin, lifeMax)
 	emitter.Speed = NumberRange.new(speedMin, speedMax)
-	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.EmissionDirection = Enum.NormalId.Front
+	emitter.SpreadAngle = if directed then Vector2.new(35, 35) else Vector2.new(180, 180)
 	emitter.Drag = 3
 	emitter.Rate = 0
 	emitter.Enabled = false
@@ -285,11 +288,10 @@ local function cachePartBaseline(part: BasePart)
 	if trackedParts[part] then
 		return
 	end
-	trackedParts[part] = true
 	originalColors[part] = part.Color
 	originalCFrames[part] = part.CFrame
 
-	part.Destroying:Once(function()
+	trackedParts[part] = part.Destroying:Once(function()
 		originalColors[part] = nil
 		originalCFrames[part] = nil
 		trackedParts[part] = nil
@@ -306,6 +308,7 @@ end
 
 local function addCrackLine(
 	parent: Instance,
+	scale: number,
 	name: string,
 	posX: number,
 	posY: number,
@@ -318,7 +321,7 @@ local function addCrackLine(
 	frame.Name = name
 	frame.AnchorPoint = Vector2.new(0.5, 0.5)
 	frame.Position = UDim2.fromScale(posX, posY)
-	frame.Size = UDim2.fromOffset(lengthPx, thicknessPx)
+	frame.Size = UDim2.fromOffset(lengthPx * scale, math.max(1, thicknessPx * scale))
 	frame.Rotation = rotationDeg
 	frame.BackgroundColor3 = Color3.fromRGB(24, 20, 18)
 	frame.BackgroundTransparency = transparency
@@ -331,6 +334,8 @@ local function updateCrackOverlay(part: BasePart, stage: number)
 	local clampedStage = math.clamp(stage, 1, 3)
 
 	for _, face in ipairs(faces) do
+		local width = if face == Enum.NormalId.Left or face == Enum.NormalId.Right then part.Size.Z else part.Size.X
+		local scale = math.clamp(math.min(width, part.Size.Y) / 3, 0.1, 2)
 		local guiName = CRACK_OVERLAY_NAME .. "_" .. face.Name
 		local existing = part:FindFirstChild(guiName)
 		local gui: SurfaceGui
@@ -342,6 +347,7 @@ local function updateCrackOverlay(part: BasePart, stage: number)
 			gui.Name = guiName
 			gui.Face = face
 			gui.AlwaysOnTop = false
+			gui.ClipsDescendants = true
 			gui.LightInfluence = 0.5
 			gui.PixelsPerStud = 12
 			gui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
@@ -349,26 +355,26 @@ local function updateCrackOverlay(part: BasePart, stage: number)
 		end
 
 		if clampedStage == 1 then
-			addCrackLine(gui, "Crack1", 0.44, 0.48, 22, 2, 28, 0.28)
-			addCrackLine(gui, "Crack2", 0.58, 0.55, 18, 2, -36, 0.32)
+			addCrackLine(gui, scale, "Crack1", 0.44, 0.48, 22, 2, 28, 0.28)
+			addCrackLine(gui, scale, "Crack2", 0.58, 0.55, 18, 2, -36, 0.32)
 		elseif clampedStage == 2 then
-			addCrackLine(gui, "Crack1", 0.40, 0.44, 28, 3, 24, 0.18)
-			addCrackLine(gui, "Crack2", 0.60, 0.56, 26, 3, -32, 0.2)
-			addCrackLine(gui, "Crack3", 0.52, 0.36, 22, 2, 74, 0.24)
-			addCrackLine(gui, "Crack4", 0.46, 0.66, 20, 2, -62, 0.26)
+			addCrackLine(gui, scale, "Crack1", 0.40, 0.44, 28, 3, 24, 0.18)
+			addCrackLine(gui, scale, "Crack2", 0.60, 0.56, 26, 3, -32, 0.2)
+			addCrackLine(gui, scale, "Crack3", 0.52, 0.36, 22, 2, 74, 0.24)
+			addCrackLine(gui, scale, "Crack4", 0.46, 0.66, 20, 2, -62, 0.26)
 		else
-			addCrackLine(gui, "Crack1", 0.38, 0.44, 34, 4, 22, 0.1)
-			addCrackLine(gui, "Crack2", 0.62, 0.56, 32, 4, -34, 0.1)
-			addCrackLine(gui, "Crack3", 0.50, 0.34, 28, 3, 76, 0.14)
-			addCrackLine(gui, "Crack4", 0.46, 0.68, 26, 3, -64, 0.14)
-			addCrackLine(gui, "Crack5", 0.30, 0.60, 24, 3, -18, 0.18)
-			addCrackLine(gui, "Crack6", 0.68, 0.38, 22, 3, 42, 0.18)
+			addCrackLine(gui, scale, "Crack1", 0.38, 0.44, 34, 4, 22, 0.1)
+			addCrackLine(gui, scale, "Crack2", 0.62, 0.56, 32, 4, -34, 0.1)
+			addCrackLine(gui, scale, "Crack3", 0.50, 0.34, 28, 3, 76, 0.14)
+			addCrackLine(gui, scale, "Crack4", 0.46, 0.68, 26, 3, -64, 0.14)
+			addCrackLine(gui, scale, "Crack5", 0.30, 0.60, 24, 3, -18, 0.18)
+			addCrackLine(gui, scale, "Crack6", 0.68, 0.38, 22, 3, 42, 0.18)
 
 			local smudge = Instance.new("Frame")
 			smudge.Name = "ImpactSmudge"
 			smudge.AnchorPoint = Vector2.new(0.5, 0.5)
 			smudge.Position = UDim2.fromScale(0.5, 0.5)
-			smudge.Size = UDim2.fromOffset(18, 18)
+			smudge.Size = UDim2.fromOffset(18 * scale, 18 * scale)
 			smudge.BackgroundColor3 = Color3.fromRGB(22, 18, 16)
 			smudge.BackgroundTransparency = 0.28
 			smudge.BorderSizePixel = 0
@@ -394,7 +400,9 @@ local function applyMicroRecoil(part: BasePart)
 	local token = (recoilTokens[part] or 0) + 1
 	recoilTokens[part] = token
 
+	local scale = math.min(1, math.max(part.Size.X, part.Size.Y, part.Size.Z) / 4)
 	local offset = Vector3.new(rng:NextNumber(-0.08, 0.08), rng:NextNumber(-0.05, 0.05), rng:NextNumber(-0.08, 0.08))
+		* scale
 	part.CFrame = baseCFrame * CFrame.new(offset)
 
 	task.delay(RECOIL_DURATION, function()
@@ -424,70 +432,110 @@ local function applyProgressiveDamage(part: BasePart, stage: number)
 	applyMicroRecoil(part)
 end
 
-local function handleChunkDamaged(payload: { [string]: unknown })
-	local position = extractVector3(payload, "position")
-		or extractVector3(payload, "impactPos")
-		or extractVector3(payload, "ImpactPos")
-	if position == nil then
-		return
-	end
+local function createImpactEffects(
+	payload: { [string]: unknown },
+	position: Vector3,
+	size: Vector3,
+	color: Color3,
+	destroyed: boolean
+): (Part, number, Vector3)
+	local scale = math.clamp(math.max(size.X, size.Y, size.Z) / 4, 0.25, 1.5)
+	local normal = extractVector3(payload, "impactNormal") or Vector3.yAxis
+	local anchor = createAnchorPart(position, 1.1)
+	anchor.CFrame = CFrame.lookAlong(position + normal * 0.04, normal)
+	emitDustBurst(
+		anchor,
+		color,
+		math.ceil((if destroyed then 16 else 9) * scale),
+		0.45 * scale,
+		1.4 * scale,
+		5,
+		14,
+		0.12 + 0.1 * scale,
+		0.18 + 0.35 * scale,
+		true
+	)
 
+	local flash = Instance.new("ParticleEmitter")
+	flash.Color = ColorSequence.new(color:Lerp(Color3.new(1, 1, 1), 0.7))
+	flash.LightEmission = 0.65
+	flash.Size = NumberSequence.new(0.45 * scale, 0)
+	flash.Transparency = NumberSequence.new(0.35, 1)
+	flash.Lifetime = NumberRange.new(0.07)
+	flash.Speed = NumberRange.new(0)
+	flash.Rate = 0
+	flash.Enabled = false
+	flash.Parent = anchor
+	flash:Emit(1)
+
+	return anchor, scale, normal
+end
+
+local function getVisibleImpactPosition(payload: { [string]: unknown }): Vector3?
+	local position = extractVector3(payload, "ImpactPos")
+		or extractVector3(payload, "impactPos")
+		or extractVector3(payload, "position")
+	local camera = Workspace.CurrentCamera
+	if position == nil or camera == nil or (camera.CFrame.Position - position).Magnitude > MAX_SHAKE_DISTANCE then
+		return nil
+	end
+	return position
+end
+
+local function handleChunkDamaged(payload: { [string]: unknown })
 	local part = extractBasePart(payload, "part")
 		or extractBasePart(payload, "Part")
 		or extractBasePart(payload, "TargetPart")
-	local stage = math.max(1, math.floor(extractNumber(payload, "stage", extractNumber(payload, "Stage", 1))))
-	if part ~= nil then
+	local stage = math.floor(
+		extractNumber(payload, "DamageStage", extractNumber(payload, "stage", extractNumber(payload, "Stage", 1)))
+	)
+	if part ~= nil and stage > 0 then
 		applyProgressiveDamage(part, stage)
 	end
 
+	local position = getVisibleImpactPosition(payload)
+	if position == nil then
+		return
+	end
+	local size = extractVector3(payload, "size") or (if part then part.Size else Vector3.new(4, 4, 4))
 	local color = extractColor(payload, "color", Color3.fromRGB(165, 155, 140))
-	local anchor = createAnchorPart(position, 1.5)
-	emitDustBurst(anchor, color, 12, 0.35, 1.1, 4, 12, 0.25, 0.65)
+	local anchor, scale = createImpactEffects(payload, position, size, color, false)
 	attachSound(anchor, "SledgehammerHit", 0.6, rng:NextNumber(0.9, 1.15))
-	startCameraShake(position, 0.14, 0.22)
+	startCameraShake(position, 0.14, 0.15 * scale)
 end
 
 local function handleChunkDestroyed(payload: { [string]: unknown })
-	local position = extractVector3(payload, "position")
-		or extractVector3(payload, "impactPos")
-		or extractVector3(payload, "ImpactPos")
+	local position = getVisibleImpactPosition(payload)
 	if position == nil then
 		return
 	end
 
 	local color = extractColor(payload, "color", Color3.fromRGB(145, 138, 128))
 	local material = extractMaterial(payload, "material", Enum.Material.Concrete)
-
-	local anchor = createAnchorPart(position, 1.8)
-	emitDustBurst(anchor, color, 20, 0.6, 2.2, 6, 18, 0.4, 0.95)
+	local size = extractVector3(payload, "size") or Vector3.new(4, 4, 4)
+	local anchor, scale, normal = createImpactEffects(payload, position, size, color, true)
 	attachSound(anchor, "ChunkRupture", 0.75, rng:NextNumber(0.85, 1.05))
-	startCameraShake(position, 0.22, 0.38)
+	startCameraShake(position, 0.18, 0.26 * scale)
 
-	local fragmentCount = rng:NextInteger(4, 6)
-	for _ = 1, fragmentCount do
-		local sizeX = rng:NextNumber(0.6, 1.4)
-		local sizeY = rng:NextNumber(0.6, 1.4)
-		local sizeZ = rng:NextNumber(0.6, 1.4)
-
+	for _ = 1, math.clamp(math.ceil(5 * scale), 2, 6) do
 		local fragment = Instance.new("Part")
 		fragment.Name = "DestructionDebris"
-		fragment.Size = Vector3.new(sizeX, sizeY, sizeZ)
+		fragment.Size = Vector3.new(rng:NextNumber(0.35, 0.8), rng:NextNumber(0.35, 0.8), rng:NextNumber(0.35, 0.8))
+			* scale
 		fragment.Color = color
 		fragment.Material = material
-		fragment.Anchored = false
 		fragment.CanCollide = false
 		fragment.CanQuery = false
 		fragment.CanTouch = false
 		fragment.CastShadow = false
-		fragment.CFrame = CFrame.new(
-			position + Vector3.new(rng:NextNumber(-1, 1), rng:NextNumber(-0.5, 1), rng:NextNumber(-1, 1))
-		) * CFrame.Angles(rng:NextNumber(0, math.pi), rng:NextNumber(0, math.pi), rng:NextNumber(0, math.pi))
-		fragment.AssemblyLinearVelocity =
-			Vector3.new(rng:NextNumber(-18, 18), rng:NextNumber(8, 24), rng:NextNumber(-18, 18))
+		fragment.CFrame = CFrame.new(anchor.Position + normal * 0.12)
+			* CFrame.Angles(rng:NextNumber(0, math.pi), rng:NextNumber(0, math.pi), rng:NextNumber(0, math.pi))
+		fragment.Parent = effectsFolder
+		fragment.AssemblyLinearVelocity = normal * rng:NextNumber(10, 18)
+			+ Vector3.new(rng:NextNumber(-5, 5), rng:NextNumber(2, 8), rng:NextNumber(-5, 5))
 		fragment.AssemblyAngularVelocity =
-			Vector3.new(rng:NextNumber(-10, 10), rng:NextNumber(-10, 10), rng:NextNumber(-10, 10))
-		fragment.Parent = Workspace
-		Debris:AddItem(fragment, 1.5)
+			Vector3.new(rng:NextNumber(-14, 14), rng:NextNumber(-14, 14), rng:NextNumber(-14, 14))
+		Debris:AddItem(fragment, 0.28 + 0.45 * scale)
 	end
 end
 
@@ -612,6 +660,30 @@ function DestructionVFXController.Start()
 		return
 	end
 
+	local folder = trove:Add(Instance.new("Folder"))
+	folder.Name = "LocalDestructionEffects"
+	folder.Parent = Workspace
+	effectsFolder = folder
+	trove:Add(function()
+		for part, connection in pairs(trackedParts) do
+			connection:Disconnect()
+			if part.Parent ~= nil then
+				part.Color = originalColors[part]
+				part.CFrame = originalCFrames[part]
+				for _, face in ipairs(getCrackFaces(part)) do
+					local overlay = part:FindFirstChild(CRACK_OVERLAY_NAME .. "_" .. face.Name)
+					if overlay ~= nil then
+						overlay:Destroy()
+					end
+				end
+			end
+		end
+		table.clear(originalColors)
+		table.clear(originalCFrames)
+		table.clear(trackedParts)
+		table.clear(recoilTokens)
+	end)
+
 	local destructionRemote = Remotes.GetRemoteEvent("Destruction_Damage")
 	local terrainRemote = Remotes.GetRemoteEvent("Terrain_DigRequest")
 
@@ -622,16 +694,12 @@ end
 function DestructionVFXController.Destroy()
 	stopCameraShake()
 
-	table.clear(originalColors)
-	table.clear(originalCFrames)
-	table.clear(trackedParts)
-	table.clear(recoilTokens)
-
 	if activeTrove ~= nil then
 		activeTrove:Destroy()
 		activeTrove = nil
 	end
 
+	effectsFolder = nil
 	initialized = false
 	started = false
 end
