@@ -13,6 +13,7 @@ local Remotes = require(Shared:WaitForChild("Net"):WaitForChild("Remotes"))
 local Classes = require(Shared:WaitForChild("Config"):WaitForChild("ClassesConfig"))
 local RaycastUtil = require(Shared:WaitForChild("Util"):WaitForChild("RaycastUtil"))
 local Trove = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Trove"))
+local MovementController = require(script.Parent:WaitForChild("MovementController"))
 
 type Cleanup = {
 	Connect: (self: Cleanup, signal: RBXScriptSignal, callback: (...unknown) -> ()) -> RBXScriptConnection,
@@ -42,6 +43,8 @@ local noiseTime = 0
 local feedback = ""
 local feedbackUntil = 0
 local anchorFeedback = ""
+local hookActionSeq = 0
+local spawnEpoch = 1
 
 local function showFeedback(message: string)
 	feedback = message
@@ -568,6 +571,32 @@ function Controller.Start()
 			stopDrone()
 		elseif data.kind == "GadgetFeedback" and type(data.message) == "string" then
 			showFeedback(data.message)
+		elseif data.kind == "ZipHookCommit" then
+			MovementController.OnZipHookCommit(data)
+			showFeedback(
+				if data.isEnemy == true or data.targetType == "Enemy" then "Enemy Grapple!" else "Zip-Hook engatado!"
+			)
+		elseif data.kind == "ZipHookReject" then
+			local seq = if type(data.actionSeq) == "number" then data.actionSeq else 0
+			local reason = if type(data.reason) == "string" then data.reason else ""
+			MovementController.OnZipHookReject(seq, reason)
+			showFeedback("Sem âncora no alcance")
+		elseif data.kind == "ZipHookRelease" then
+			local reason = if type(data.reason) == "string" then data.reason else ""
+			MovementController.OnZipHookRelease(reason)
+			if reason == "AnchorDestroyed" then
+				showFeedback("Âncora destruída!")
+			end
+		elseif data.kind == "EnemyPullApplied" then
+			MovementController.OnEnemyPullApplied(data)
+			showFeedback("Puxado por Zip-Hook!")
+		elseif
+			data.kind == "ZiplineCommit"
+			and typeof(data.startPos) == "Vector3"
+			and typeof(data.endPos) == "Vector3"
+		then
+			local railId = if type(data.railId) == "string" then data.railId else ""
+			MovementController.OnZiplineCommit(data.startPos :: Vector3, data.endPos :: Vector3, railId)
 		end
 	end)
 	trove:Connect(Remotes.GetRemoteEvent("Squad_SpotOrOrder").OnClientEvent, function(raw: unknown)
@@ -637,8 +666,36 @@ function Controller.Start()
 		end
 		local slot = slotForKey(key)
 		if slot then
-			if key ~= Enum.KeyCode.Q or player:GetAttribute("ActiveToolSlot") ~= "Fortification" then
+			if key == Enum.KeyCode.Q and player:GetAttribute("ActiveToolSlot") == "Fortification" then
+				return
+			end
+			local gadgetId = player:GetAttribute("GadgetSlot" .. slot)
+			if slot == 1 and gadgetId == "ZipHook" then
+				if MovementController.IsHookActive() then
+					MovementController.CancelZipHook()
+					ew("ZipHookRelease", Vector3.zero)
+					showFeedback("Zip-Hook solto")
+				else
+					local camera = workspace.CurrentCamera
+					if camera then
+						hookActionSeq += 1
+						local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+						MovementController.RequestZipHook(ray.Origin, ray.Direction, hookActionSeq)
+						ew("ZipHookIntent", cameraAim(), {
+							actionSeq = hookActionSeq,
+							spawnEpoch = spawnEpoch,
+							origin = ray.Origin,
+							direction = ray.Direction,
+						})
+					end
+				end
+			elseif gadgetId == "BidirectionalZipline" then
 				heldSlot = slot
+			else
+				activate(slot)
+				if type(gadgetId) == "string" and gadgetId ~= "" then
+					showFeedback(gadgetId .. " acionado")
+				end
 			end
 		elseif key == Enum.KeyCode.V or input.UserInputType == Enum.UserInputType.MouseButton3 then
 			local order = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
@@ -657,6 +714,7 @@ function Controller.Start()
 		end
 	end)
 	trove:Connect(player.CharacterAdded, function(char: unknown)
+		spawnEpoch += 1
 		bindCharacter(char :: Model)
 	end)
 	trove:Connect(player.CharacterRemoving, function()

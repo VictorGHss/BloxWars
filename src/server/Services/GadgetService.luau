@@ -12,6 +12,7 @@ local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Remotes = require(Shared:WaitForChild("Net"):WaitForChild("Remotes"))
 local Classes = require(Shared:WaitForChild("Config"):WaitForChild("ClassesConfig"))
 local RaycastUtil = require(Shared:WaitForChild("Util"):WaitForChild("RaycastUtil"))
+local Tuning = require(Shared:WaitForChild("Movement"):WaitForChild("Tuning"))
 local Trove = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Trove"))
 local Squad = require(script.Parent:WaitForChild("SquadSpotService"))
 local EW = require(script.Parent:WaitForChild("ElectronicWarfareService"))
@@ -36,6 +37,7 @@ local started = false
 local states: { [Player]: Loadout } = {}
 local drones: { [Player]: Drone } = {}
 local cables: { [BasePart]: Cable } = {}
+local hookAnchors: { [Player]: Cleanup } = {}
 local reviveLocks: { [Player]: boolean } = {}
 local requestTimes: { [Player]: number } = {}
 local instances = Instance.new("Folder")
@@ -105,7 +107,7 @@ local cooldowns: { [string]: number } = {
 	MedCrate = 15,
 	GrenadeLauncher = 2,
 	ModularLadder = 4,
-	ZipHook = 4,
+	ZipHook = 7,
 	RepairTool = 1,
 	RPG7 = 2,
 	Stinger = 3,
@@ -737,43 +739,222 @@ local function makeCable(player: Player, start: Vector3, finish: Vector3, a: Bas
 	return true
 end
 
+local function clearHookAnchor(player: Player)
+	local anchorScope = hookAnchors[player]
+	if anchorScope ~= nil then
+		hookAnchors[player] = nil
+		anchorScope:Destroy()
+	end
+end
+
+local function computeZiplineSpan(part: BasePart, refPos: Vector3): (Vector3, Vector3, Vector3)
+	local a = part.CFrame:PointToWorldSpace(Vector3.new(0, 0, -part.Size.Z / 2))
+	local b = part.CFrame:PointToWorldSpace(Vector3.new(0, 0, part.Size.Z / 2))
+	local segment = b - a
+	local segDot = segment:Dot(segment)
+	local alpha = if segDot > 1e-4 then math.clamp((refPos - a):Dot(segment) / segDot, 0, 1) else 0
+	local closest = a + segment * alpha
+	local destination = if alpha < 0.5 then b else a
+	return closest, destination, a
+end
+
 local function traverse(player: Player, part: BasePart)
 	local cable = cables[part]
 	local _, hum, root = characterParts(player)
-	if not cable or not hum or not root or hum.Health <= 0 then
+	if
+		not cable
+		or not hum
+		or not root
+		or hum.Health <= 0
+		or player:GetAttribute("InVehicleControl") == true
+		or hum.SeatPart ~= nil
+	then
 		return
 	end
 	if classOf(player) ~= "Recon" and not Squad.SameSquad(player, cable.Owner) then
 		return
 	end
-	local a, b =
-		part.CFrame:PointToWorldSpace(Vector3.new(0, 0, -part.Size.Z / 2)),
-		part.CFrame:PointToWorldSpace(Vector3.new(0, 0, part.Size.Z / 2))
-	local segment = b - a
-	local alpha = math.clamp((root.Position - a):Dot(segment) / segment:Dot(segment), 0, 1)
-	local closest = a + segment * alpha
-	if (root.Position - closest).Magnitude > 8 then
+	local closest, destination = computeZiplineSpan(part, root.Position)
+	if (root.Position - closest).Magnitude > 12 then
 		return
 	end
-	local destination = if alpha < 0.5 then b else a
-	local duration = math.max(0.3, (destination - closest).Magnitude / 45)
-	player:SetAttribute("TraversalKind", "Zipline")
-	player:SetAttribute("TraversalUntil", clock() + duration)
-	local oldAnchored = root.Anchored
-	root.Anchored = true
-	local tween = TweenService:Create(
-		root,
-		TweenInfo.new(duration, Enum.EasingStyle.Linear),
-		{ CFrame = CFrame.new(destination + Vector3.new(0, -2, 0)) }
-	)
-	tween:Play()
-	task.spawn(function()
-		tween.Completed:Wait()
-		if root.Parent then
-			root.Anchored = oldAnchored
+	local railId = tostring(part:GetAttribute("EntityId") or part:GetFullName())
+	Remotes.GetRemoteEvent("EW_Action"):FireClient(player, {
+		kind = "ZiplineCommit",
+		startPos = closest,
+		endPos = destination,
+		railId = railId,
+	})
+end
+
+local function resolveZipHook(player: Player, state: Loadout, position: Vector3, raw: { [string]: unknown }?)
+	local remote = Remotes.GetRemoteEvent("EW_Action")
+	local actionSeq = if raw ~= nil and type(raw.actionSeq) == "number" then raw.actionSeq else 0
+	local char, hum, root = characterParts(player)
+	if
+		not char
+		or not hum
+		or not root
+		or hum.Health <= 0
+		or player:GetAttribute("InVehicleControl") == true
+		or hum.SeatPart ~= nil
+		or attrNumber(player, "GadgetsDisabledUntil") > clock()
+	then
+		remote:FireClient(player, {
+			kind = "ZipHookReject",
+			actionSeq = actionSeq,
+			reason = "InvalidState",
+		})
+		return
+	end
+	if raw ~= nil and raw.spawnEpoch ~= nil and type(raw.spawnEpoch) ~= "number" then
+		remote:FireClient(player, {
+			kind = "ZipHookReject",
+			actionSeq = actionSeq,
+			reason = "InvalidEpoch",
+		})
+		return
+	end
+	if clock() < (state.Ready["ZipHook"] or 0) then
+		remote:FireClient(player, {
+			kind = "ZipHookReject",
+			actionSeq = actionSeq,
+			reason = "Cooldown",
+		})
+		return
+	end
+
+	clearHookAnchor(player)
+
+	local rayOrigin = root.Position
+	local rayDir: Vector3? = nil
+	if raw ~= nil and typeof(raw.origin) == "Vector3" and typeof(raw.direction) == "Vector3" then
+		local reqOrigin = raw.origin :: Vector3
+		local reqDir = raw.direction :: Vector3
+		if (reqOrigin - root.Position).Magnitude <= 14 and reqDir.Magnitude > 1e-4 then
+			rayOrigin = reqOrigin
+			rayDir = reqDir.Unit
 		end
-		tween:Destroy()
-	end)
+	end
+	if rayDir == nil then
+		local delta = position - root.Position
+		if delta.Magnitude > 1e-4 then
+			rayDir = delta.Unit
+		end
+	end
+	if rayDir == nil then
+		state.Ready["ZipHook"] = clock() + Tuning.HookCooldownMiss
+		remote:FireClient(player, {
+			kind = "ZipHookReject",
+			actionSeq = actionSeq,
+			reason = "NoAnchor",
+		})
+		return
+	end
+
+	local hit = workspace:Raycast(rayOrigin, rayDir * Tuning.HookMaxRangeStructure, RaycastUtil.CreateParams({ char }))
+
+	if hit ~= nil then
+		local dist = (hit.Position - root.Position).Magnitude
+
+		-- 1. Cabo de Tirolesa
+		if CollectionService:HasTag(hit.Instance, "Zipline") and hit.Instance:IsA("BasePart") then
+			local closest, destination = computeZiplineSpan(hit.Instance, hit.Position)
+			local railId = tostring(hit.Instance:GetAttribute("EntityId") or hit.Instance:GetFullName())
+			state.Ready["ZipHook"] = clock() + Tuning.HookCooldownHit
+			remote:FireClient(player, {
+				kind = "ZipHookCommit",
+				mode = "Rail",
+				actionSeq = actionSeq,
+				startPos = closest,
+				endPos = destination,
+				railId = railId,
+			})
+			return
+		end
+
+		-- 2. Inimigo vivo (até 55 studs)
+		local targetPlayer = identify(hit.Instance)
+		if targetPlayer ~= nil then
+			if dist <= Tuning.HookMaxRangeEnemy and not friendly(player, targetPlayer) then
+				local _, targetHum, targetRoot = characterParts(targetPlayer)
+				if
+					targetHum ~= nil
+					and targetRoot ~= nil
+					and targetHum.Health > 0
+					and attrNumber(targetPlayer, "EnemyPullImmuneUntil") <= clock()
+				then
+					targetPlayer:SetAttribute("EnemyPullImmuneUntil", clock() + Tuning.EnemyPullImmunity)
+					state.Ready["ZipHook"] = clock() + Tuning.HookCooldownHit
+					remote:FireClient(player, {
+						kind = "ZipHookCommit",
+						mode = "EnemyPull",
+						isEnemy = true,
+						targetType = "Enemy",
+						actionSeq = actionSeq,
+						targetUserId = targetPlayer.UserId,
+						anchorPos = targetRoot.Position,
+						duration = Tuning.EnemyPullDuration,
+						closingSpeed = Tuning.EnemyPullClosingSpeed,
+						targetShare = Tuning.EnemyPullTargetShare,
+						casterShare = Tuning.EnemyPullCasterShare,
+						stopDistance = Tuning.EnemyPullStopDistance,
+					})
+					remote:FireClient(targetPlayer, {
+						kind = "EnemyPullApplied",
+						casterUserId = player.UserId,
+						targetPosition = root.Position,
+						duration = Tuning.EnemyPullDuration,
+						closingSpeed = Tuning.EnemyPullClosingSpeed,
+						share = Tuning.EnemyPullTargetShare,
+						stopDistance = Tuning.EnemyPullStopDistance,
+						isTarget = true,
+					})
+					return
+				end
+			end
+		elseif dist <= Tuning.HookMaxRangeStructure and hit.Instance:IsA("BasePart") then
+			-- 3. Estrutura sólida (até 110 studs) com watcher de destruição
+			local anchorPart = hit.Instance
+			local localPoint = anchorPart.CFrame:PointToObjectSpace(hit.Position)
+			local anchorScope = Trove.new() :: Cleanup
+			hookAnchors[player] = anchorScope
+			local function onAnchorLost()
+				if hookAnchors[player] ~= anchorScope then
+					return
+				end
+				clearHookAnchor(player)
+				remote:FireClient(player, {
+					kind = "ZipHookRelease",
+					reason = "AnchorDestroyed",
+				})
+			end
+			anchorScope:Connect(anchorPart.Destroying, onAnchorLost)
+			anchorScope:Connect(anchorPart.AncestryChanged, function()
+				if not anchorPart:IsDescendantOf(workspace) then
+					onAnchorLost()
+				end
+			end)
+			state.Ready["ZipHook"] = clock() + Tuning.HookCooldownHit
+			remote:FireClient(player, {
+				kind = "ZipHookCommit",
+				mode = "WorldAnchor",
+				actionSeq = actionSeq,
+				anchorPos = hit.Position,
+				anchorPart = anchorPart,
+				anchorLocalPoint = localPoint,
+			})
+			return
+		end
+	end
+
+	-- 4. Erro / Sem âncora válida
+	state.Ready["ZipHook"] = clock() + Tuning.HookCooldownMiss
+	remote:FireClient(player, {
+		kind = "ZipHookReject",
+		actionSeq = actionSeq,
+		reason = "NoAnchor",
+	})
 end
 
 local function startDrone(player: Player)
@@ -918,15 +1099,8 @@ local function use(player: Player, state: Loadout, slot: number, position: Vecto
 		state.Ready[id] = clock() + 8
 		return
 	elseif id == "ZipHook" then
-		if not hit or distance > 22 then
-			feedback(player, "Zip-Hook: mire numa superfície a até 22 studs")
-			return
-		end
-		local direction = (point - root.Position).Unit
-		player:SetAttribute("TraversalUntil", clock() + 0.7)
-		player:SetAttribute("TraversalKind", "ZipHook")
-		root.AssemblyLinearVelocity = direction * 48 + Vector3.new(0, 12, 0)
-		feedback(player, "Zip-Hook disparado")
+		resolveZipHook(player, state, position, nil)
+		return
 	elseif id == "BidirectionalZipline" then
 		local validation =
 			RaycastUtil.ValidateZiplineAnchors(root.Position, position - root.Position, 80, 8, 55, { char, instances })
@@ -1278,6 +1452,12 @@ local function handle(player: Player, raw: { [string]: unknown })
 	if action == "Equip" then
 		equip(player, state, raw)
 		return
+	elseif action == "ZipHookIntent" then
+		resolveZipHook(player, state, pos, raw)
+		return
+	elseif action == "ZipHookRelease" then
+		clearHookAnchor(player)
+		return
 	elseif action == "TraverseZipline" then
 		local hit = hitAt(player, pos, 12)
 		if hit and hit.Instance:IsA("BasePart") then
@@ -1371,6 +1551,7 @@ local function bindPlayer(player: Player)
 	end)
 	child:Connect(player.CharacterRemoving, function()
 		stopDrone(player)
+		clearHookAnchor(player)
 	end)
 	if player.Character then
 		task.spawn(bindCharacter, player.Character)
@@ -1400,6 +1581,7 @@ function Service.Start()
 	trove:Connect(Players.PlayerRemoving, function(p: unknown)
 		local player = p :: Player
 		stopDrone(player)
+		clearHookAnchor(player)
 		if deathScopes[player] then
 			deathScopes[player]:Destroy()
 			deathScopes[player] = nil
@@ -1479,6 +1661,9 @@ function Service.Shutdown()
 	EW.SetActionHandler(nil)
 	for player in pairs(drones) do
 		stopDrone(player)
+	end
+	for player in pairs(hookAnchors) do
+		clearHookAnchor(player)
 	end
 	for _, cable in pairs(cables) do
 		cable.Part:Destroy()
