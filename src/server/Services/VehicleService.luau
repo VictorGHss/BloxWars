@@ -148,7 +148,7 @@ local COUNTERMEASURE_SPECS: { [CountermeasureType]: { Duration: number, Cooldown
 local ENTER_MAX_DISTANCE_STUDS = 12
 local EXIT_TRANSITION_SECONDS = 0.6
 local MOBILITY_HIT_DURATION_SECONDS = 4.0
-local RAM_MIN_SPEED_STUDS = 16
+local RAM_MIN_SPEED_STUDS = 8
 local ACTIVE_VEHICLES_FOLDER_NAME = "ActiveVehicles"
 
 local function createFallbackTrove(): TroveLike
@@ -947,7 +947,21 @@ local function applyExplosiveDamageAt(
 	unitDir: Vector3
 )
 	local radius = weaponSpec.ExplosionRadius
+	-- Protege o atirador e todos os ocupantes atualmente sentados no mesmo veículo contra auto-dano AOE
+	local protectedPlayers: { [Player]: boolean } = { [attacker] = true }
+	for _, desc in ipairs(shooterRecord.Model:GetDescendants()) do
+		if desc:IsA("Seat") and desc.Occupant ~= nil then
+			local occupantPlayer = Players:GetPlayerFromCharacter(desc.Occupant.Parent)
+			if occupantPlayer ~= nil then
+				protectedPlayers[occupantPlayer] = true
+			end
+		end
+	end
+
 	for _, target in ipairs(Players:GetPlayers()) do
+		if protectedPlayers[target] then
+			continue
+		end
 		local char = target.Character
 		if char == nil then
 			continue
@@ -1132,9 +1146,13 @@ local function stepVehicles(dt: number)
 			if speed >= RAM_MIN_SPEED_STUDS then
 				local includeList: { Instance } = {}
 				local houses = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleHouses)
+				local buildings = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleBuildings)
 				local fortifications = Workspace:FindFirstChild("Fortifications")
 				if houses ~= nil then
 					table.insert(includeList, houses)
+				end
+				if buildings ~= nil then
+					table.insert(includeList, buildings)
 				end
 				if fortifications ~= nil then
 					table.insert(includeList, fortifications)
@@ -1167,13 +1185,13 @@ local function stepVehicles(dt: number)
 							if driverSeat ~= nil and driverSeat:IsA("Seat") and driverSeat.Occupant ~= nil then
 								driver = Players:GetPlayerFromCharacter(driverSeat.Occupant.Parent)
 							end
-							local contactPoint = chassis.Position + chassis.CFrame.LookVector * (chassis.Size.Z * 0.5)
-							local ramRadius = math.max(chassis.Size.X * 0.65, 5.5)
+							local frontContactPos = chassis.Position
+								+ chassis.CFrame.LookVector * (chassis.Size.Z * 0.5 + 1.0)
 							if destruction.ApplyExplosion ~= nil then
-								destruction.ApplyExplosion(contactPoint, ramRadius, 200, driver, "Ram")
+								destruction.ApplyExplosion(frontContactPos, 5.5, 220, driver, "VehicleRam")
 							elseif destruction.ApplyAuthoritativeDamage ~= nil then
 								for _, part in ipairs(rammedParts) do
-									destruction.ApplyAuthoritativeDamage(part, 200, "Ram", driver, contactPoint)
+									destruction.ApplyAuthoritativeDamage(part, 220, "Ram", driver, frontContactPos)
 								end
 							end
 						end
