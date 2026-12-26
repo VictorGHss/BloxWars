@@ -133,6 +133,8 @@ local defaultAirMoveMaxForce = 10000
 local standingGroundOffset = 3
 local defaultGroundFriction = 0
 local vehicleSuspended = false
+local lastHookTelemetryTime = 0
+local lastLoggedMode: Types.MotorMode = "Ground"
 
 -- Visuais do Zip-Hook
 local hookBeam: Beam? = nil
@@ -1129,7 +1131,7 @@ local function stepSimulation(dt: number)
 	local postureDrop = if motorState.Posture == "Prone" then 1.5 elseif motorState.Posture == "Crouch" then 0.75 else 0
 	local targetOffset = math.max(rootPart.Size.Y * 0.5 + 0.2, standingGroundOffset - postureDrop)
 	groundCtrl.GroundOffset += (targetOffset - groundCtrl.GroundOffset) * (1 - math.exp(-dt / 0.1))
-	sensor.SearchDistance = groundCtrl.GroundOffset + 0.6
+	sensor.SearchDistance = math.max(standingGroundOffset + 0.6, groundCtrl.GroundOffset + 0.8)
 	airCtrl.MaintainLinearMomentum = output.MaintainLinearMomentum
 	manager.MovingDirection = output.MovingDirection
 	manager.FacingDirection = if output.FacingDirection.Magnitude > 1e-4
@@ -1198,6 +1200,58 @@ local function stepSimulation(dt: number)
 	updateHookVisuals()
 	updateWingsuitFeedback(rootPart)
 	applyPose(dt, camForward)
+
+	-- Telemetria opt-in a 5 Hz e transições de modo para diagnóstico de runtime do Zip-Hook
+	if localPlayer:GetAttribute("DebugZipHook") == true then
+		if motorState.Mode ~= lastLoggedMode then
+			if
+				lastLoggedMode == "Grapple"
+				or motorState.Mode == "Grapple"
+				or motorState.Mode == "LandingSlide"
+				or lastLoggedMode == "HookPending"
+			then
+				local dist = (motorState.Hook.AnchorPosition - rootPart.Position).Magnitude
+				print(
+					string.format(
+						"[ZipHook:Transition] %s -> %s seq=%d grounded=%s dist=%.1f vel=%.1f auth=%.2f",
+						lastLoggedMode,
+						motorState.Mode,
+						motorState.Hook.ActionSeq,
+						tostring(sensors.Grounded),
+						dist,
+						rootPart.AssemblyLinearVelocity.Magnitude,
+						math.max(0, motorState.LandingSlideAuthUntil - motorState.SimTime)
+					)
+				)
+			end
+			lastLoggedMode = motorState.Mode
+		end
+
+		local nowT = os.clock()
+		if
+			(motorState.Mode == "HookPending" or motorState.Mode == "Grapple" or motorState.Mode == "LandingSlide")
+			and nowT - lastHookTelemetryTime >= 0.2
+		then
+			lastHookTelemetryTime = nowT
+			local dist = (motorState.Hook.AnchorPosition - rootPart.Position).Magnitude
+			local ctrlName = if manager.ActiveController == airCtrl
+				then "Air"
+				elseif manager.ActiveController == groundCtrl then "Ground"
+				else "None"
+			print(
+				string.format(
+					"[ZipHook:5Hz] mode=%s spd=%.1f tgt=%.1f grounded=%s dist=%.1f gScale=%.2f ctrl=%s",
+					motorState.Mode,
+					rootPart.AssemblyLinearVelocity.Magnitude,
+					output.MoveSpeed,
+					tostring(sensors.Grounded),
+					dist,
+					output.GravityScale,
+					ctrlName
+				)
+			)
+		end
+	end
 
 	-- Telemetria Movement_StateSync (throttled 1/15s)
 	syncAccum += dt
