@@ -1,17 +1,21 @@
 --!strict
 
+local ContextActionService = game:GetService("ContextActionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local ContextActionService = game:GetService("ContextActionService")
 local UserInputService = game:GetService("UserInputService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
-local Config = Shared:WaitForChild("Config")
+local MovementFolder = Shared:WaitForChild("Movement")
 local Net = Shared:WaitForChild("Net")
 local Util = Shared:WaitForChild("Util")
 
-local Constants = require(Config:WaitForChild("Constants"))
+local InputFrame = require(MovementFolder:WaitForChild("InputFrame"))
+local MotorStep = require(MovementFolder:WaitForChild("MotorStep"))
+local StateReducer = require(MovementFolder:WaitForChild("StateReducer"))
+local Tuning = require(MovementFolder:WaitForChild("Tuning"))
+local Types = require(MovementFolder:WaitForChild("Types"))
 local Remotes = require(Net:WaitForChild("Remotes"))
 local RaycastUtil = require(Util:WaitForChild("RaycastUtil"))
 
@@ -36,45 +40,18 @@ type TroveLike = {
 	Destroy: (self: TroveLike) -> (),
 }
 
-local WALK_SPEED = Constants.WALK_SPEED
-local SPRINT_SPEED = Constants.SPRINT_SPEED
-local TAC_SPRINT_SPEED = Constants.TAC_SPRINT_SPEED
-local TAC_SPRINT_DELAY_SECONDS = 0.85
-local MIN_SPRINT_SPEED = 22
+type PoseJoint = Motor6D | AnimationConstraint
 
-local DEFAULT_JUMP_POWER = 52
-local EXHAUSTED_JUMP_POWER = 34
-
-local SLIDE_DURATION_SECONDS = 0.65
-local SLIDE_BURST_SPEED = Constants.SLIDE_BURST_SPEED
-local SLIDE_END_SPEED = 18
-local SLIDE_EXHAUSTED_FACTOR = 0.4
-local SLIDE_CANCEL_BUFFER_SECONDS = 0.08
-local SLIDE_CANCEL_JUMP_MOMENTUM = 24
-local SLIDE_CAM_OFFSET = -2.2
-local SLIDE_CAM_ROLL_RAD = math.rad(3.5)
-local STRAFE_CAM_ROLL_RAD = math.rad(1.2)
-local SLIDE_LINEAR_MAX_FORCE = 120000
-
-local DIVE_HOLD_THRESHOLD_SECONDS = 0.22
-local DIVE_HORIZONTAL_SPEED = 38
-local DIVE_VERTICAL_IMPULSE = 20
-local DIVE_GRAVITY = 85
-local DIVE_LIFT_SECONDS = 0.42
-local PRONE_DRAG_SECONDS = 0.45
-local DIVE_CAM_OFFSET = -3.1
-local DIVE_CAM_ROLL_RAD = math.rad(2.2)
-
-local VAULT_DURATION_SECONDS = 0.28
-local VAULT_MAX_HEIGHT = 2.2
-local VAULT_MIN_HEIGHT = 0.5
-
-local STAMINA_COST_SLIDE = 32
-local STAMINA_COST_JUMP = 28
-local STAMINA_COST_DIVE = 40
-local LOCKOUT_DURATION = Constants.STAMINA_EXHAUSTION_LOCKOUT_MIN
-local STAMINA_REGEN_PER_SEC = Constants.STAMINA_MAX / LOCKOUT_DURATION
 local SYNC_INTERVAL_SECONDS = 1 / 15
+local GROUND_SENSOR_DISTANCE = 3.2
+local CEILING_STAND_DIST = 3.4
+local CEILING_CROUCH_DIST = 1.9
+local CLEARANCE_RAY_DIST = 60
+local WALL_RAY_DIST = 2.6
+local MANTLE_FRONT_DIST = 3.0
+local MANTLE_TOP_CLEAR_Y = 3.6
+local MANTLE_MIN_HEIGHT = 0.4
+local MANTLE_MAX_HEIGHT = 3.6
 
 local function createFallbackTrove(): TroveLike
 	local connections: { RBXScriptConnection } = {}
@@ -135,572 +112,78 @@ local MovementController = {}
 
 local localPlayer = Players.LocalPlayer
 local controllerTrove: TroveLike? = nil
+local characterTrove: TroveLike? = nil
 local moveStateRemote: UnreliableRemoteEvent? = nil
+local ewRemote: RemoteEvent? = nil
 
-local currentState: MovementState = "Idle"
-local stamina = Constants.STAMINA_MAX
-local isExhausted = false
-local exhaustedUntil = 0
-local lastAcrobaticTime = 0
-
-local sprintHeld = false
-local sprintElapsed = 0
-local moveSpeedModifier = 1.0
-
-local crouchHoldActive = false
-local crouchHoldStart = 0
-
-local slideElapsed = 0
-local slideRemaining = 0
-local slideDirection = Vector3.zero
-local slideRollSign = 1
-local slideVelocity: LinearVelocity? = nil
-local slideAttachment: Attachment? = nil
-
-local diveElapsed = 0
-local diveScope: TroveLike? = nil
-local diveLift: VectorForce? = nil
-local diveDrive: LinearVelocity? = nil
-local diveImpactPending = false
-local diveStandRequested = false
-local diveHasLeftGround = false
-local diveDirection = Vector3.zero
-
-local vaultRemaining = 0
-local slideCancelRemaining = 0
-
-local currentCamOffset = 0
-local targetCamOffset = 0
-local currentCamRoll = 0
-local targetCamRoll = 0
-local currentHorizontalSpeed = 0
-local syncAccum = 0
 local isInitialized = false
 local isStarted = false
-local fallPeak: number? = nil
-local rollRemaining = 0
 
+local motorState: Types.MotorState = StateReducer.CreateInitialState()
+
+-- Referências de física do personagem atual
+local activeCharacter: Model? = nil
+local activeHumanoid: Humanoid? = nil
+local activeRoot: BasePart? = nil
+local controllerManager: ControllerManager? = nil
+local groundController: GroundController? = nil
+local airController: AirController? = nil
+local partSensor: ControllerPartSensor? = nil
+local motorForce: VectorForce? = nil
+local defaultAirMoveMaxForce = 10000
+local vehicleSuspended = false
+
+-- Visuais do Zip-Hook
+local hookBeam: Beam? = nil
+local hookStartAttachment: Attachment? = nil
+local hookDart: Part? = nil
+
+-- Áudio e estado auxiliar
+local windSound: Sound? = nil
 local savedToolSlot: unknown = nil
 local flightBlocked = false
-local wind: Sound? = nil
-type PoseJoint = Motor6D | AnimationConstraint
+local diveImpactPending = false
+local syncAccum = 0
+local enemyPullTargetUserId: number? = nil
+
+-- Estado de entrada
+local moveSpeedModifier = 1.0
+local sprintHeld = false
+local sprintPressedQueued = false
+local jumpHeld = false
+local jumpPressedQueued = false
+local crouchHeld = false
+local crouchPressedQueued = false
+local crouchReleasedQueued = false
+local divePressedQueued = false
+local adsHeld = false
+local adsPressedQueued = false
+local wingsuitToggleQueued = false
+local hookCancelQueued = false
+
+-- Animação procedural R15 (Motor6D / AnimationConstraint)
 local motors: { [string]: PoseJoint } = {}
-local transforms: { [PoseJoint]: CFrame } = {}
-
-local function getCharacterParts(): (Model?, Humanoid?, BasePart?)
-	local character = localPlayer.Character
-	if character == nil then
-		return nil, nil, nil
-	end
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local rootPart = character:FindFirstChild("HumanoidRootPart")
-	if humanoid == nil or rootPart == nil or not rootPart:IsA("BasePart") then
-		return character, humanoid, nil
-	end
-	return character, humanoid, rootPart
-end
-
-local function getHorizontalDirection(humanoid: Humanoid, rootPart: BasePart): Vector3
-	local moveDir = humanoid.MoveDirection
-	local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
-	if flatMove.Magnitude > 0.05 then
-		return flatMove.Unit
-	end
-
-	local camera = workspace.CurrentCamera
-	if camera ~= nil then
-		local camLook = camera.CFrame.LookVector
-		local flatCam = Vector3.new(camLook.X, 0, camLook.Z)
-		if flatCam.Magnitude > 0.05 then
-			return flatCam.Unit
-		end
-	end
-
-	local rootLook = rootPart.CFrame.LookVector
-	local flatRoot = Vector3.new(rootLook.X, 0, rootLook.Z)
-	if flatRoot.Magnitude > 0.05 then
-		return flatRoot.Unit
-	end
-
-	return Vector3.new(0, 0, -1)
-end
-
-local function computeSprintSpeed(): number
-	local baseSprint = if sprintElapsed >= TAC_SPRINT_DELAY_SECONDS then TAC_SPRINT_SPEED else SPRINT_SPEED
-	return math.max(MIN_SPRINT_SPEED, baseSprint * moveSpeedModifier)
-end
-
-local function clearSlideConstraint()
-	if slideVelocity ~= nil then
-		slideVelocity:Destroy()
-		slideVelocity = nil
-	end
-	if slideAttachment ~= nil then
-		slideAttachment:Destroy()
-		slideAttachment = nil
-	end
-end
-
-local function ensureSlideConstraint(rootPart: BasePart): LinearVelocity
-	clearSlideConstraint()
-
-	local attachment = Instance.new("Attachment")
-	attachment.Name = "BloxWarsSlideAttachment"
-	attachment.Parent = rootPart
-
-	local linearVel = Instance.new("LinearVelocity")
-	linearVel.Name = "BloxWarsSlideVelocity"
-	linearVel.Attachment0 = attachment
-	linearVel.RelativeTo = Enum.ActuatorRelativeTo.World
-	linearVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
-	linearVel.PrimaryTangentAxis = Vector3.new(1, 0, 0)
-	linearVel.SecondaryTangentAxis = Vector3.new(0, 0, 1)
-	linearVel.MaxForce = SLIDE_LINEAR_MAX_FORCE
-	linearVel.PlaneVelocity = Vector2.zero
-	linearVel.Parent = rootPart
-
-	slideAttachment = attachment
-	slideVelocity = linearVel
-	return linearVel
-end
-
-local function consumeStamina(cost: number)
-	local now = os.clock()
-	if now - lastAcrobaticTime > Constants.STAMINA_COMBO_WINDOW_SECONDS then
-		stamina = math.min(Constants.STAMINA_MAX, stamina + 20)
-	end
-	lastAcrobaticTime = now
-
-	stamina = math.max(Constants.STAMINA_MIN, stamina - cost)
-	if stamina <= 0 then
-		isExhausted = true
-		exhaustedUntil = now + LOCKOUT_DURATION
-	end
-end
-
-local function canTriggerFastManeuver(humanoid: Humanoid, rootPart: BasePart): boolean
-	if currentState == "Sprint" or sprintHeld then
-		return true
-	end
-	local vel = rootPart.AssemblyLinearVelocity
-	local flatSpeed = Vector3.new(vel.X, 0, vel.Z).Magnitude
-	return flatSpeed >= WALK_SPEED * 0.85 or humanoid.MoveDirection.Magnitude > 0.1
-end
-
-local function tryVault(): boolean
-	local character, humanoid, rootPart = getCharacterParts()
-	if character == nil or humanoid == nil or rootPart == nil then
-		return false
-	end
-	if humanoid.MoveDirection.Magnitude < 0.1 then
-		return false
-	end
-
-	local forward = getHorizontalDirection(humanoid, rootPart)
-	local params = RaycastUtil.CreateParams({ character }, Enum.RaycastFilterType.Exclude, true, nil)
-	local lowOrigin = rootPart.Position - Vector3.new(0, 1.8, 0)
-	local lowHit = RaycastUtil.CastFiltered(lowOrigin, forward * 4.0, params)
-	if lowHit == nil then
-		return false
-	end
-
-	local highOrigin = rootPart.Position + Vector3.new(0, VAULT_MAX_HEIGHT, 0)
-	local highHit = RaycastUtil.CastFiltered(highOrigin, forward * 4.0, params)
-	if highHit ~= nil then
-		return false
-	end
-
-	local topProbeOrigin = lowHit.Position + forward * 0.8 + Vector3.new(0, VAULT_MAX_HEIGHT + 1.0, 0)
-	local topHit = RaycastUtil.CastFiltered(topProbeOrigin, Vector3.new(0, -(VAULT_MAX_HEIGHT + 2.5), 0), params)
-	if topHit == nil then
-		return false
-	end
-
-	local heightDelta = topHit.Position.Y - (rootPart.Position.Y - 3.0)
-	if heightDelta < VAULT_MIN_HEIGHT or heightDelta > VAULT_MAX_HEIGHT then
-		return false
-	end
-
-	clearSlideConstraint()
-	currentState = "Vault"
-	vaultRemaining = VAULT_DURATION_SECONDS
-	targetCamOffset = 0.25
-	targetCamRoll = 0
-	rootPart.AssemblyLinearVelocity =
-		Vector3.new(forward.X * 24, math.clamp(24 + heightDelta * 6, 24, 36), forward.Z * 24)
-	return true
-end
-
-local function startSlide()
-	local _, humanoid, rootPart = getCharacterParts()
-	if humanoid == nil or rootPart == nil or humanoid.Health <= 0 then
-		return
-	end
-	if humanoid.FloorMaterial == Enum.Material.Air then
-		return
-	end
-	if currentState == "Slide" or currentState == "DolphinDive" or currentState == "Vault" then
-		return
-	end
-	if not canTriggerFastManeuver(humanoid, rootPart) then
-		return
-	end
-
-	slideDirection = getHorizontalDirection(humanoid, rootPart)
-
-	local camera = workspace.CurrentCamera
-	if camera ~= nil then
-		local rightDot = camera.CFrame.RightVector:Dot(slideDirection)
-		slideRollSign = if rightDot >= 0 then -1 else 1
-	else
-		slideRollSign = 1
-	end
-
-	consumeStamina(STAMINA_COST_SLIDE)
-	currentState = "Slide"
-	slideElapsed = 0
-	slideRemaining = SLIDE_DURATION_SECONDS
-	targetCamOffset = SLIDE_CAM_OFFSET
-	targetCamRoll = SLIDE_CAM_ROLL_RAD * slideRollSign
-
-	local burstSpeed = SLIDE_BURST_SPEED * moveSpeedModifier
-	if isExhausted then
-		burstSpeed *= SLIDE_EXHAUSTED_FACTOR
-	end
-
-	local constraint = ensureSlideConstraint(rootPart)
-	constraint.PlaneVelocity = Vector2.new(slideDirection.X * burstSpeed, slideDirection.Z * burstSpeed)
-	local curVel = rootPart.AssemblyLinearVelocity
-	rootPart.AssemblyLinearVelocity =
-		Vector3.new(slideDirection.X * burstSpeed, curVel.Y, slideDirection.Z * burstSpeed)
-end
-
-local function performSlideCancel(mode: "Sprint" | "Jump" | "ADS")
-	if currentState ~= "Slide" or slideElapsed < SLIDE_CANCEL_BUFFER_SECONDS then
-		return
-	end
-
-	local _, humanoid, rootPart = getCharacterParts()
-	clearSlideConstraint()
-	crouchHoldActive = false
-	targetCamOffset = 0
-	targetCamRoll = 0
-	currentCamOffset = 0
-	currentCamRoll = 0
-
-	if mode == "Sprint" then
-		sprintHeld = true
-		currentState = "Sprint"
-		slideCancelRemaining = 0
-		if humanoid ~= nil and rootPart ~= nil then
-			local sprintSpd = computeSprintSpeed()
-			humanoid.WalkSpeed = sprintSpd
-			local curVel = rootPart.AssemblyLinearVelocity
-			rootPart.AssemblyLinearVelocity =
-				Vector3.new(slideDirection.X * sprintSpd, curVel.Y, slideDirection.Z * sprintSpd)
-		end
-	elseif mode == "Jump" then
-		currentState = "SlideCancel"
-		slideCancelRemaining = 0.1
-		if humanoid ~= nil and rootPart ~= nil then
-			local jumpPower = if isExhausted then EXHAUSTED_JUMP_POWER else DEFAULT_JUMP_POWER
-			humanoid.UseJumpPower = true
-			humanoid.JumpPower = jumpPower
-			humanoid.WalkSpeed = computeSprintSpeed()
-			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
-			rootPart.AssemblyLinearVelocity = Vector3.new(
-				slideDirection.X * SLIDE_CANCEL_JUMP_MOMENTUM,
-				jumpPower,
-				slideDirection.Z * SLIDE_CANCEL_JUMP_MOMENTUM
-			)
-		end
-	else
-		currentState = "SlideCancel"
-		slideCancelRemaining = 0.06
-		if humanoid ~= nil then
-			humanoid.WalkSpeed = WALK_SPEED * moveSpeedModifier
-		end
-	end
-end
-
-local function endDive()
-	if diveScope then
-		diveScope:Destroy()
-		diveScope = nil
-	end
-	diveLift = nil
-	diveDrive = nil
-	diveStandRequested = false
-end
-
-local function startDolphinDive()
-	local _, humanoid, root = getCharacterParts()
-	if humanoid == nil or root == nil or humanoid.Health <= 0 or humanoid.MoveDirection.Magnitude <= 0.05 then
-		return
-	end
-	if
-		currentState == "DolphinDive"
-		or currentState == "ProneLanding"
-		or currentState == "Vault"
-		or humanoid.FloorMaterial == Enum.Material.Air
-	then
-		return
-	end
-
-	clearSlideConstraint()
-	endDive()
-	crouchHoldActive = false
-	diveDirection = getHorizontalDirection(humanoid, root)
-	consumeStamina(STAMINA_COST_DIVE)
-
-	currentState = "DolphinDive"
-	diveElapsed = 0
-	diveHasLeftGround = false
-	targetCamOffset = -0.8
-	local camera = workspace.CurrentCamera
-	targetCamRoll = if camera and camera.CFrame.RightVector:Dot(diveDirection) >= 0
-		then -DIVE_CAM_ROLL_RAD
-		else DIVE_CAM_ROLL_RAD
-
-	local trove = newTrove()
-	diveScope = trove
-	local autoRotate = humanoid.AutoRotate
-	local jumpingEnabled = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
-	trove:Add(function()
-		if humanoid.Parent then
-			humanoid.AutoRotate = autoRotate
-			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, jumpingEnabled)
-		end
-	end)
-	humanoid.AutoRotate = false
-	humanoid.WalkSpeed = 0
-	local attachment = trove:Add(Instance.new("Attachment"))
-	attachment.Parent = root
-	local lift = trove:Add(Instance.new("VectorForce"))
-	lift.Attachment0 = attachment
-	lift.RelativeTo = Enum.ActuatorRelativeTo.World
-	lift.ApplyAtCenterOfMass = true
-	lift.Force = Vector3.yAxis * root.AssemblyMass * math.max(0, workspace.Gravity - DIVE_GRAVITY)
-	lift.Parent = root
-	diveLift = lift
-	local drive = trove:Add(Instance.new("LinearVelocity"))
-	drive.Attachment0 = attachment
-	drive.RelativeTo = Enum.ActuatorRelativeTo.World
-	drive.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
-	drive.PrimaryTangentAxis = Vector3.xAxis
-	drive.SecondaryTangentAxis = Vector3.zAxis
-	drive.PlaneVelocity = Vector2.new(diveDirection.X, diveDirection.Z) * DIVE_HORIZONTAL_SPEED
-	drive.MaxForce = root.AssemblyMass * 160
-	drive.Parent = root
-	diveDrive = drive
-
-	root.CFrame = CFrame.lookAlong(root.Position, diveDirection)
-	humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
-	root.AssemblyLinearVelocity = diveDirection * DIVE_HORIZONTAL_SPEED + Vector3.yAxis * DIVE_VERTICAL_IMPULSE
-end
-
-local function stepMovement(dt: number)
-	local now = os.clock()
-	local _, humanoid, rootPart = getCharacterParts()
-
-	if
-		crouchHoldActive
-		and (localPlayer:GetAttribute("CursorUnlocked") == true or localPlayer:GetAttribute("PlusMenuOpen") == true)
-	then
-		crouchHoldActive = false
-	end
-	if crouchHoldActive then
-		if now - crouchHoldStart >= DIVE_HOLD_THRESHOLD_SECONDS then
-			crouchHoldActive = false
-			if humanoid ~= nil and rootPart ~= nil and canTriggerFastManeuver(humanoid, rootPart) then
-				startDolphinDive()
-			else
-				startSlide()
-			end
-		end
-	end
-
-	if isExhausted and now >= exhaustedUntil and stamina >= Constants.STAMINA_MAX * 0.99 then
-		isExhausted = false
-	end
-
-	-- Sprint e Tac-Sprint NUNCA drenam stamina
-	if currentState ~= "Slide" and currentState ~= "DolphinDive" and currentState ~= "ProneLanding" then
-		if now - lastAcrobaticTime >= 0.35 and stamina < Constants.STAMINA_MAX then
-			stamina = math.min(Constants.STAMINA_MAX, stamina + STAMINA_REGEN_PER_SEC * dt)
-			if stamina >= Constants.STAMINA_MAX then
-				isExhausted = false
-			end
-		end
-	end
-
-	if humanoid ~= nil and rootPart ~= nil and humanoid.Health > 0 then
-		humanoid.UseJumpPower = true
-		humanoid.JumpPower = if isExhausted then EXHAUSTED_JUMP_POWER else DEFAULT_JUMP_POWER
-
-		local flatVel = rootPart.AssemblyLinearVelocity
-		currentHorizontalSpeed = Vector3.new(flatVel.X, 0, flatVel.Z).Magnitude
-
-		if
-			currentState == "Parachute"
-			or currentState == "Wingsuit"
-			or currentState == "LandingRoll"
-			or currentState == "ZipHook"
-			or currentState == "Zipline"
-		then
-			targetCamOffset = 0
-			targetCamRoll = 0
-			if currentState == "LandingRoll" then
-				humanoid.WalkSpeed = WALK_SPEED * 0.55
-			end
-		elseif currentState == "Slide" then
-			slideElapsed += dt
-			slideRemaining -= dt
-			sprintElapsed = 0
-
-			local progress = math.clamp(slideElapsed / SLIDE_DURATION_SECONDS, 0, 1)
-			local eased = 1 - ((1 - progress) ^ 2)
-			local startSpeed = SLIDE_BURST_SPEED * moveSpeedModifier
-			if isExhausted then
-				startSpeed *= SLIDE_EXHAUSTED_FACTOR
-			end
-			local slideSpeed = startSpeed + (SLIDE_END_SPEED - startSpeed) * eased
-
-			if slideVelocity ~= nil then
-				slideVelocity.PlaneVelocity = Vector2.new(slideDirection.X * slideSpeed, slideDirection.Z * slideSpeed)
-			else
-				local curVel = rootPart.AssemblyLinearVelocity
-				rootPart.AssemblyLinearVelocity =
-					Vector3.new(slideDirection.X * slideSpeed, curVel.Y, slideDirection.Z * slideSpeed)
-			end
-
-			targetCamOffset = SLIDE_CAM_OFFSET
-			targetCamRoll = SLIDE_CAM_ROLL_RAD * slideRollSign
-
-			if slideRemaining <= 0 then
-				clearSlideConstraint()
-				targetCamOffset = 0
-				targetCamRoll = 0
-				currentState = if sprintHeld then "Sprint" else "Run"
-			end
-		elseif currentState == "DolphinDive" then
-			diveElapsed += dt
-			sprintElapsed = 0
-			if diveElapsed >= DIVE_LIFT_SECONDS then
-				if diveLift then
-					diveLift.Enabled = false
-				end
-				if diveDrive then
-					diveDrive.Enabled = false
-				end
-			end
-			if humanoid.FloorMaterial == Enum.Material.Air then
-				diveHasLeftGround = true
-			elseif (diveHasLeftGround and flatVel.Y <= 0) or diveElapsed >= 0.28 then
-				if diveLift then
-					diveLift.Enabled = false
-				end
-				if diveDrive then
-					diveDrive.Enabled = false
-				end
-				currentState = "ProneLanding"
-				diveElapsed = 0
-				diveImpactPending = true
-				targetCamOffset = DIVE_CAM_OFFSET
-				targetCamRoll = 0
-			end
-		elseif currentState == "ProneLanding" then
-			diveElapsed += dt
-			local remaining = 1 - math.clamp(diveElapsed / PRONE_DRAG_SECONDS, 0, 1)
-			rootPart.AssemblyLinearVelocity = diveDirection * (18 * remaining * remaining) + Vector3.yAxis * flatVel.Y
-			local camera = workspace.CurrentCamera
-			if camera then
-				local look = camera.CFrame.LookVector
-				local flatLook = Vector3.new(look.X, 0, look.Z)
-				if flatLook.Magnitude > 0.05 then
-					rootPart.CFrame = CFrame.lookAlong(rootPart.Position, flatLook.Unit)
-				end
-			end
-			if (diveStandRequested and remaining <= 0) or humanoid.FloorMaterial == Enum.Material.Air then
-				endDive()
-				targetCamOffset = 0
-				currentState = "Run"
-			end
-		elseif currentState == "Vault" then
-			vaultRemaining -= dt
-			if vaultRemaining <= 0 then
-				targetCamOffset = 0
-				targetCamRoll = 0
-				currentState = if sprintHeld then "Sprint" else "Run"
-			end
-		elseif currentState == "SlideCancel" then
-			slideCancelRemaining -= dt
-			if slideCancelRemaining <= 0 then
-				targetCamOffset = 0
-				targetCamRoll = 0
-				currentState = if sprintHeld and humanoid.MoveDirection.Magnitude > 0.1 then "Sprint" else "Run"
-			end
-		else
-			local moving = humanoid.MoveDirection.Magnitude > 0.1
-			if moving and sprintHeld then
-				sprintElapsed += dt
-				currentState = "Sprint"
-				humanoid.WalkSpeed = computeSprintSpeed()
-			elseif moving then
-				sprintElapsed = 0
-				currentState = "Run"
-				humanoid.WalkSpeed = WALK_SPEED * moveSpeedModifier
-			else
-				sprintElapsed = 0
-				currentState = "Idle"
-				humanoid.WalkSpeed = WALK_SPEED * moveSpeedModifier
-			end
-
-			targetCamOffset = 0
-			local camera = workspace.CurrentCamera
-			if moving and camera ~= nil then
-				local strafeDot = camera.CFrame.RightVector:Dot(humanoid.MoveDirection)
-				targetCamRoll = -strafeDot * STRAFE_CAM_ROLL_RAD
-			else
-				targetCamRoll = 0
-			end
-		end
-	else
-		clearSlideConstraint()
-		endDive()
-		if currentState == "DolphinDive" or currentState == "ProneLanding" then
-			currentState = "Idle"
-		end
-		currentHorizontalSpeed = 0
-		targetCamOffset = 0
-		targetCamRoll = 0
-	end
-
-	local offsetAlpha = math.clamp(dt * 15, 0, 1)
-	currentCamOffset += (targetCamOffset - currentCamOffset) * offsetAlpha
-
-	local rollAlpha = math.clamp(dt * 12, 0, 1)
-	currentCamRoll += (targetCamRoll - currentCamRoll) * rollAlpha
-
-	syncAccum += dt
-	if syncAccum >= SYNC_INTERVAL_SECONDS then
-		syncAccum = 0
-		local remote = moveStateRemote
-		if remote ~= nil then
-			local camera = workspace.CurrentCamera
-			local lookPitch = if camera ~= nil then math.asin(math.clamp(camera.CFrame.LookVector.Y, -1, 1)) else 0
-			remote:FireServer({
-				stateEnum = currentState,
-				staminaRatio = stamina / Constants.STAMINA_MAX,
-				lookPitch = lookPitch,
-			})
-		end
-	end
-end
-
+local savedTransforms: { [PoseJoint]: CFrame } = {}
 local poseOffsets: { [string]: CFrame } = {}
+
+local function isInputBlocked(): boolean
+	return localPlayer:GetAttribute("CursorUnlocked") == true
+		or localPlayer:GetAttribute("PlusMenuOpen") == true
+		or localPlayer:GetAttribute("GadgetMenuOpen") == true
+		or localPlayer:GetAttribute("ActiveToolSlot") == "HackerDrone"
+		or localPlayer:GetAttribute("InVehicleControl") == true
+end
+
+local function clearQueuedEdges()
+	sprintPressedQueued = false
+	jumpPressedQueued = false
+	crouchPressedQueued = false
+	crouchReleasedQueued = false
+	divePressedQueued = false
+	adsPressedQueued = false
+	wingsuitToggleQueued = false
+	hookCancelQueued = false
+end
 
 local function restoreFlight()
 	if flightBlocked then
@@ -710,65 +193,491 @@ local function restoreFlight()
 		flightBlocked = false
 		savedToolSlot = nil
 	end
-	if wind and wind.IsPlaying then
-		wind:Stop()
+	if windSound ~= nil and windSound.IsPlaying then
+		windSound:Stop()
+	end
+end
+
+local function hideHookVisuals()
+	if hookBeam ~= nil then
+		hookBeam.Enabled = false
+	end
+	if hookDart ~= nil then
+		hookDart.Transparency = 1
 	end
 end
 
 local function restoreTransforms()
-	for motor, transform in pairs(transforms) do
-		if motor.Parent then
+	for motor, transform in pairs(savedTransforms) do
+		if motor.Parent ~= nil then
 			motor.Transform = transform
 		end
 	end
-	table.clear(transforms)
+	table.clear(savedTransforms)
 end
 
-local function cacheMotors(character: Model)
-	local humanoid = character:WaitForChild("Humanoid", 5)
-	if character ~= localPlayer.Character or not isStarted then
-		return
-	end
+local function cleanupCharacter()
 	restoreTransforms()
+	restoreFlight()
+	hideHookVisuals()
+	if characterTrove ~= nil then
+		characterTrove:Destroy()
+		characterTrove = nil
+	end
+	activeCharacter = nil
+	activeHumanoid = nil
+	activeRoot = nil
+	controllerManager = nil
+	groundController = nil
+	airController = nil
+	partSensor = nil
+	motorForce = nil
+	hookBeam = nil
+	hookStartAttachment = nil
+	hookDart = nil
+	windSound = nil
+	vehicleSuspended = false
+	enemyPullTargetUserId = nil
+	diveImpactPending = false
 	table.clear(motors)
 	table.clear(poseOffsets)
-	if not humanoid or not humanoid:IsA("Humanoid") or humanoid.RigType ~= Enum.HumanoidRigType.R15 then
+	motorState = StateReducer.CreateInitialState()
+end
+
+local function setupCharacter(character: Model)
+	cleanupCharacter()
+
+	local humanoidInst = character:WaitForChild("Humanoid", 5)
+	local rootInst = character:WaitForChild("HumanoidRootPart", 5)
+	if
+		character ~= localPlayer.Character
+		or not isStarted
+		or humanoidInst == nil
+		or not humanoidInst:IsA("Humanoid")
+		or rootInst == nil
+		or not rootInst:IsA("BasePart")
+	then
 		return
 	end
-	for _, descendant in ipairs(character:GetDescendants()) do
-		if descendant:IsA("Motor6D") or descendant:IsA("AnimationConstraint") then
-			motors[descendant.Name] = descendant :: PoseJoint
+
+	local humanoid = humanoidInst
+	local rootPart = rootInst
+	local trove = newTrove()
+	characterTrove = trove
+
+	activeCharacter = character
+	activeHumanoid = humanoid
+	activeRoot = rootPart
+	vehicleSuspended = false
+	motorState = StateReducer.CreateInitialState()
+
+	humanoid.EvaluateStateMachine = false
+	humanoid.AutoRotate = false
+
+	-- Sensor de solo
+	local sensor = trove:Add(Instance.new("ControllerPartSensor"))
+	sensor.Name = "BloxWarsGroundSensor"
+	sensor.SearchDistance = GROUND_SENSOR_DISTANCE
+	sensor.SensorMode = Enum.SensorMode.Floor
+	sensor.Parent = rootPart
+	partSensor = sensor
+
+	-- ControllerManager + GroundController + AirController
+	local manager = trove:Add(Instance.new("ControllerManager"))
+	manager.Name = "BloxWarsControllerManager"
+	manager.RootPart = rootPart
+	manager.GroundSensor = sensor
+	manager.BaseMoveSpeed = Tuning.WalkSpeed
+
+	local groundCtrl = trove:Add(Instance.new("GroundController"))
+	groundCtrl.Name = "BloxWarsGroundController"
+	groundCtrl.AccelerationTime = Tuning.AccelerationTime
+	groundCtrl.DecelerationTime = Tuning.DecelerationTime
+	groundCtrl.MoveSpeedFactor = 1
+	groundCtrl.Parent = manager
+
+	local airCtrl = trove:Add(Instance.new("AirController"))
+	airCtrl.Name = "BloxWarsAirController"
+	airCtrl.MaintainLinearMomentum = true
+	airCtrl.Parent = manager
+	defaultAirMoveMaxForce = airCtrl.MoveMaxForce
+
+	manager.ActiveController = groundCtrl
+	manager.Parent = character
+
+	controllerManager = manager
+	groundController = groundCtrl
+	airController = airCtrl
+
+	-- Attachment central + VectorForce para Grapple, Wingsuit e forças controladas
+	local centerAttachment = trove:Add(Instance.new("Attachment"))
+	centerAttachment.Name = "BloxWarsMotorAttachment"
+	centerAttachment.Parent = rootPart
+
+	local vForce = trove:Add(Instance.new("VectorForce"))
+	vForce.Name = "BloxWarsMotorForce"
+	vForce.Attachment0 = centerAttachment
+	vForce.RelativeTo = Enum.ActuatorRelativeTo.World
+	vForce.ApplyAtCenterOfMass = true
+	vForce.Force = Vector3.zero
+	vForce.Parent = rootPart
+	motorForce = vForce
+
+	-- Visuais do cabo e dardo do Zip-Hook
+	local handPart = character:FindFirstChild("RightHand")
+		or character:FindFirstChild("RightUpperArm")
+		or character:FindFirstChild("Right Arm")
+		or rootPart
+	local startParent: BasePart = if handPart ~= nil and handPart:IsA("BasePart") then handPart else rootPart
+
+	local startAtt = trove:Add(Instance.new("Attachment"))
+	startAtt.Name = "BloxWarsHookStart"
+	startAtt.Position = if startParent == rootPart then Vector3.new(1.1, 0.6, -0.3) else Vector3.zero
+	startAtt.Parent = startParent
+	hookStartAttachment = startAtt
+
+	local dart = trove:Add(Instance.new("Part"))
+	dart.Name = "BloxWarsHookDart"
+	dart.Size = Vector3.new(0.35, 0.35, 0.9)
+	dart.Anchored = true
+	dart.CanCollide = false
+	dart.CanQuery = false
+	dart.CanTouch = false
+	dart.Material = Enum.Material.Neon
+	dart.Color = Color3.fromRGB(255, 196, 72)
+	dart.Transparency = 1
+	dart.Parent = workspace
+	hookDart = dart
+
+	local endAtt = trove:Add(Instance.new("Attachment"))
+	endAtt.Name = "BloxWarsHookEnd"
+	endAtt.Parent = dart
+
+	local beam = trove:Add(Instance.new("Beam"))
+	beam.Name = "BloxWarsHookBeam"
+	beam.Attachment0 = startAtt
+	beam.Attachment1 = endAtt
+	beam.Width0 = 0.09
+	beam.Width1 = 0.06
+	beam.FaceCamera = true
+	beam.Color = ColorSequence.new(Color3.fromRGB(230, 240, 250), Color3.fromRGB(255, 196, 72))
+	beam.LightEmission = 0.6
+	beam.Enabled = false
+	beam.Parent = dart
+	hookBeam = beam
+
+	-- Som de vento do Wingsuit
+	local sound = trove:Add(Instance.new("Sound"))
+	sound.Name = "WingsuitWind"
+	sound.SoundId = "rbxasset://sounds/action_falling.mp3"
+	sound.Looped = true
+	sound.Volume = 0.3
+	sound.RollOffMaxDistance = 45
+	sound.Parent = rootPart
+	windSound = sound
+
+	-- Cache de juntas R15
+	table.clear(motors)
+	table.clear(poseOffsets)
+	if humanoid.RigType == Enum.HumanoidRigType.R15 then
+		for _, descendant in ipairs(character:GetDescendants()) do
+			if descendant:IsA("Motor6D") or descendant:IsA("AnimationConstraint") then
+				motors[descendant.Name] = descendant :: PoseJoint
+			end
 		end
-	end
-	local root = character:WaitForChild("HumanoidRootPart", 5)
-	if root and root:IsA("BasePart") and character == localPlayer.Character then
-		if wind then
-			wind:Destroy()
-		end
-		local sound = Instance.new("Sound")
-		sound.Name = "WingsuitWind"
-		sound.SoundId = "rbxasset://sounds/action_falling.mp3"
-		sound.Looped = true
-		sound.Volume = 0.3
-		sound.RollOffMaxDistance = 45
-		sound.Parent = root
-		wind = sound
 	end
 end
 
-local function applyPose(dt: number)
+local function buildRaycastParams(character: Model): RaycastParams
+	local ignore: { Instance } = { character }
+	if hookDart ~= nil then
+		table.insert(ignore, hookDart)
+	end
+	return RaycastUtil.CreateParams(ignore, Enum.RaycastFilterType.Exclude, true, nil)
+end
+
+local function collectSensors(
+	character: Model,
+	rootPart: BasePart,
+	sensor: ControllerPartSensor,
+	camForward: Vector3,
+	camRight: Vector3
+): Types.SensorSnapshot
+	local position = rootPart.Position
+	local velocity = rootPart.AssemblyLinearVelocity
+	local params = buildRaycastParams(character)
+
+	local sensedPart = sensor.SensedPart
+	local grounded = sensedPart ~= nil
+	local groundNormal = if grounded and sensor.HitNormal.Magnitude > 1e-4 then sensor.HitNormal.Unit else Vector3.yAxis
+	local groundVelocity = Vector3.zero
+	if sensedPart ~= nil and sensedPart:IsA("BasePart") then
+		groundVelocity = sensedPart:GetVelocityAtPosition(sensor.HitFrame.Position)
+	end
+
+	local standCeilHit = workspace:Raycast(position, Vector3.new(0, CEILING_STAND_DIST, 0), params)
+	local crouchCeilHit = workspace:Raycast(position, Vector3.new(0, CEILING_CROUCH_DIST, 0), params)
+
+	local clearanceBelow = 0
+	if not grounded then
+		local downHit = workspace:Raycast(position, Vector3.new(0, -CLEARANCE_RAY_DIST, 0), params)
+		clearanceBelow = if downHit ~= nil then downHit.Distance else CLEARANCE_RAY_DIST
+	end
+
+	-- Detecção de parede para Wall Bounce
+	local wallContact: Types.WallContactInfo = {
+		Touching = false,
+		Normal = Vector3.zero,
+		PartId = nil,
+		Position = Vector3.zero,
+	}
+	if not grounded then
+		local probeDirs = { camForward, camRight, -camRight, -camForward }
+		local bestDist = math.huge
+		for _, dir in ipairs(probeDirs) do
+			local wallHit = workspace:Raycast(position, dir * WALL_RAY_DIST, params)
+			if
+				wallHit ~= nil
+				and wallHit.Distance < bestDist
+				and math.abs(wallHit.Normal.Y) <= Tuning.WallBounceMaxNormalY
+			then
+				bestDist = wallHit.Distance
+				wallContact = {
+					Touching = true,
+					Normal = wallHit.Normal.Unit,
+					PartId = wallHit.Instance:GetFullName(),
+					Position = wallHit.Position,
+				}
+			end
+		end
+	end
+
+	-- Detecção de Mantle (borda frontal com topo livre)
+	local mantleAvailable = false
+	local mantleTopPos = Vector3.zero
+	local mantleNormal = Vector3.zero
+	if not grounded and camForward.Magnitude > 1e-4 then
+		local frontHit = workspace:Raycast(position + Vector3.new(0, 0.5, 0), camForward * MANTLE_FRONT_DIST, params)
+		if frontHit ~= nil and math.abs(frontHit.Normal.Y) <= 0.35 then
+			local highHit = workspace:Raycast(
+				position + Vector3.new(0, MANTLE_TOP_CLEAR_Y, 0),
+				camForward * (MANTLE_FRONT_DIST + 0.4),
+				params
+			)
+			if highHit == nil then
+				local topProbeOrigin = frontHit.Position
+					+ camForward * 0.9
+					+ Vector3.new(0, MANTLE_TOP_CLEAR_Y + 0.2, 0)
+				local topHit = workspace:Raycast(topProbeOrigin, Vector3.new(0, -(MANTLE_TOP_CLEAR_Y + 1.5), 0), params)
+				if topHit ~= nil and topHit.Normal.Y >= 0.65 then
+					local feetY = position.Y - 3.0
+					local heightDelta = topHit.Position.Y - feetY
+					if heightDelta >= MANTLE_MIN_HEIGHT and heightDelta <= MANTLE_MAX_HEIGHT then
+						mantleAvailable = true
+						mantleTopPos = topHit.Position + Vector3.new(0, 3.0, 0)
+						mantleNormal = frontHit.Normal.Unit
+					end
+				end
+			end
+		end
+	end
+
+	return {
+		Grounded = grounded,
+		GroundNormal = groundNormal,
+		GroundVelocity = groundVelocity,
+		Position = position,
+		Velocity = velocity,
+		CeilingBlockedStand = standCeilHit ~= nil,
+		CeilingBlockedCrouch = crouchCeilHit ~= nil,
+		ClearanceBelow = clearanceBelow,
+		WallContact = wallContact,
+		MantleAvailable = mantleAvailable,
+		MantleTopPos = mantleTopPos,
+		MantleNormal = mantleNormal,
+	}
+end
+
+local function buildInputCommand(
+	humanoid: Humanoid,
+	camForward: Vector3,
+	camRight: Vector3,
+	camLook: Vector3
+): Types.InputCommand
+	local blocked = isInputBlocked()
+	local moveVec = Vector2.zero
+
+	if not blocked then
+		local x = 0
+		local y = 0
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+			y += 1
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.S) then
+			y -= 1
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.D) then
+			x += 1
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+			x -= 1
+		end
+		local rawMove = Vector2.new(x, y)
+		if rawMove.Magnitude > 1 then
+			rawMove = rawMove.Unit
+		elseif rawMove.Magnitude < 1e-4 then
+			local humDir = humanoid.MoveDirection
+			local flatHum = Vector3.new(humDir.X, 0, humDir.Z)
+			if flatHum.Magnitude > 0.05 then
+				rawMove = Vector2.new(flatHum:Dot(camRight), flatHum:Dot(camForward))
+				if rawMove.Magnitude > 1 then
+					rawMove = rawMove.Unit
+				end
+			end
+		end
+		moveVec = InputFrame.ApplyDeadzone(rawMove, Tuning.AnalogDeadzone)
+	end
+
+	local moveWorldDir = InputFrame.ComputeWorldMoveDir(moveVec, camForward, camRight)
+
+	local cmd: Types.InputCommand = {
+		MoveVector = moveVec,
+		MoveWorldDir = moveWorldDir,
+		CameraForward = camForward,
+		CameraRight = camRight,
+		CameraLook = camLook,
+		SprintHeld = not blocked and sprintHeld,
+		SprintPressed = not blocked and sprintPressedQueued,
+		JumpHeld = not blocked and jumpHeld,
+		JumpPressed = not blocked and jumpPressedQueued,
+		CrouchHeld = not blocked and crouchHeld,
+		CrouchPressed = not blocked and crouchPressedQueued,
+		CrouchReleased = not blocked and crouchReleasedQueued,
+		DivePressed = not blocked and divePressedQueued,
+		ADSHeld = not blocked and adsHeld,
+		ADSPressed = not blocked and adsPressedQueued,
+		WingsuitTogglePressed = not blocked and wingsuitToggleQueued,
+		HookCancelPressed = hookCancelQueued,
+		SpeedModifier = moveSpeedModifier,
+	}
+
+	clearQueuedEdges()
+	return cmd
+end
+
+local function updateHookDynamicAnchor()
+	if not motorState.Hook.Active then
+		return
+	end
+	local anchorPart = motorState.Hook.AnchorPart
+	if anchorPart ~= nil then
+		if not anchorPart:IsDescendantOf(workspace) then
+			motorState.Hook.Active = false
+			return
+		end
+		local localPoint = motorState.Hook.AnchorLocalPoint
+		if localPoint ~= nil then
+			local worldPos = anchorPart.CFrame:PointToWorldSpace(localPoint)
+			motorState.Hook.AnchorPosition = worldPos
+			motorState.Hook.AnchorVelocity = anchorPart:GetVelocityAtPosition(worldPos)
+		else
+			motorState.Hook.AnchorPosition = anchorPart.Position
+			motorState.Hook.AnchorVelocity = anchorPart.AssemblyLinearVelocity
+		end
+	end
+end
+
+local function updateEnemyPullDynamicTarget()
+	if not motorState.EnemyPull.Active then
+		enemyPullTargetUserId = nil
+		return
+	end
+	local userId = enemyPullTargetUserId
+	if userId == nil then
+		return
+	end
+	local targetPlayer = Players:GetPlayerByUserId(userId)
+	if targetPlayer == nil or targetPlayer.Character == nil then
+		return
+	end
+	local targetRoot = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if targetRoot ~= nil and targetRoot:IsA("BasePart") then
+		motorState.EnemyPull.TargetPosition = targetRoot.Position
+	end
+end
+
+local function updateHookVisuals()
+	local beam = hookBeam
+	local dart = hookDart
+	local startAtt = hookStartAttachment
+	if beam == nil or dart == nil or startAtt == nil then
+		return
+	end
+
+	local mode = motorState.Mode
+	if (mode == "HookFlight" or mode == "Grapple") and motorState.Hook.Active then
+		local tipPos = if mode == "HookFlight" then motorState.Hook.DartPosition else motorState.Hook.AnchorPosition
+		local startPos = startAtt.WorldPosition
+		local span = tipPos - startPos
+		if span.Magnitude > 0.05 then
+			dart.CFrame = CFrame.lookAt(tipPos, tipPos + span.Unit)
+		else
+			dart.CFrame = CFrame.new(tipPos)
+		end
+		dart.Transparency = 0
+		beam.Enabled = true
+	else
+		beam.Enabled = false
+		dart.Transparency = 1
+	end
+end
+
+local function updateWingsuitFeedback(rootPart: BasePart)
+	if motorState.Mode == "Wingsuit" then
+		if not flightBlocked then
+			savedToolSlot = localPlayer:GetAttribute("ActiveToolSlot")
+			localPlayer:SetAttribute("ActiveToolSlot", "Wingsuit")
+			flightBlocked = true
+		end
+		if windSound ~= nil then
+			windSound.Volume = math.clamp(rootPart.AssemblyLinearVelocity.Magnitude / 100, 0.15, 0.65)
+			if not windSound.IsPlaying then
+				windSound:Play()
+			end
+		end
+	else
+		restoreFlight()
+	end
+end
+
+local function computeSignedYaw(fromDir: Vector3, toDir: Vector3): number
+	local a = Vector3.new(fromDir.X, 0, fromDir.Z)
+	local b = Vector3.new(toDir.X, 0, toDir.Z)
+	if a.Magnitude <= 1e-4 or b.Magnitude <= 1e-4 then
+		return 0
+	end
+	a = a.Unit
+	b = b.Unit
+	local dot = math.clamp(a:Dot(b), -1, 1)
+	local crossY = a.X * b.Z - a.Z * b.X
+	return math.atan2(crossY, dot)
+end
+
+local function applyPose(dt: number, camForward: Vector3)
+	local mode = motorState.Mode
 	local angles: { [string]: Vector3 } = {}
 	local rad = math.rad
-	if currentState == "Slide" then
+
+	if mode == "Slide" or mode == "LandingSlide" then
 		angles = {
-			Root = Vector3.new(rad(28), 0, 0),
+			Root = Vector3.new(rad(28), 0, rad(8) * motorState.SlideRollSign),
 			Waist = Vector3.new(rad(-20), 0, 0),
 			LeftHip = Vector3.new(rad(-55), 0, 0),
 			RightHip = Vector3.new(rad(-85), 0, 0),
 			LeftKnee = Vector3.new(rad(75), 0, 0),
 			RightKnee = Vector3.new(rad(8), 0, 0),
 		}
-	elseif currentState == "DolphinDive" or currentState == "ProneLanding" then
+	elseif mode == "Dive" then
 		angles = {
 			Root = Vector3.new(rad(-85), 0, 0),
 			Waist = Vector3.new(0, 0, 0),
@@ -781,16 +690,44 @@ local function applyPose(dt: number)
 			LeftKnee = Vector3.zero,
 			RightKnee = Vector3.zero,
 		}
-	elseif currentState == "Vault" then
+	elseif mode == "Prone" then
+		local supineBlend = math.clamp(motorState.SupineBlend, 0, 1)
+		local rootPitch = rad(-85) + rad(170) * supineBlend
+		local baseBodyDir = if motorState.IsSupine then -motorState.ProneBodyForward else motorState.ProneBodyForward
+		local relYaw = math.clamp(computeSignedYaw(baseBodyDir, camForward), rad(-75), rad(75))
+		local waistYaw = relYaw * 0.45
+		local neckYaw = relYaw * 0.55
+
+		angles = {
+			Root = Vector3.new(rootPitch, 0, 0),
+			Waist = Vector3.new(rad(12) * supineBlend, waistYaw, 0),
+			Neck = Vector3.new(rad(-18) * supineBlend, neckYaw, 0),
+			LeftShoulder = Vector3.new(rad(115) * (1 - supineBlend) + rad(35) * supineBlend, 0, rad(-10)),
+			RightShoulder = Vector3.new(rad(115) * (1 - supineBlend) + rad(35) * supineBlend, 0, rad(10)),
+			LeftHip = Vector3.new(rad(-8) * supineBlend, 0, 0),
+			RightHip = Vector3.new(rad(-8) * supineBlend, 0, 0),
+			LeftKnee = Vector3.new(rad(12) * supineBlend, 0, 0),
+			RightKnee = Vector3.new(rad(12) * supineBlend, 0, 0),
+		}
+	elseif mode == "Ground" and motorState.Posture == "Crouch" then
+		angles = {
+			Root = Vector3.new(rad(-14), 0, 0),
+			Waist = Vector3.new(rad(-12), 0, 0),
+			LeftHip = Vector3.new(rad(42), 0, 0),
+			RightHip = Vector3.new(rad(42), 0, 0),
+			LeftKnee = Vector3.new(rad(-52), 0, 0),
+			RightKnee = Vector3.new(rad(-52), 0, 0),
+		}
+	elseif mode == "Mantle" then
 		angles = {
 			Root = Vector3.new(rad(-20), 0, 0),
 			Waist = Vector3.new(rad(-25), 0, 0),
-			LeftShoulder = Vector3.new(rad(45), 0, 0),
-			RightShoulder = Vector3.new(rad(45), 0, 0),
+			LeftShoulder = Vector3.new(rad(55), 0, 0),
+			RightShoulder = Vector3.new(rad(55), 0, 0),
 			LeftHip = Vector3.new(rad(-40), 0, 0),
 			RightHip = Vector3.new(rad(-40), 0, 0),
 		}
-	elseif currentState == "Wingsuit" then
+	elseif mode == "Wingsuit" then
 		angles = {
 			Root = Vector3.new(rad(-45), 0, 0),
 			LeftShoulder = Vector3.new(0, 0, rad(-80)),
@@ -798,91 +735,265 @@ local function applyPose(dt: number)
 			LeftHip = Vector3.new(0, 0, rad(-12)),
 			RightHip = Vector3.new(0, 0, rad(12)),
 		}
-	elseif currentState == "LandingRoll" then
-		angles = { Root = Vector3.new(rad(-65), 0, 0), Waist = Vector3.new(rad(-25), 0, 0) }
 	end
+
+	local blendAlpha = math.clamp(dt * 18, 0, 1)
 	for name, motor in pairs(motors) do
-		if not motor.Parent then
+		if motor.Parent == nil then
 			continue
 		end
-		local rootJoint = name == "Root" or (name == "RootJoint" and motors.Root == nil)
-		local angle = angles[if rootJoint then "Root" else name]
-		local target = if angle then CFrame.Angles(angle.X, angle.Y, angle.Z) else CFrame.identity
-		if rootJoint and currentState == "ProneLanding" then
+		local isRootJoint = name == "Root" or (name == "RootJoint" and motors.Root == nil)
+		local angle = angles[if isRootJoint then "Root" else name]
+		local target = if angle ~= nil then CFrame.Angles(angle.X, angle.Y, angle.Z) else CFrame.identity
+
+		if isRootJoint and mode == "Prone" then
 			local jointFrame = if motor:IsA("Motor6D") then motor.C0 else CFrame.identity
 			target = target + jointFrame:VectorToObjectSpace(Vector3.new(0, -2.15, 0))
+		elseif isRootJoint and mode == "Ground" and motorState.Posture == "Crouch" then
+			local jointFrame = if motor:IsA("Motor6D") then motor.C0 else CFrame.identity
+			target = target + jointFrame:VectorToObjectSpace(Vector3.new(0, -0.85, 0))
 		end
-		local offset = (poseOffsets[name] or CFrame.identity):Lerp(target, math.clamp(dt * 18, 0, 1))
+
+		local offset = (poseOffsets[name] or CFrame.identity):Lerp(target, blendAlpha)
 		poseOffsets[name] = offset
-		if angle or offset ~= CFrame.identity then
-			transforms[motor] = motor.Transform
-			local diving = currentState == "DolphinDive" or currentState == "ProneLanding"
-			motor.Transform = if diving and angle
-				then motor.Transform:Lerp(offset, math.clamp(diveElapsed * 30 + 0.5, 0, 1))
+		if angle ~= nil or offset ~= CFrame.identity then
+			savedTransforms[motor] = motor.Transform
+			local isProneOrDive = mode == "Dive" or mode == "Prone"
+			motor.Transform = if isProneOrDive and angle ~= nil
+				then motor.Transform:Lerp(offset, math.clamp(motorState.ModeElapsed * 30 + 0.5, 0, 1))
 				else offset * motor.Transform
 		end
 	end
 end
 
-local function stepAdvanced(dt: number)
-	local _, humanoid, root = getCharacterParts()
-	if not humanoid or not root or humanoid.Health <= 0 then
+local function stepSimulation(dt: number)
+	local character = activeCharacter
+	local humanoid = activeHumanoid
+	local rootPart = activeRoot
+	local manager = controllerManager
+	local groundCtrl = groundController
+	local airCtrl = airController
+	local sensor = partSensor
+	local vForce = motorForce
+
+	if
+		character == nil
+		or humanoid == nil
+		or rootPart == nil
+		or manager == nil
+		or groundCtrl == nil
+		or airCtrl == nil
+		or sensor == nil
+		or vForce == nil
+		or character.Parent == nil
+		or humanoid.Health <= 0
+	then
 		restoreFlight()
-		fallPeak = nil
+		hideHookVisuals()
+		clearQueuedEdges()
 		return
 	end
-	local airborne = humanoid.FloorMaterial == Enum.Material.Air
-	if airborne then
-		fallPeak = math.max(fallPeak or root.Position.Y, root.Position.Y)
-	else
-		fallPeak = nil
-	end
-	local traversalUntil = localPlayer:GetAttribute("TraversalUntil")
-	local traversalKind = localPlayer:GetAttribute("TraversalKind")
-	if type(traversalUntil) == "number" and traversalUntil > workspace:GetServerTimeNow() then
-		if diveScope then
-			endDive()
-		end
-		currentState = if traversalKind == "Zipline" then "Zipline" else "ZipHook"
-	elseif currentState == "Zipline" or currentState == "ZipHook" then
-		currentState = "Idle"
-	end
-	if currentState == "Wingsuit" or currentState == "Parachute" then
-		if not airborne then
-			currentState = "LandingRoll"
-			rollRemaining = 0.6
-			restoreFlight()
-		else
-			local velocity = root.AssemblyLinearVelocity
-			if currentState == "Wingsuit" then
-				if not flightBlocked then
-					savedToolSlot = localPlayer:GetAttribute("ActiveToolSlot")
-					localPlayer:SetAttribute("ActiveToolSlot", "Wingsuit")
-					flightBlocked = true
-				end
-				local direction = getHorizontalDirection(humanoid, root)
-				local desired = direction * 42
-				local horizontal = Vector3.new(velocity.X, 0, velocity.Z):Lerp(desired, math.clamp(dt * 3, 0, 1))
-				root.AssemblyLinearVelocity = horizontal + Vector3.new(0, math.max(velocity.Y, -22), 0)
-				if wind then
-					wind.Volume = math.clamp(velocity.Magnitude / 100, 0.15, 0.65)
-					if not wind.IsPlaying then
-						wind:Play()
-					end
-				end
-			else
-				restoreFlight()
-				root.AssemblyLinearVelocity = Vector3.new(velocity.X, math.max(velocity.Y, -12), velocity.Z)
+
+	-- Suspensão automática em veículos (CRÍTICO: nunca escrever no rootPart quando em veículo)
+	if localPlayer:GetAttribute("InVehicleControl") == true or humanoid.SeatPart ~= nil then
+		manager.ActiveController = nil
+		vForce.Force = Vector3.zero
+		restoreFlight()
+		if motorState.Hook.Active or motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
+			motorState.Hook.Active = false
+			motorState.Mode = "Ground"
+			motorState.ModeElapsed = 0
+			if ewRemote ~= nil then
+				ewRemote:FireServer({
+					actionType = "ZipHookRelease",
+					targetId = "",
+					position = Vector3.zero,
+				})
 			end
 		end
-	elseif currentState == "LandingRoll" then
-		rollRemaining -= dt
-		if rollRemaining <= 0 then
-			currentState = "Idle"
-		end
-	else
-		restoreFlight()
+		hideHookVisuals()
+		clearQueuedEdges()
+		vehicleSuspended = true
+		return
+	elseif vehicleSuspended then
+		vehicleSuspended = false
+		manager.ActiveController = groundCtrl
 	end
+
+	-- Atualiza âncora móvel e alvo de EnemyPull antes do step
+	updateHookDynamicAnchor()
+	updateEnemyPullDynamicTarget()
+
+	local camera = workspace.CurrentCamera
+	local camCFrame = if camera ~= nil then camera.CFrame else rootPart.CFrame
+	local camForward, camRight = InputFrame.ProjectCameraAxes(camCFrame, motorState.LastYawForward)
+	local camLook = camCFrame.LookVector
+
+	local sensors = collectSensors(character, rootPart, sensor, camForward, camRight)
+	local input = buildInputCommand(humanoid, camForward, camRight, camLook)
+	local mass = math.max(rootPart.AssemblyMass, 0.1)
+	local gravity = workspace.Gravity
+
+	local output = MotorStep.Step(motorState, input, sensors, mass, gravity, dt)
+
+	-- Eventos do step
+	for _, ev in ipairs(output.Events) do
+		if ev == "DiveLanded" then
+			diveImpactPending = true
+		elseif ev == "HookReleased" then
+			hideHookVisuals()
+			if ewRemote ~= nil then
+				ewRemote:FireServer({
+					actionType = "ZipHookRelease",
+					targetId = "",
+					position = Vector3.zero,
+				})
+			end
+		end
+	end
+
+	-- Aplica ControllerManager (único escritor de física)
+	manager.ActiveController = if output.UseAirController then airCtrl else groundCtrl
+	airCtrl.MaintainLinearMomentum = output.MaintainLinearMomentum
+	manager.MovingDirection = output.MovingDirection
+	manager.FacingDirection = if output.FacingDirection.Magnitude > 1e-4
+		then output.FacingDirection.Unit
+		else motorState.LastYawForward
+	manager.BaseMoveSpeed = output.MoveSpeed
+
+	if output.DisableControllerMoveForce then
+		groundCtrl.MoveSpeedFactor = 0
+		airCtrl.MoveMaxForce = 0
+	else
+		groundCtrl.MoveSpeedFactor = 1
+		airCtrl.MoveMaxForce = defaultAirMoveMaxForce
+	end
+
+	if output.OneShotImpulse ~= nil and output.OneShotImpulse.Magnitude > 1e-4 then
+		rootPart:ApplyImpulse(output.OneShotImpulse * mass)
+	end
+
+	-- Forças contínuas (Grapple, Wingsuit, compensação de gravidade e trilho/mantle via VectorForce)
+	local totalForce = output.Force
+	if output.GravityScale ~= 1 then
+		totalForce += Vector3.new(0, (1 - output.GravityScale) * mass * gravity, 0)
+	end
+
+	if motorState.Mode == "Rail" and motorState.Rail.Active then
+		local span = motorState.Rail.EndPos - motorState.Rail.StartPos
+		local railLen = math.max(motorState.Rail.Length, 1e-4)
+		local tangent = if span.Magnitude > 1e-4 then span.Unit else motorState.LastYawForward
+		local targetPos = motorState.Rail.StartPos
+			+ tangent * math.min(motorState.Rail.ArcS, railLen)
+			+ Vector3.new(0, -2, 0)
+		local posError = targetPos - rootPart.Position
+		local desiredVel = tangent * motorState.Rail.Speed + posError * 12
+		totalForce += (desiredVel - rootPart.AssemblyLinearVelocity) * mass * 16
+	elseif motorState.Mode == "Mantle" and motorState.Mantle.Active then
+		local alpha = math.clamp(motorState.Mantle.Elapsed / math.max(motorState.Mantle.Duration, 1e-4), 0, 1)
+		local targetPos = motorState.Mantle.StartPos:Lerp(motorState.Mantle.TopPos, alpha)
+		local desiredVel = (targetPos - rootPart.Position) * 14
+		if desiredVel.Magnitude > 48 then
+			desiredVel = desiredVel.Unit * 48
+		end
+		totalForce += (desiredVel - rootPart.AssemblyLinearVelocity) * mass * 14
+	end
+
+	vForce.Force = totalForce
+
+	-- Visuais, áudio e pose R15
+	updateHookVisuals()
+	updateWingsuitFeedback(rootPart)
+	applyPose(dt, camForward)
+
+	-- Telemetria Movement_StateSync (throttled 1/15s)
+	syncAccum += dt
+	if syncAccum >= SYNC_INTERVAL_SECONDS then
+		syncAccum = 0
+		local remote = moveStateRemote
+		if remote ~= nil then
+			local lookPitch = math.asin(math.clamp(camLook.Y, -1, 1))
+			remote:FireServer({
+				stateEnum = MovementController.GetState(),
+				staminaRatio = MovementController.GetStaminaRatio(),
+				lookPitch = lookPitch,
+			})
+		end
+	end
+end
+
+-- Getters públicos preservados para CameraRecoilController e HUDController
+
+function MovementController.GetState(): MovementState
+	local mode = motorState.Mode
+	if mode == "Slide" or mode == "LandingSlide" then
+		return "Slide"
+	elseif mode == "Dive" then
+		return "DolphinDive"
+	elseif mode == "Prone" then
+		return "ProneLanding"
+	elseif mode == "Mantle" then
+		return "Vault"
+	elseif mode == "Grapple" or mode == "HookFlight" then
+		return "ZipHook"
+	elseif mode == "Rail" then
+		return "Zipline"
+	elseif mode == "Wingsuit" then
+		return "Wingsuit"
+	elseif mode == "Ground" then
+		if motorState.Posture == "Stand" and motorState.SprintElapsed > 0 and motorState.CurrentHorizontalSpeed > 1 then
+			return "Sprint"
+		elseif motorState.CurrentHorizontalSpeed > 1 then
+			return "Run"
+		end
+		return "Idle"
+	end
+
+	if motorState.SprintElapsed > 0 then
+		return "Sprint"
+	end
+	return "Run"
+end
+
+function MovementController.GetCameraHeightOffset(): number
+	return motorState.CamOffsetY
+end
+
+function MovementController.GetCameraOffset(): number
+	return MovementController.GetCameraHeightOffset()
+end
+
+function MovementController.GetCameraRollRadians(): number
+	return motorState.CamRollRad
+end
+
+function MovementController.GetHorizontalSpeed(): number
+	return motorState.CurrentHorizontalSpeed
+end
+
+function MovementController.IsSprinting(): boolean
+	return MovementController.GetState() == "Sprint"
+end
+
+function MovementController.GetStaminaRatio(): number
+	return motorState.Stamina / Tuning.StaminaMax
+end
+
+function MovementController.IsExhausted(): boolean
+	return motorState.IsExhausted
+end
+
+function MovementController.IsSupineProne(): boolean
+	return motorState.Mode == "Prone" and motorState.IsSupine
+end
+
+function MovementController.SetMoveSpeedModifier(mod: number)
+	moveSpeedModifier = math.clamp(mod, 0.6, 1.25)
+end
+
+function MovementController.NotifyADSStarted()
+	adsPressedQueued = true
+	adsHeld = true
 end
 
 function MovementController.ConsumeDiveImpact(): boolean
@@ -891,43 +1002,177 @@ function MovementController.ConsumeDiveImpact(): boolean
 	return pending
 end
 
-function MovementController.GetState(): MovementState
-	return currentState
+-- API de integração com GadgetClientController
+
+function MovementController.RequestZipHook(aimOrigin: Vector3, aimDirection: Vector3, actionSeq: number)
+	local rootPart = activeRoot
+	if rootPart == nil then
+		return
+	end
+	local dir = if aimDirection.Magnitude > 1e-4 then aimDirection.Unit else motorState.LastYawForward
+	local startPos = if hookStartAttachment ~= nil then hookStartAttachment.WorldPosition else aimOrigin
+
+	motorState.Hook.Active = true
+	motorState.Hook.Mode = "WorldAnchor"
+	motorState.Hook.ActionSeq = actionSeq
+	motorState.Hook.DartOrigin = startPos
+	motorState.Hook.DartPosition = startPos
+	motorState.Hook.DartDirection = dir
+	motorState.Hook.DartElapsed = 0
+	motorState.Hook.AnchorPosition = aimOrigin + dir * Tuning.HookMaxRangeStructure
+	motorState.Hook.AnchorVelocity = Vector3.zero
+	motorState.Hook.AnchorPart = nil
+	motorState.Hook.AnchorLocalPoint = nil
+	motorState.Hook.TargetUserId = nil
+	motorState.Hook.RailId = nil
+	motorState.Hook.RailStart = nil
+	motorState.Hook.RailEnd = nil
+	motorState.Mode = "HookFlight"
+	motorState.ModeElapsed = 0
 end
 
-function MovementController.GetStaminaRatio(): number
-	return stamina / Constants.STAMINA_MAX
+function MovementController.CancelZipHook()
+	hookCancelQueued = true
+	motorState.Hook.Active = false
+	if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
+		motorState.Mode = "Air"
+		motorState.ModeElapsed = 0
+	end
+	hideHookVisuals()
 end
 
-function MovementController.IsExhausted(): boolean
-	return isExhausted
-end
+function MovementController.OnZipHookCommit(payload: Types.ZipHookCommitPayload)
+	if payload.actionSeq ~= 0 and motorState.Hook.ActionSeq ~= 0 and payload.actionSeq < motorState.Hook.ActionSeq then
+		return
+	end
 
-function MovementController.IsSprinting(): boolean
-	return currentState == "Sprint"
-end
+	local rootPart = activeRoot
+	local originPos = if hookStartAttachment ~= nil
+		then hookStartAttachment.WorldPosition
+		elseif rootPart ~= nil then rootPart.Position
+		else Vector3.zero
 
-function MovementController.GetHorizontalSpeed(): number
-	return currentHorizontalSpeed
-end
+	if payload.mode == "Rail" and payload.startPos ~= nil and payload.endPos ~= nil then
+		motorState.Hook.Active = true
+		motorState.Hook.Mode = "Rail"
+		motorState.Hook.ActionSeq = payload.actionSeq
+		motorState.Hook.AnchorPosition = payload.startPos
+		motorState.Hook.AnchorVelocity = Vector3.zero
+		motorState.Hook.AnchorPart = nil
+		motorState.Hook.AnchorLocalPoint = nil
+		motorState.Hook.RailId = payload.railId or ""
+		motorState.Hook.RailStart = payload.startPos
+		motorState.Hook.RailEnd = payload.endPos
+		if motorState.Mode ~= "HookFlight" then
+			motorState.Hook.DartOrigin = originPos
+			motorState.Hook.DartPosition = originPos
+			motorState.Hook.DartElapsed = 0
+			motorState.Mode = "HookFlight"
+			motorState.ModeElapsed = 0
+		end
+	elseif payload.mode == "EnemyPull" then
+		motorState.Hook.Active = false
+		hideHookVisuals()
+		if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
+			motorState.Mode = "Air"
+			motorState.ModeElapsed = 0
+		end
 
-function MovementController.GetCameraHeightOffset(): number
-	return currentCamOffset
-end
+		local targetPos = payload.anchorPos or originPos
+		enemyPullTargetUserId = payload.targetUserId
+		if payload.targetUserId ~= nil then
+			local targetPlayer = Players:GetPlayerByUserId(payload.targetUserId)
+			if targetPlayer ~= nil and targetPlayer.Character ~= nil then
+				local targetRoot = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if targetRoot ~= nil and targetRoot:IsA("BasePart") then
+					targetPos = targetRoot.Position
+				end
+			end
+		end
 
-function MovementController.GetCameraRollRadians(): number
-	return currentCamRoll
-end
-
-function MovementController.SetMoveSpeedModifier(mod: number)
-	moveSpeedModifier = math.clamp(mod, 0.6, 1.25)
-end
-
-function MovementController.NotifyADSStarted()
-	if currentState == "Slide" then
-		performSlideCancel("ADS")
+		motorState.EnemyPull.Active = true
+		motorState.EnemyPull.TargetPosition = targetPos
+		motorState.EnemyPull.IsTarget = false
+		motorState.EnemyPull.Elapsed = 0
+		motorState.EnemyPull.Duration = payload.duration or Tuning.EnemyPullDuration
+		motorState.EnemyPull.ClosingSpeed = payload.closingSpeed or Tuning.EnemyPullClosingSpeed
+		motorState.EnemyPull.Share = payload.casterShare or Tuning.EnemyPullCasterShare
+		motorState.EnemyPull.StopDistance = payload.stopDistance or Tuning.EnemyPullStopDistance
+	elseif payload.mode == "WorldAnchor" and payload.anchorPos ~= nil then
+		motorState.Hook.Active = true
+		motorState.Hook.Mode = "WorldAnchor"
+		motorState.Hook.ActionSeq = payload.actionSeq
+		motorState.Hook.AnchorPosition = payload.anchorPos
+		motorState.Hook.AnchorVelocity = Vector3.zero
+		motorState.Hook.AnchorPart = payload.anchorPart
+		motorState.Hook.AnchorLocalPoint = payload.anchorLocalPoint
+		if motorState.Mode ~= "HookFlight" and motorState.Mode ~= "Grapple" then
+			motorState.Hook.DartOrigin = originPos
+			motorState.Hook.DartPosition = originPos
+			motorState.Hook.DartElapsed = 0
+			motorState.Mode = "HookFlight"
+			motorState.ModeElapsed = 0
+		end
 	end
 end
+
+function MovementController.OnZipHookReject(actionSeq: number, _reason: string?)
+	if actionSeq ~= 0 and motorState.Hook.ActionSeq ~= 0 and actionSeq ~= motorState.Hook.ActionSeq then
+		return
+	end
+	motorState.Hook.Active = false
+	if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
+		motorState.Mode = "Air"
+		motorState.ModeElapsed = 0
+	end
+	hideHookVisuals()
+end
+
+function MovementController.OnZipHookRelease(_reason: string?)
+	motorState.Hook.Active = false
+	if motorState.Mode == "HookFlight" or motorState.Mode == "Grapple" then
+		motorState.Mode = "Air"
+		motorState.ModeElapsed = 0
+	end
+	hideHookVisuals()
+end
+
+function MovementController.OnEnemyPullApplied(payload: Types.EnemyPullPayload)
+	enemyPullTargetUserId = payload.casterUserId
+	motorState.EnemyPull.Active = true
+	motorState.EnemyPull.TargetPosition = payload.targetPosition
+	motorState.EnemyPull.IsTarget = payload.isTarget
+	motorState.EnemyPull.Elapsed = 0
+	motorState.EnemyPull.Duration = payload.duration
+	motorState.EnemyPull.ClosingSpeed = payload.closingSpeed
+	motorState.EnemyPull.Share = payload.share
+	motorState.EnemyPull.StopDistance = payload.stopDistance
+end
+
+function MovementController.OnZiplineCommit(startPos: Vector3, endPos: Vector3, railId: string)
+	local span = endPos - startPos
+	if span.Magnitude <= 0.1 then
+		return
+	end
+	motorState.Hook.Active = false
+	hideHookVisuals()
+	motorState.Rail.Active = true
+	motorState.Rail.RailId = railId
+	motorState.Rail.StartPos = startPos
+	motorState.Rail.EndPos = endPos
+	motorState.Rail.Length = span.Magnitude
+	motorState.Rail.ArcS = 0
+	motorState.Rail.Speed = math.clamp(motorState.CurrentHorizontalSpeed, Tuning.RailMinSpeed, Tuning.RailMaxSpeed)
+	motorState.Posture = "Stand"
+	motorState.Mode = "Rail"
+	motorState.ModeElapsed = 0
+end
+
+function MovementController.IsHookActive(): boolean
+	return motorState.Hook.Active or motorState.Mode == "HookFlight" or motorState.Mode == "Grapple"
+end
+
+-- Ciclo de vida padrão
 
 function MovementController.Init()
 	if isInitialized then
@@ -935,6 +1180,7 @@ function MovementController.Init()
 	end
 	controllerTrove = newTrove()
 	moveStateRemote = Remotes.GetUnreliableRemoteEvent("Movement_StateSync")
+	ewRemote = Remotes.GetRemoteEvent("EW_Action")
 	isInitialized = true
 end
 
@@ -958,164 +1204,110 @@ function MovementController.Start()
 			return
 		end
 		local input = inputObj :: InputObject
+		if isInputBlocked() then
+			return
+		end
+
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			adsHeld = true
+			adsPressedQueued = true
+			return
+		end
+
 		local key = input.KeyCode
-		if
-			localPlayer:GetAttribute("CursorUnlocked") == true
-			or localPlayer:GetAttribute("PlusMenuOpen") == true
-			or localPlayer:GetAttribute("ActiveToolSlot") == "HackerDrone"
-			or localPlayer:GetAttribute("InVehicleControl") == true
-		then
-			return
-		end
-		if currentState == "ProneLanding" then
-			if
-				key == Enum.KeyCode.W
-				or key == Enum.KeyCode.A
-				or key == Enum.KeyCode.S
-				or key == Enum.KeyCode.D
-				or key == Enum.KeyCode.Space
-				or key == Enum.KeyCode.C
-				or key == Enum.KeyCode.LeftControl
-			then
-				diveStandRequested = true
-			end
-			return
-		elseif currentState == "DolphinDive" and (key == Enum.KeyCode.Z or key == Enum.KeyCode.Space) then
-			return
-		end
-		if input.KeyCode == Enum.KeyCode.Z then
-			local _, humanoid, root = getCharacterParts()
-			if
-				humanoid
-				and root
-				and humanoid.Health > 0
-				and humanoid.FloorMaterial == Enum.Material.Air
-				and fallPeak
-				and fallPeak - root.Position.Y > 10
-			then
-				currentState = if currentState == "Wingsuit" then "Parachute" else "Wingsuit"
-			end
-		elseif input.KeyCode == Enum.KeyCode.Y then
-			local _, _, root = getCharacterParts()
+		if key == Enum.KeyCode.LeftShift then
+			sprintHeld = true
+			sprintPressedQueued = true
+		elseif key == Enum.KeyCode.Space then
+			jumpHeld = true
+			jumpPressedQueued = true
+		elseif key == Enum.KeyCode.C or key == Enum.KeyCode.LeftControl then
+			crouchHeld = true
+			crouchPressedQueued = true
+		elseif key == Enum.KeyCode.LeftAlt then
+			divePressedQueued = true
+		elseif key == Enum.KeyCode.Z then
+			wingsuitToggleQueued = true
+		elseif key == Enum.KeyCode.Y then
+			local character = activeCharacter
 			local camera = workspace.CurrentCamera
-			if root and camera then
+			if character ~= nil and camera ~= nil and ewRemote ~= nil then
 				local hit = workspace:Raycast(
 					camera.CFrame.Position,
 					camera.CFrame.LookVector * 12,
-					RaycastUtil.CreateParams({ localPlayer.Character :: Model })
+					buildRaycastParams(character)
 				)
-				if hit then
-					Remotes.GetRemoteEvent("EW_Action")
-						:FireServer({ actionType = "TraverseZipline", targetId = "", position = hit.Position })
+				if hit ~= nil then
+					ewRemote:FireServer({
+						actionType = "TraverseZipline",
+						targetId = "",
+						position = hit.Position,
+					})
 				end
-			end
-		elseif input.KeyCode == Enum.KeyCode.LeftShift then
-			if currentState == "Slide" then
-				performSlideCancel("Sprint")
-			else
-				sprintHeld = true
-			end
-		elseif input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then
-			local _, humanoid, rootPart = getCharacterParts()
-			if currentState == "Slide" or currentState == "DolphinDive" or currentState == "Vault" then
-				return
-			end
-			if humanoid ~= nil and rootPart ~= nil and canTriggerFastManeuver(humanoid, rootPart) then
-				crouchHoldActive = true
-				crouchHoldStart = os.clock()
-			end
-		elseif input.KeyCode == Enum.KeyCode.LeftAlt then
-			local _, humanoid, rootPart = getCharacterParts()
-			if humanoid ~= nil and rootPart ~= nil and canTriggerFastManeuver(humanoid, rootPart) then
-				startDolphinDive()
-			end
-		elseif input.KeyCode == Enum.KeyCode.Space then
-			local _, humanoid, root = getCharacterParts()
-			if
-				humanoid
-				and root
-				and humanoid.FloorMaterial == Enum.Material.Air
-				and fallPeak
-				and fallPeak - root.Position.Y > 10
-			then
-				currentState = "Parachute"
-			elseif currentState == "Slide" then
-				performSlideCancel("Jump")
-			elseif not tryVault() then
-				consumeStamina(STAMINA_COST_JUMP)
 			end
 		end
 	end)
 
 	trove:Connect(UserInputService.InputEnded, function(inputObj: unknown, _processedObj: unknown)
 		local input = inputObj :: InputObject
-		if input.KeyCode == Enum.KeyCode.LeftShift then
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			adsHeld = false
+			return
+		end
+
+		local key = input.KeyCode
+		if key == Enum.KeyCode.LeftShift then
 			sprintHeld = false
-		elseif input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then
-			if crouchHoldActive then
-				local heldDuration = os.clock() - crouchHoldStart
-				crouchHoldActive = false
-				if heldDuration < DIVE_HOLD_THRESHOLD_SECONDS then
-					startSlide()
-				end
+		elseif key == Enum.KeyCode.Space then
+			jumpHeld = false
+		elseif key == Enum.KeyCode.C or key == Enum.KeyCode.LeftControl then
+			if crouchHeld then
+				crouchHeld = false
+				crouchReleasedQueued = true
 			end
 		end
 	end)
 
 	trove:Connect(localPlayer.CharacterRemoving, function(_charObj: unknown)
-		clearSlideConstraint()
-		restoreFlight()
-		restoreTransforms()
-		if wind then
-			wind:Destroy()
-			wind = nil
-		end
-		table.clear(motors)
-		fallPeak = nil
-		crouchHoldActive = false
-		endDive()
-		diveImpactPending = false
-		currentState = "Idle"
+		cleanupCharacter()
 	end)
 
-	trove:Connect(localPlayer.CharacterAdded, function(char: unknown)
-		cacheMotors(char :: Model)
+	trove:Connect(localPlayer.CharacterAdded, function(charObj: unknown)
+		task.spawn(setupCharacter, charObj :: Model)
 	end)
-	if localPlayer.Character then
-		task.spawn(cacheMotors, localPlayer.Character)
+
+	if localPlayer.Character ~= nil then
+		task.spawn(setupCharacter, localPlayer.Character)
 	end
+
 	trove:Connect(RunService.PreAnimation, function()
 		restoreTransforms()
 	end)
-	trove:Connect(RunService.PreSimulation, function(dt: unknown)
-		applyPose(dt :: number)
+
+	trove:Connect(RunService.PreSimulation, function(dtObj: unknown)
+		stepSimulation(dtObj :: number)
 	end)
+
 	ContextActionService:BindActionAtPriority("BloxWarsFlightFire", function()
-		return if currentState == "Wingsuit" then Enum.ContextActionResult.Sink else Enum.ContextActionResult.Pass
+		return if motorState.Mode == "Wingsuit" then Enum.ContextActionResult.Sink else Enum.ContextActionResult.Pass
 	end, false, 3100, Enum.UserInputType.MouseButton1)
-	trove:Connect(RunService.RenderStepped, function(dtObj: unknown)
-		stepAdvanced(dtObj :: number)
-		stepMovement(dtObj :: number)
-	end)
 end
 
 function MovementController.Destroy()
-	endDive()
-	diveImpactPending = false
-	clearSlideConstraint()
-	restoreFlight()
-	restoreTransforms()
-	if wind then
-		wind:Destroy()
-		wind = nil
-	end
+	cleanupCharacter()
 	ContextActionService:UnbindAction("BloxWarsFlightFire")
-	crouchHoldActive = false
+	sprintHeld = false
+	jumpHeld = false
+	crouchHeld = false
+	adsHeld = false
+	clearQueuedEdges()
+
 	local trove = controllerTrove
 	if trove ~= nil then
 		controllerTrove = nil
 		trove:Destroy()
 	end
+
 	isStarted = false
 	isInitialized = false
 end
