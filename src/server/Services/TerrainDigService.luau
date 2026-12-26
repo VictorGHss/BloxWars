@@ -14,21 +14,43 @@ type TroveLike = {
 	Destroy: (self: TroveLike) -> (),
 }
 
-type DigBroadcastPayload = {
+type DigSuccessPayload = {
 	eventType: string,
+	Success: boolean,
+	Reason: string?,
+	Position: Vector3,
 	position: Vector3,
 	radius: number,
+	Material: string,
 	material: Enum.Material,
 }
 
+type DigRejectPayload = {
+	eventType: string,
+	Success: boolean,
+	Reason: string,
+	Position: Vector3,
+	Material: string?,
+}
+
+type SampleResult = {
+	primaryMaterial: Enum.Material?,
+	rejectReason: string?,
+	rejectMaterial: string?,
+}
+
 local DIG_COOLDOWN_SECONDS = 0.8
+local DIG_REJECT_COOLDOWN_SECONDS = 0.35
 local MAX_DIG_REACH_STUDS = 12
-local DIG_RADIUS_STUDS = 4
+local DIG_RADIUS_STUDS = 5.0
+local DIG_DEPTH_OFFSET_Y = 1.8
+local DIG_INWARD_SAMPLE_OFFSET = 1.8
+local DIG_SAMPLE_HALF_EXTENT = 6
+local DIG_DEPTH_BOTTOM_MARGIN = 2.0
 local VOXEL_RESOLUTION = 4
 local MIN_OCCUPANCY_THRESHOLD = 0.05
 local SURFACE_RAYCAST_ORIGIN_OFFSET_Y = 64
 local SURFACE_RAYCAST_DISTANCE = 256
-local MIN_DEPTH_BUFFER_STUDS = 0.5
 
 local function createFallbackTrove(): TroveLike
 	local connections: { RBXScriptConnection } = {}
@@ -110,23 +132,32 @@ local function isFiniteVector3(vec: Vector3): boolean
 	return isFiniteNumber(vec.X) and isFiniteNumber(vec.Y) and isFiniteNumber(vec.Z)
 end
 
-local function extractTargetPosition(rawPayload: unknown): Vector3?
+local function extractDigRequest(rawPayload: unknown): (Vector3?, Vector3)
 	if typeof(rawPayload) ~= "table" then
-		return nil
+		return nil, Vector3.new(0, 1, 0)
 	end
 
 	local payloadMap = rawPayload :: { [string]: unknown }
 	local targetPos = payloadMap.targetPos
 	if typeof(targetPos) ~= "Vector3" then
-		return nil
+		return nil, Vector3.new(0, 1, 0)
 	end
 
 	local position = targetPos :: Vector3
 	if not isFiniteVector3(position) then
-		return nil
+		return nil, Vector3.new(0, 1, 0)
 	end
 
-	return position
+	local surfaceNormal = Vector3.new(0, 1, 0)
+	local rawNormal = payloadMap.surfaceNormal
+	if typeof(rawNormal) == "Vector3" then
+		local normalVec = rawNormal :: Vector3
+		if isFiniteVector3(normalVec) and normalVec.Magnitude > 0.01 then
+			surfaceNormal = normalVec
+		end
+	end
+
+	return position, surfaceNormal
 end
 
 local function getAliveRootPart(player: Player): BasePart?
@@ -163,7 +194,7 @@ local digRemoteEvent: RemoteEvent? = nil
 local isInitialized = false
 local isStarted = false
 
-local lastDigTimeByUserId: { [number]: number } = {}
+local nextAllowedDigTimeByUserId: { [number]: number } = {}
 local surfaceBaselineByCell: { [string]: number } = {}
 
 local function getOrCacheSurfaceBaselineY(terrain: Terrain, targetPos: Vector3): number
@@ -192,9 +223,19 @@ local function getOrCacheSurfaceBaselineY(terrain: Terrain, targetPos: Vector3):
 	return baselineY
 end
 
-local function validateAndFindPrimaryMaterial(terrain: Terrain, center: Vector3): Enum.Material?
-	local halfExtent = Vector3.new(DIG_RADIUS_STUDS, DIG_RADIUS_STUDS, DIG_RADIUS_STUDS)
-	local region = Region3.new(center - halfExtent, center + halfExtent):ExpandToGrid(VOXEL_RESOLUTION)
+local function sampleSurfaceVoxels(terrain: Terrain, targetPos: Vector3, surfaceNormal: Vector3?): SampleResult
+	local inwardOffset = if surfaceNormal ~= nil and surfaceNormal.Magnitude > 0.01
+		then -surfaceNormal.Unit * DIG_INWARD_SAMPLE_OFFSET
+		else Vector3.new(0, -DIG_INWARD_SAMPLE_OFFSET, 0)
+	local samplePoint = targetPos + inwardOffset
+
+	local voxelCenter = Vector3.new(
+		math.floor(samplePoint.X / VOXEL_RESOLUTION) * VOXEL_RESOLUTION + 2,
+		math.floor(samplePoint.Y / VOXEL_RESOLUTION) * VOXEL_RESOLUTION + 2,
+		math.floor(samplePoint.Z / VOXEL_RESOLUTION) * VOXEL_RESOLUTION + 2
+	)
+	local halfExtent = Vector3.new(DIG_SAMPLE_HALF_EXTENT, DIG_SAMPLE_HALF_EXTENT, DIG_SAMPLE_HALF_EXTENT)
+	local region = Region3.new(voxelCenter - halfExtent, voxelCenter + halfExtent):ExpandToGrid(VOXEL_RESOLUTION)
 
 	local materials, occupancies = terrain:ReadVoxels(region, VOXEL_RESOLUTION)
 	local size = materials.Size
@@ -208,44 +249,69 @@ local function validateAndFindPrimaryMaterial(terrain: Terrain, center: Vector3)
 		for y = 1, size.Y do
 			for z = 1, size.Z do
 				local occupancy = occupancies[x][y][z]
-				if occupancy > MIN_OCCUPANCY_THRESHOLD then
-					local mat = materials[x][y][z]
+				local mat = materials[x][y][z]
+				if occupancy > MIN_OCCUPANCY_THRESHOLD and mat ~= Enum.Material.Air then
 					if Constants.BLOCKED_TERRAIN_MATERIALS[mat] == true then
-						return nil
-					end
-					if Constants.DIGGABLE_TERRAIN_MATERIALS[mat] ~= true then
-						return nil
+						return {
+							primaryMaterial = nil,
+							rejectReason = if mat == Enum.Material.Asphalt then "Asphalt" else "BlockedMaterial",
+							rejectMaterial = mat.Name,
+						}
 					end
 
-					diggableCount += 1
-					local nextCount = (materialCounts[mat] or 0) + 1
-					materialCounts[mat] = nextCount
-					if nextCount > highestMaterialCount then
-						highestMaterialCount = nextCount
-						primaryMaterial = mat
+					if Constants.DIGGABLE_TERRAIN_MATERIALS[mat] == true then
+						diggableCount += 1
+						local nextCount = (materialCounts[mat] or 0) + 1
+						materialCounts[mat] = nextCount
+						if nextCount > highestMaterialCount then
+							highestMaterialCount = nextCount
+							primaryMaterial = mat
+						end
 					end
 				end
 			end
 		end
 	end
 
-	if diggableCount == 0 then
-		return nil
+	if diggableCount == 0 or primaryMaterial == nil then
+		return {
+			primaryMaterial = nil,
+			rejectReason = "NoTerrain",
+			rejectMaterial = nil,
+		}
 	end
 
-	return primaryMaterial
+	return {
+		primaryMaterial = primaryMaterial,
+		rejectReason = nil,
+		rejectMaterial = nil,
+	}
+end
+
+local function sendDigRejection(player: Player, targetPos: Vector3, reason: string, matName: string?)
+	local remote = digRemoteEvent
+	if remote ~= nil then
+		local payload: DigRejectPayload = {
+			eventType = "TerrainDug",
+			Success = false,
+			Reason = reason,
+			Position = targetPos,
+			Material = matName,
+		}
+		remote:FireClient(player, payload)
+	end
 end
 
 local function handleDigRequest(player: Player, rawPayload: unknown)
-	local targetPos = extractTargetPosition(rawPayload)
+	local targetPos, surfaceNormal = extractDigRequest(rawPayload)
 	if targetPos == nil then
 		return
 	end
 
 	local now = os.clock()
 	local userId = player.UserId
-	local lastDigTime = lastDigTimeByUserId[userId]
-	if lastDigTime ~= nil and (now - lastDigTime) < DIG_COOLDOWN_SECONDS then
+	local nextAllowedTime = nextAllowedDigTimeByUserId[userId]
+	if nextAllowedTime ~= nil and now < nextAllowedTime then
 		return
 	end
 
@@ -259,31 +325,37 @@ local function handleDigRequest(player: Player, rawPayload: unknown)
 	end
 
 	local terrain = Workspace.Terrain
-	local maxDigDepth = getMaxDigDepth(terrain)
-	local baselineY = getOrCacheSurfaceBaselineY(terrain, targetPos)
-	local minAllowedY = baselineY - maxDigDepth
-
-	if targetPos.Y <= minAllowedY + MIN_DEPTH_BUFFER_STUDS then
-		return
-	end
-
-	local clampedCenterY = math.max(targetPos.Y, minAllowedY + DIG_RADIUS_STUDS * 0.5)
-	local clampedCenter = Vector3.new(targetPos.X, clampedCenterY, targetPos.Z)
-
-	local primaryMaterial = validateAndFindPrimaryMaterial(terrain, clampedCenter)
+	local sample = sampleSurfaceVoxels(terrain, targetPos, surfaceNormal)
+	local primaryMaterial = sample.primaryMaterial
 	if primaryMaterial == nil then
+		nextAllowedDigTimeByUserId[userId] = now + DIG_REJECT_COOLDOWN_SECONDS
+		sendDigRejection(player, targetPos, sample.rejectReason or "NoTerrain", sample.rejectMaterial)
 		return
 	end
 
-	lastDigTimeByUserId[userId] = now
-	terrain:FillBall(clampedCenter, DIG_RADIUS_STUDS, Enum.Material.Air)
+	local maxDigDepth = getMaxDigDepth(terrain)
+	local initialSurfaceY = getOrCacheSurfaceBaselineY(terrain, targetPos)
+	local digCenter = Vector3.new(targetPos.X, targetPos.Y - DIG_DEPTH_OFFSET_Y, targetPos.Z)
+
+	if digCenter.Y - DIG_DEPTH_BOTTOM_MARGIN < initialSurfaceY - maxDigDepth then
+		nextAllowedDigTimeByUserId[userId] = now + DIG_REJECT_COOLDOWN_SECONDS
+		sendDigRejection(player, targetPos, "MaxDepth", primaryMaterial.Name)
+		return
+	end
+
+	nextAllowedDigTimeByUserId[userId] = now + DIG_COOLDOWN_SECONDS
+	terrain:FillBall(digCenter, DIG_RADIUS_STUDS, Enum.Material.Air)
 
 	local remote = digRemoteEvent
 	if remote ~= nil then
-		local broadcast: DigBroadcastPayload = {
+		local broadcast: DigSuccessPayload = {
 			eventType = "TerrainDug",
-			position = clampedCenter,
+			Success = true,
+			Reason = nil,
+			Position = digCenter,
+			position = digCenter,
 			radius = DIG_RADIUS_STUDS,
+			Material = primaryMaterial.Name,
 			material = primaryMaterial,
 		}
 		remote:FireAllClients(broadcast)
@@ -323,7 +395,7 @@ function TerrainDigService.Start()
 
 	trove:Connect(Players.PlayerRemoving, function(playerObj: unknown)
 		local player = playerObj :: Player
-		lastDigTimeByUserId[player.UserId] = nil
+		nextAllowedDigTimeByUserId[player.UserId] = nil
 	end)
 end
 
@@ -335,7 +407,7 @@ function TerrainDigService.Shutdown()
 	end
 
 	digRemoteEvent = nil
-	table.clear(lastDigTimeByUserId)
+	table.clear(nextAllowedDigTimeByUserId)
 	table.clear(surfaceBaselineByCell)
 	isStarted = false
 	isInitialized = false
