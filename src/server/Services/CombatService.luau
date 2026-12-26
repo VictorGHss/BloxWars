@@ -24,6 +24,19 @@ type TroveLike = {
 	Destroy: (self: TroveLike) -> (),
 }
 
+type SignalConnectionLike = {
+	Connected: boolean,
+	Disconnect: (self: SignalConnectionLike) -> (),
+}
+
+export type SignalLike<A, B, C, D, E> = {
+	Connect: (self: SignalLike<A, B, C, D, E>, callback: (A, B, C, D, E) -> ()) -> SignalConnectionLike,
+	Fire: (self: SignalLike<A, B, C, D, E>, a: A, b: B, c: C, d: D, e: E) -> (),
+	Destroy: (self: SignalLike<A, B, C, D, E>) -> (),
+}
+
+type CanonicalShotSignal = SignalLike<Player, Vector3, Vector3, BasePart?, string>
+
 type ActiveShotRecord = {
 	ShooterUserId: number,
 	WeaponId: string,
@@ -33,14 +46,51 @@ type ActiveShotRecord = {
 	MaxRange: number,
 	IsSuppressed: boolean,
 	Consumed: boolean,
+	CanonicalHitPart: BasePart?,
+	CanonicalHitPos: Vector3,
+	CanonicalTargetPlayer: Player?,
+	CanonicalDistance: number,
+}
+
+type MovementCacheEntry = {
+	lastPos: Vector3,
+	lastTime: number,
+	maxSpeedForMode: number,
+	suspiciousCount: number,
 }
 
 local SHOT_TTL_SECONDS = 2.5
 local HIT_CLAIM_MAX_AGE_SECONDS = 0.45
 local MAX_ORIGIN_DISTANCE_STUDS = 8
 local MAX_HIT_PART_OFFSET_STUDS = 6
+local MAX_CANONICAL_RAY_DEVIATION_STUDS = 6.5
+local MAX_CANONICAL_LAG_TOLERANCE_STUDS = 6.5
 local RPM_TOLERANCE_FACTOR = 0.86
 local SUPPRESSION_RADIUS_STUDS = 5.0
+
+local DEFAULT_MAX_MOVE_SPEED = 26
+local MOVE_SPEED_NETWORK_MARGIN = 1.5
+local MOVE_MIN_DT_SECONDS = 0.05
+local MAX_TELEPORT_GRACE_STUDS = 8
+
+local MAX_SPEED_BY_MODE: { [string]: number } = {
+	Idle = 22,
+	Walk = 24,
+	Crouch = 20,
+	Prone = 16,
+	Sprint = 32,
+	TacticalSprint = 36,
+	Slide = 46,
+	Dive = 48,
+	Vault = 40,
+	Swim = 28,
+	ZipHook = 82,
+	Grapple = 82,
+	Zipline = 82,
+	Wingsuit = 82,
+	Parachute = 65,
+	Vehicle = 140,
+}
 
 local function createFallbackTrove(): TroveLike
 	local connections: { RBXScriptConnection } = {}
@@ -91,6 +141,65 @@ local function newTrove(): TroveLike
 		end
 	end
 	return createFallbackTrove()
+end
+
+local function createFallbackCanonicalShotSignal(): CanonicalShotSignal
+	local listeners: { (Player, Vector3, Vector3, BasePart?, string) -> () } = {}
+	local signal = {} :: CanonicalShotSignal
+
+	function signal:Connect(callback: (Player, Vector3, Vector3, BasePart?, string) -> ()): SignalConnectionLike
+		table.insert(listeners, callback)
+		local connection = {
+			Connected = true,
+		} :: SignalConnectionLike
+
+		connection.Disconnect = function(conn: SignalConnectionLike)
+			if not conn.Connected then
+				return
+			end
+			conn.Connected = false
+			local idx = table.find(listeners, callback)
+			if idx ~= nil then
+				table.remove(listeners, idx)
+			end
+		end
+
+		return connection
+	end
+
+	function signal:Fire(shooter: Player, origin: Vector3, hitPos: Vector3, hitPart: BasePart?, weaponId: string)
+		local snapshot = table.clone(listeners)
+		for _, callback in ipairs(snapshot) do
+			task.spawn(callback, shooter, origin, hitPos, hitPart, weaponId)
+		end
+	end
+
+	function signal:Destroy()
+		table.clear(listeners)
+	end
+
+	return signal
+end
+
+local function newCanonicalShotSignal(): CanonicalShotSignal
+	local packages = ReplicatedStorage:FindFirstChild("Packages")
+	if packages ~= nil then
+		local signalModule = packages:FindFirstChild("Signal")
+		if signalModule ~= nil and signalModule:IsA("ModuleScript") then
+			local ok, result = pcall(require, signalModule)
+			if ok and type(result) == "table" then
+				local newFn = (result :: { [string]: unknown }).new
+				if type(newFn) == "function" then
+					return (newFn :: () -> CanonicalShotSignal)()
+				end
+			end
+		end
+	end
+	return createFallbackCanonicalShotSignal()
+end
+
+local function getMaxSpeedForMode(stateEnum: string): number
+	return MAX_SPEED_BY_MODE[stateEnum] or DEFAULT_MAX_MOVE_SPEED
 end
 
 local function evaluateFalloffDamage(curve: { DamageFalloffPoint }, fallbackDamage: number, distance: number): number
@@ -160,6 +269,7 @@ local function isFriendly(shooter: Player, target: Player): boolean
 end
 
 local CombatService = {}
+CombatService.OnCanonicalShot = newCanonicalShotSignal()
 
 local serviceTrove: TroveLike? = nil
 local combatFireRemote: RemoteEvent? = nil
@@ -171,6 +281,7 @@ local activeShots: { [string]: ActiveShotRecord } = {}
 local lastFireTimeByUser: { [number]: number } = {}
 local lastCombatTimeByUser: { [number]: number } = {}
 local lastMoveStateByUser: { [number]: string } = {}
+local movementCacheByUser: { [number]: MovementCacheEntry } = {}
 local lastCleanupTime = 0
 local isInitialized = false
 local isStarted = false
@@ -223,6 +334,19 @@ local function emitSuppressionPings(shooter: Player, origin: Vector3, endPositio
 			})
 		end
 	end
+end
+
+local function resolveTargetFromPart(hitPart: BasePart): (Player?, Model?, Humanoid?)
+	local model = hitPart:FindFirstAncestorOfClass("Model")
+	if model == nil then
+		return nil, nil, nil
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if humanoid == nil or humanoid.Health <= 0 then
+		return nil, nil, nil
+	end
+	local targetPlayer = Players:GetPlayerFromCharacter(model)
+	return targetPlayer, model, humanoid
 end
 
 local function handleCombatFire(player: Player, rawPayload: unknown)
@@ -291,6 +415,24 @@ local function handleCombatFire(player: Player, rawPayload: unknown)
 
 	local unitDir = direction.Unit
 	local maxRange = loadoutState.ComputedStats.FinalMaxRange
+	local params = RaycastUtil.CreateParams({ character }, Enum.RaycastFilterType.Exclude, true, nil)
+	local hitResult = RaycastUtil.CastFiltered(origin, unitDir * maxRange, params)
+
+	local canonicalHitPart: BasePart? = nil
+	local canonicalHitPos = origin + unitDir * maxRange
+	local canonicalTargetPlayer: Player? = nil
+	if hitResult ~= nil then
+		canonicalHitPos = hitResult.Position
+		if hitResult.Instance ~= nil and hitResult.Instance:IsA("BasePart") then
+			canonicalHitPart = hitResult.Instance
+			local resolvedPlayer = resolveTargetFromPart(hitResult.Instance)
+			if resolvedPlayer ~= nil and resolvedPlayer ~= player and not isFriendly(player, resolvedPlayer) then
+				canonicalTargetPlayer = resolvedPlayer
+			end
+		end
+	end
+	local canonicalDistance = (canonicalHitPos - origin).Magnitude
+
 	local shotRecord: ActiveShotRecord = {
 		ShooterUserId = player.UserId,
 		WeaponId = weaponId,
@@ -300,13 +442,15 @@ local function handleCombatFire(player: Player, rawPayload: unknown)
 		MaxRange = maxRange,
 		IsSuppressed = loadoutState.ComputedStats.IsSuppressed,
 		Consumed = false,
+		CanonicalHitPart = canonicalHitPart,
+		CanonicalHitPos = canonicalHitPos,
+		CanonicalTargetPlayer = canonicalTargetPlayer,
+		CanonicalDistance = canonicalDistance,
 	}
 	activeShots[shotId] = shotRecord
 	pruneExpiredShots(now)
 
-	local params = RaycastUtil.CreateParams({ character }, Enum.RaycastFilterType.Exclude, true, nil)
-	local hitResult = RaycastUtil.CastFiltered(origin, unitDir * maxRange, params)
-	local endPosition = if hitResult ~= nil then hitResult.Position else (origin + unitDir * maxRange)
+	CombatService.OnCanonicalShot:Fire(player, origin, canonicalHitPos, canonicalHitPart, weaponId)
 
 	local fireRemote = combatFireRemote
 	if fireRemote ~= nil then
@@ -314,13 +458,13 @@ local function handleCombatFire(player: Player, rawPayload: unknown)
 			shooterUserId = player.UserId,
 			weaponId = weaponId,
 			origin = origin,
-			endPosition = endPosition,
+			endPosition = canonicalHitPos,
 			isSuppressed = shotRecord.IsSuppressed,
 		})
 	end
 
 	if weapon.IsSuppressionWeapon then
-		emitSuppressionPings(player, origin, endPosition)
+		emitSuppressionPings(player, origin, canonicalHitPos)
 	end
 end
 
@@ -339,19 +483,6 @@ local function computeFinalDamage(weapon: WeaponStats, hitPart: BasePart, distan
 	end
 
 	return baseDamage, false
-end
-
-local function resolveTargetFromPart(hitPart: BasePart): (Player?, Model?, Humanoid?)
-	local model = hitPart:FindFirstAncestorOfClass("Model")
-	if model == nil then
-		return nil, nil, nil
-	end
-	local humanoid = model:FindFirstChildOfClass("Humanoid")
-	if humanoid == nil or humanoid.Health <= 0 then
-		return nil, nil, nil
-	end
-	local targetPlayer = Players:GetPlayerFromCharacter(model)
-	return targetPlayer, model, humanoid
 end
 
 local function handleHitClaim(player: Player, rawPayload: unknown)
@@ -378,15 +509,16 @@ local function handleHitClaim(player: Player, rawPayload: unknown)
 		return
 	end
 
+	shot.Consumed = true
+	activeShots[shotId] = nil
+
 	local now = os.clock()
 	if now - shot.ServerTime > HIT_CLAIM_MAX_AGE_SECONDS then
-		activeShots[shotId] = nil
 		return
 	end
 
 	local weapon = WeaponsConfig.Get(shot.WeaponId)
 	if weapon == nil then
-		activeShots[shotId] = nil
 		return
 	end
 
@@ -402,8 +534,22 @@ local function handleHitClaim(player: Player, rawPayload: unknown)
 		return
 	end
 
+	if shot.CanonicalTargetPlayer ~= nil then
+		if targetPlayer ~= shot.CanonicalTargetPlayer then
+			return
+		end
+	else
+		local rayDeviation = pointToSegmentDistance(hitPosition, shot.Origin, shot.CanonicalHitPos)
+		if rayDeviation > MAX_CANONICAL_RAY_DEVIATION_STUDS then
+			return
+		end
+	end
+
 	local distance = (hitPosition - shot.Origin).Magnitude
 	if distance > shot.MaxRange + 5 then
+		return
+	end
+	if shot.CanonicalTargetPlayer == nil and distance > shot.CanonicalDistance + MAX_CANONICAL_LAG_TOLERANCE_STUDS then
 		return
 	end
 	if (hitPosition - basePart.Position).Magnitude > (basePart.Size.Magnitude * 0.5 + MAX_HIT_PART_OFFSET_STUDS) then
@@ -418,9 +564,6 @@ local function handleHitClaim(player: Player, rawPayload: unknown)
 	if not RaycastUtil.HasLineOfSight(shot.Origin, hitPosition, ignoreList, targetModel) then
 		return
 	end
-
-	shot.Consumed = true
-	activeShots[shotId] = nil
 
 	local damage, isHeadshot = computeFinalDamage(weapon, basePart, distance)
 	local healthBefore = targetHumanoid.Health
@@ -458,10 +601,88 @@ local function handleMovementStateSync(player: Player, rawPayload: unknown)
 	if type(rawPayload) ~= "table" then
 		return
 	end
+
 	local payload = rawPayload :: { [string]: unknown }
 	local stateEnum = payload["stateEnum"]
-	if type(stateEnum) == "string" and #stateEnum <= 32 then
-		lastMoveStateByUser[player.UserId] = stateEnum
+	if type(stateEnum) ~= "string" or #stateEnum == 0 or #stateEnum > 32 then
+		return
+	end
+
+	local _, humanoid, rootPart = getCharacterRoot(player)
+	if humanoid == nil or rootPart == nil or humanoid.Health <= 0 then
+		return
+	end
+
+	local now = os.clock()
+	local currentPos = rootPart.Position
+	local modeMaxSpeed = getMaxSpeedForMode(stateEnum)
+	local cache = movementCacheByUser[player.UserId]
+
+	if cache ~= nil then
+		local dt = now - cache.lastTime
+		if dt >= MOVE_MIN_DT_SECONDS then
+			local displacement = (currentPos - cache.lastPos).Magnitude
+			local effectiveMaxSpeed = math.max(cache.maxSpeedForMode, modeMaxSpeed) * MOVE_SPEED_NETWORK_MARGIN
+			local maxAllowedDistance = effectiveMaxSpeed * dt + MAX_TELEPORT_GRACE_STUDS
+
+			cache.lastPos = currentPos
+			cache.lastTime = now
+			cache.maxSpeedForMode = modeMaxSpeed
+
+			if displacement > maxAllowedDistance then
+				cache.suspiciousCount += 1
+				return
+			end
+		else
+			cache.maxSpeedForMode = math.max(cache.maxSpeedForMode, modeMaxSpeed)
+		end
+	else
+		movementCacheByUser[player.UserId] = {
+			lastPos = currentPos,
+			lastTime = now,
+			maxSpeedForMode = modeMaxSpeed,
+			suspiciousCount = 0,
+		}
+	end
+
+	lastMoveStateByUser[player.UserId] = stateEnum
+
+	local rawLookPitch = payload["lookPitch"]
+	local safeLookPitch = 0
+	if type(rawLookPitch) == "number" and rawLookPitch == rawLookPitch and math.abs(rawLookPitch) < math.huge then
+		safeLookPitch = math.clamp(rawLookPitch, -1.6, 1.6)
+	end
+
+	local rawStaminaRatio = payload["staminaRatio"]
+	local safeStaminaRatio = 1
+	if
+		type(rawStaminaRatio) == "number"
+		and rawStaminaRatio == rawStaminaRatio
+		and math.abs(rawStaminaRatio) < math.huge
+	then
+		safeStaminaRatio = math.clamp(rawStaminaRatio, 0, 1)
+	end
+
+	local rawPosture = payload["posture"]
+	local safePosture: string? = nil
+	if type(rawPosture) == "string" and #rawPosture > 0 and #rawPosture <= 24 then
+		safePosture = rawPosture
+	end
+
+	local moveSyncRemote = movementStateSyncRemote
+	if moveSyncRemote ~= nil then
+		local broadcastPayload: Remotes.MovementStateSyncPayload = {
+			userId = player.UserId,
+			stateEnum = stateEnum,
+			staminaRatio = safeStaminaRatio,
+			lookPitch = safeLookPitch,
+			posture = safePosture,
+		}
+		for _, otherPlayer in ipairs(Players:GetPlayers()) do
+			if otherPlayer ~= player then
+				moveSyncRemote:FireClient(otherPlayer, broadcastPayload)
+			end
+		end
 	end
 end
 
@@ -532,6 +753,7 @@ function CombatService.Start()
 
 	local function bindPlayer(player: Player)
 		trove:Connect(player.CharacterAdded, function(characterObj: unknown)
+			movementCacheByUser[player.UserId] = nil
 			if typeof(characterObj) == "Instance" and (characterObj :: Instance):IsA("Model") then
 				configureCharacter(characterObj :: Model)
 			end
@@ -550,6 +772,7 @@ function CombatService.Start()
 		lastFireTimeByUser[player.UserId] = nil
 		lastCombatTimeByUser[player.UserId] = nil
 		lastMoveStateByUser[player.UserId] = nil
+		movementCacheByUser[player.UserId] = nil
 	end)
 
 	for _, player in ipairs(Players:GetPlayers()) do
@@ -572,6 +795,7 @@ function CombatService.Shutdown()
 	table.clear(lastFireTimeByUser)
 	table.clear(lastCombatTimeByUser)
 	table.clear(lastMoveStateByUser)
+	table.clear(movementCacheByUser)
 
 	local trove = serviceTrove
 	if trove ~= nil then
