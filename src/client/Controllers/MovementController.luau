@@ -1126,8 +1126,10 @@ local function stepSimulation(dt: number)
 	manager.ActiveController = if output.UseAirController then airCtrl else groundCtrl
 	groundCtrl.Friction = if sliding then 0 else defaultGroundFriction
 	standingGroundOffset = humanoid.HipHeight + (rootPart.Size.Y * 0.5)
-	groundCtrl.GroundOffset = standingGroundOffset
-	sensor.SearchDistance = standingGroundOffset + 0.6
+	local postureDrop = if motorState.Posture == "Prone" then 1.5 elseif motorState.Posture == "Crouch" then 0.75 else 0
+	local targetOffset = math.max(rootPart.Size.Y * 0.5 + 0.2, standingGroundOffset - postureDrop)
+	groundCtrl.GroundOffset += (targetOffset - groundCtrl.GroundOffset) * (1 - math.exp(-dt / 0.1))
+	sensor.SearchDistance = groundCtrl.GroundOffset + 0.6
 	airCtrl.MaintainLinearMomentum = output.MaintainLinearMomentum
 	manager.MovingDirection = output.MovingDirection
 	manager.FacingDirection = if output.FacingDirection.Magnitude > 1e-4
