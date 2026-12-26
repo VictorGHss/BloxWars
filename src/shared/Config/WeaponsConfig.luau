@@ -33,12 +33,12 @@ export type WeaponStats = {
 
 local function deepFreeze<T>(target: T): T
 	if type(target) == "table" and not table.isfrozen(target) then
-		for _, value in pairs(target :: { [any]: any }) do
+		for _, value in pairs(target :: { [unknown]: unknown }) do
 			if type(value) == "table" then
 				deepFreeze(value)
 			end
 		end
-		table.freeze(target :: any)
+		table.freeze((target :: unknown) :: { [unknown]: unknown })
 	end
 	return target
 end
@@ -49,7 +49,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "MP-5A",
 		DisplayName = "MP-5A",
 		Category = "SMG",
-		ClassRestriction = { "Assault", "Engineer" },
+		ClassRestriction = { "Assault" },
 		RPM = 750,
 		BaseDamage = 25,
 		HeadshotMultiplier = 1.75,
@@ -78,7 +78,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "KV-45",
 		DisplayName = "KV-45",
 		Category = "SMG",
-		ClassRestriction = { "Assault", "Engineer" },
+		ClassRestriction = { "Assault" },
 		RPM = 1000,
 		BaseDamage = 21,
 		HeadshotMultiplier = 1.75,
@@ -107,7 +107,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "PDW-7",
 		DisplayName = "PDW-7",
 		Category = "SMG",
-		ClassRestriction = { "Assault", "Engineer" },
+		ClassRestriction = { "Assault" },
 		RPM = 900,
 		BaseDamage = 22,
 		HeadshotMultiplier = 1.75,
@@ -138,7 +138,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "M4A1",
 		DisplayName = "M4A1",
 		Category = "AssaultRifle",
-		ClassRestriction = { "Assault", "Support" },
+		ClassRestriction = { "Engineer" },
 		RPM = 780,
 		BaseDamage = 25,
 		HeadshotMultiplier = 1.75,
@@ -167,7 +167,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "M416-A5",
 		DisplayName = "M416-A5",
 		Category = "AssaultRifle",
-		ClassRestriction = { "Assault", "Support" },
+		ClassRestriction = { "Engineer" },
 		RPM = 820,
 		BaseDamage = 24,
 		HeadshotMultiplier = 1.75,
@@ -196,7 +196,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "AK-12",
 		DisplayName = "AK-12",
 		Category = "AssaultRifle",
-		ClassRestriction = { "Assault", "Support" },
+		ClassRestriction = { "Engineer" },
 		RPM = 650,
 		BaseDamage = 29,
 		HeadshotMultiplier = 1.75,
@@ -400,12 +400,12 @@ local WeaponsById: { [string]: WeaponStats } = {
 		},
 	},
 
-	-- Shotgun (3) — exclusiva do Recon (Spec Ops)
+	-- Shotgun (3) — universais (acessórios Spec Ops exclusivos de Recon)
 	["M870 MCS"] = {
 		Id = "M870 MCS",
 		DisplayName = "M870 MCS",
 		Category = "Shotgun",
-		ClassRestriction = { "Recon" },
+		ClassRestriction = nil,
 		RPM = 75,
 		BaseDamage = 16,
 		HeadshotMultiplier = 1.5,
@@ -435,7 +435,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "M1014",
 		DisplayName = "M1014",
 		Category = "Shotgun",
-		ClassRestriction = { "Recon" },
+		ClassRestriction = nil,
 		RPM = 180,
 		BaseDamage = 14,
 		HeadshotMultiplier = 1.5,
@@ -465,7 +465,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "S12-K",
 		DisplayName = "S12-K",
 		Category = "Shotgun",
-		ClassRestriction = { "Recon" },
+		ClassRestriction = nil,
 		RPM = 240,
 		BaseDamage = 13,
 		HeadshotMultiplier = 1.5,
@@ -492,12 +492,12 @@ local WeaponsById: { [string]: WeaponStats } = {
 		},
 	},
 
-	-- DMR (3) — exclusivo do Engineer
+	-- DMR (3) — universais (acessórios táticos/AP exclusivos de Engineer)
 	["MK11 MOD 0"] = {
 		Id = "MK11 MOD 0",
 		DisplayName = "MK11 MOD 0",
 		Category = "DMR",
-		ClassRestriction = { "Engineer" },
+		ClassRestriction = nil,
 		RPM = 280,
 		BaseDamage = 45,
 		HeadshotMultiplier = 2.0,
@@ -526,7 +526,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "SKS-M",
 		DisplayName = "SKS-M",
 		Category = "DMR",
-		ClassRestriction = { "Engineer" },
+		ClassRestriction = nil,
 		RPM = 340,
 		BaseDamage = 38,
 		HeadshotMultiplier = 2.0,
@@ -555,7 +555,7 @@ local WeaponsById: { [string]: WeaponStats } = {
 		Id = "M39 EMR",
 		DisplayName = "M39 EMR",
 		Category = "DMR",
-		ClassRestriction = { "Engineer" },
+		ClassRestriction = nil,
 		RPM = 240,
 		BaseDamage = 50,
 		HeadshotMultiplier = 2.0,
