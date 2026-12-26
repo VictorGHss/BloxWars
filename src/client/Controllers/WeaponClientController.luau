@@ -266,7 +266,15 @@ local function rebuildViewmodel()
 	scopeGlintBillboard = glint
 end
 
+local function isPrimaryActive(): boolean
+	local slot = localPlayer:GetAttribute("ActiveToolSlot")
+	return slot == nil or slot == "Primary"
+end
+
 local function fireSingleShot()
+	if not isPrimaryActive() or localPlayer:GetAttribute("PlusMenuOpen") == true then
+		return
+	end
 	local state = currentState
 	local camera = workspace.CurrentCamera
 	local fRemote = fireRemote
@@ -345,8 +353,13 @@ local function stepViewmodel(dt: number)
 	end
 
 	local plusOpen = localPlayer:GetAttribute("PlusMenuOpen") == true
+	local primaryActive = isPrimaryActive()
+	if not primaryActive then
+		fireHeld = false
+		aimHeld = false
+	end
 	local isSwapping = os.clock() < state.SwapLockUntil
-	local shouldADS = aimHeld and not plusOpen and not isSwapping and not state.IsReloading
+	local shouldADS = aimHeld and primaryActive and not plusOpen and not isSwapping and not state.IsReloading
 	CameraRecoilController.SetADS(shouldADS, state.FinalADSTime, state.Equipped.Optic)
 
 	local glint = scopeGlintBillboard
@@ -356,7 +369,7 @@ local function stepViewmodel(dt: number)
 		localPlayer:SetAttribute("ScopeGlintActive", glintActive)
 	end
 
-	if fireHeld and not plusOpen and not isSwapping and not state.IsReloading then
+	if fireHeld and primaryActive and not plusOpen and not isSwapping and not state.IsReloading then
 		local weapon = WeaponsConfig.Get(state.WeaponId)
 		if weapon ~= nil and weapon.FireMode == "Auto" then
 			fireSingleShot()
@@ -365,6 +378,15 @@ local function stepViewmodel(dt: number)
 
 	local model = viewmodel
 	if model == nil then
+		return
+	end
+
+	for _, child in ipairs(model:GetChildren()) do
+		if child:IsA("BasePart") and child.Name ~= "MuzzlePoint" then
+			child.Transparency = if primaryActive then 0 else 1
+		end
+	end
+	if not primaryActive then
 		return
 	end
 
@@ -473,6 +495,7 @@ function WeaponClientController.GetState(): ClientWeaponState?
 end
 
 function WeaponClientController.RequestPilotWeapon(weaponId: string)
+	localPlayer:SetAttribute("ActiveToolSlot", "Primary")
 	if plusSwapRemote ~= nil then
 		plusSwapRemote:FireServer({
 			axis = "PilotWeapon",
@@ -563,11 +586,11 @@ function WeaponClientController.Start()
 		if processedObj == true then
 			return
 		end
+		if localPlayer:GetAttribute("PlusMenuOpen") == true or not isPrimaryActive() then
+			return
+		end
 		local input = inputObj :: InputObject
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			if localPlayer:GetAttribute("PlusMenuOpen") == true then
-				return
-			end
 			fireHeld = true
 			fireSingleShot()
 		elseif input.UserInputType == Enum.UserInputType.MouseButton2 then

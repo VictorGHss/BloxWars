@@ -11,6 +11,7 @@ local Remotes = require(Net:WaitForChild("Remotes"))
 local CameraRecoilController = require(script.Parent:WaitForChild("CameraRecoilController"))
 local MovementController = require(script.Parent:WaitForChild("MovementController"))
 local WeaponClientController = require(script.Parent:WaitForChild("WeaponClientController"))
+local WorldToolsClientController = require(script.Parent:WaitForChild("WorldToolsClientController"))
 
 type ClientWeaponState = WeaponClientController.ClientWeaponState
 
@@ -21,10 +22,10 @@ type TroveLike = {
 }
 
 local PILOT_WEAPONS: { { Key: Enum.KeyCode, Id: string, Label: string } } = {
-	{ Key = Enum.KeyCode.One, Id = "MP-5A", Label = "[1] MP-5A" },
-	{ Key = Enum.KeyCode.Two, Id = "M4A1", Label = "[2] M4A1" },
-	{ Key = Enum.KeyCode.Three, Id = "M249 SAW", Label = "[3] M249 SAW" },
-	{ Key = Enum.KeyCode.Four, Id = "M40A5", Label = "[4] M40A5" },
+	{ Key = Enum.KeyCode.Six, Id = "MP-5A", Label = "[6] MP-5A" },
+	{ Key = Enum.KeyCode.Seven, Id = "M4A1", Label = "[7] M4A1" },
+	{ Key = Enum.KeyCode.Eight, Id = "M249 SAW", Label = "[8] M249 SAW" },
+	{ Key = Enum.KeyCode.Nine, Id = "M40A5", Label = "[9] M40A5" },
 }
 
 local function createFallbackTrove(): TroveLike
@@ -344,6 +345,7 @@ local function buildUI(trove: TroveLike)
 
 		local weaponId = entry.Id
 		btn.MouseButton1Click:Connect(function()
+			WorldToolsClientController.EquipPrimary()
 			WeaponClientController.RequestPilotWeapon(weaponId)
 		end)
 	end
@@ -458,6 +460,7 @@ function HUDController.Start()
 		local input = inputObj :: InputObject
 		for _, entry in ipairs(PILOT_WEAPONS) do
 			if input.KeyCode == entry.Key then
+				WorldToolsClientController.EquipPrimary()
 				WeaponClientController.RequestPilotWeapon(entry.Id)
 				break
 			end

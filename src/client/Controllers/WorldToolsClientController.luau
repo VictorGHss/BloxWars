@@ -166,7 +166,7 @@ local function updateHUDText()
 		return
 	end
 
-	local toolLabel = "Nenhuma"
+	local toolLabel = "Arma"
 	if currentTool == "Sledgehammer" then
 		toolLabel = "Marreta"
 	elseif currentTool == "Shovel" then
@@ -177,7 +177,7 @@ local function updateHUDText()
 	end
 
 	hudLabel.Text =
-		string.format("[%s]  3: Marreta | 4: Pá | 5: Fortificação [Q: Peça | R: Girar] | Clique: Usar", toolLabel)
+		string.format("[%s]  1: Arma | 3: Marreta | 4: Pá | 5: Fortificação [Q: Peça | R: Girar]", toolLabel)
 end
 
 local function createHUD()
@@ -384,12 +384,27 @@ local function setToolMode(mode: ToolMode)
 		currentTool = mode
 	end
 
+	local localPlayer = Players.LocalPlayer
+	if localPlayer ~= nil then
+		localPlayer:SetAttribute("ActiveToolSlot", if currentTool == "None" then "Primary" else currentTool)
+	end
+
 	if currentTool == "Fortification" then
 		ensurePreview()
 	else
 		destroyPreview()
 	end
 
+	updateHUDText()
+end
+
+function WorldToolsClientController.EquipPrimary()
+	currentTool = "None"
+	local localPlayer = Players.LocalPlayer
+	if localPlayer ~= nil then
+		localPlayer:SetAttribute("ActiveToolSlot", "Primary")
+	end
+	destroyPreview()
 	updateHUDText()
 end
 
@@ -466,19 +481,20 @@ local function onInputBegan(input: InputObject, gameProcessed: boolean)
 		return
 	end
 
+	local localPlayer = Players.LocalPlayer
+	if localPlayer ~= nil and localPlayer:GetAttribute("PlusMenuOpen") == true then
+		return
+	end
+
 	if input.UserInputType == Enum.UserInputType.Keyboard then
-		if input.KeyCode == Enum.KeyCode.Three then
+		if input.KeyCode == Enum.KeyCode.One or input.KeyCode == Enum.KeyCode.Zero then
+			WorldToolsClientController.EquipPrimary()
+		elseif input.KeyCode == Enum.KeyCode.Three then
 			setToolMode("Sledgehammer")
 		elseif input.KeyCode == Enum.KeyCode.Four then
 			setToolMode("Shovel")
 		elseif input.KeyCode == Enum.KeyCode.Five then
 			setToolMode("Fortification")
-		elseif input.KeyCode == Enum.KeyCode.Zero then
-			if currentTool ~= "None" then
-				currentTool = "None"
-				destroyPreview()
-				updateHUDText()
-			end
 		elseif input.KeyCode == Enum.KeyCode.R and currentTool == "Fortification" then
 			rotatePreview()
 		elseif input.KeyCode == Enum.KeyCode.Q and currentTool == "Fortification" then
@@ -538,6 +554,11 @@ function WorldToolsClientController.Start()
 	local trove = activeTrove
 	if trove == nil then
 		return
+	end
+
+	local localPlayer = Players.LocalPlayer
+	if localPlayer ~= nil then
+		localPlayer:SetAttribute("ActiveToolSlot", "Primary")
 	end
 
 	createHUD()
