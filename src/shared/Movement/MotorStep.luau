@@ -2,6 +2,7 @@
 
 local GrapplePhysics = require(script.Parent.GrapplePhysics)
 local InputFrame = require(script.Parent.InputFrame)
+local OSSGrapplePendulum = require(script.Parent.OSSGrapplePendulum)
 local StateReducer = require(script.Parent.StateReducer)
 local TraversalPhysics = require(script.Parent.TraversalPhysics)
 local Tuning = require(script.Parent.Tuning)
@@ -81,7 +82,8 @@ function MotorStep.Step(
 	sensors: Types.SensorSnapshot,
 	mass: number,
 	gravity: number,
-	dt: number
+	dt: number,
+	useOSSPendulum: boolean?
 ): Types.StepOutput
 	local events, impulse = StateReducer.Reduce(state, input, sensors, dt)
 	StateReducer.UpdateSupine(state, input, dt)
@@ -168,9 +170,16 @@ function MotorStep.Step(
 		useAirController = true
 		disableControllerMoveForce = true
 		maintainLinearMomentum = true
-		gravityScale = GrapplePhysics.GetGravityScale(state.Hook, sensors.Position)
-		local accel, shouldRelease, _releaseReason =
-			GrapplePhysics.StepGrapple(state.Hook, input, sensors.Position, sensors.Velocity, dt)
+		local accel: Vector3
+		local shouldRelease: boolean
+		if useOSSPendulum == true then
+			gravityScale = OSSGrapplePendulum.GetGravityScale(state.Hook, sensors.Position)
+			accel, shouldRelease =
+				OSSGrapplePendulum.StepPendulum(state.Hook, input, sensors.Position, sensors.Velocity, dt)
+		else
+			gravityScale = GrapplePhysics.GetGravityScale(state.Hook, sensors.Position)
+			accel, shouldRelease = GrapplePhysics.StepGrapple(state.Hook, input, sensors.Position, sensors.Velocity, dt)
+		end
 		if shouldRelease then
 			StateReducer.ReleaseHook(state, sensors.Grounded, events)
 		else
@@ -194,6 +203,10 @@ function MotorStep.Step(
 			state.ModeElapsed = 0
 			table.insert(events, "RailExited")
 			local exitVel = tangent * (state.Rail.Speed * Tuning.RailExitRetain)
+			-- Chegada segura ao topo do prédio quando a tirolesa termina em subida
+			if tangent.Y > 0.1 then
+				exitVel = Vector3.new(exitVel.X, math.max(exitVel.Y, 12), exitVel.Z)
+			end
 			impulse = addImpulse(impulse, exitVel - sensors.Velocity)
 		end
 	elseif mode == "Wingsuit" then
