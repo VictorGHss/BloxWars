@@ -45,6 +45,7 @@ local feedback = ""
 local feedbackUntil = 0
 local anchorFeedback = ""
 local hookActionSeq = 0
+local hookReadyAt = 0
 
 local function showFeedback(message: string)
 	feedback = message
@@ -546,6 +547,10 @@ local function updateHud()
 			then anchorFeedback
 			elseif os.clock() < feedbackUntil then feedback
 			else ""
+		local remaining = hookReadyAt - workspace:GetServerTimeNow()
+		if remaining > 0 then
+			info.Text ..= string.format("\nZip-Hook · recarga %.1fs", remaining)
+		end
 		if message ~= "" then
 			info.Text ..= "\n" .. message
 		end
@@ -610,15 +615,25 @@ function Controller.Start()
 		elseif data.kind == "GadgetFeedback" and type(data.message) == "string" then
 			showFeedback(data.message)
 		elseif data.kind == "ZipHookCommit" then
+			if type(data.readyAt) == "number" then
+				hookReadyAt = data.readyAt
+			end
 			MovementController.OnZipHookCommit(data)
 			showFeedback(
 				if data.isEnemy == true or data.targetType == "Enemy" then "Enemy Grapple!" else "Zip-Hook engatado!"
 			)
 		elseif data.kind == "ZipHookReject" then
+			if type(data.readyAt) == "number" then
+				hookReadyAt = data.readyAt
+			end
 			local seq = if type(data.actionSeq) == "number" then data.actionSeq else 0
 			local reason = if type(data.reason) == "string" then data.reason else ""
 			MovementController.OnZipHookReject(seq, reason)
-			showFeedback("Sem âncora no alcance")
+			showFeedback(
+				if reason == "Cooldown"
+					then "Zip-Hook em recarga"
+					else if reason == "NoAnchor" then "Sem âncora no alcance" else "Zip-Hook recusado"
+			)
 		elseif data.kind == "ZipHookRelease" then
 			local reason = if type(data.reason) == "string" then data.reason else ""
 			MovementController.OnZipHookRelease(
@@ -754,6 +769,10 @@ function Controller.Start()
 				else
 					local camera = workspace.CurrentCamera
 					if camera then
+						if workspace:GetServerTimeNow() < hookReadyAt then
+							showFeedback("Zip-Hook em recarga")
+							return
+						end
 						local epoch = player:GetAttribute("MovementSpawnEpoch")
 						if type(epoch) ~= "number" then
 							return
@@ -816,6 +835,7 @@ function Controller.Start()
 		end
 	end)
 	trove:Connect(player.CharacterAdded, function(char: unknown)
+		hookReadyAt = 0
 		bindCharacter(char :: Model)
 	end)
 	trove:Connect(player.CharacterRemoving, function()
