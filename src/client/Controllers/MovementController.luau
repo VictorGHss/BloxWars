@@ -23,6 +23,7 @@ export type MovementState =
 	| "SlideCancel"
 	| "Vault"
 	| "DolphinDive"
+	| "ProneLanding"
 	| "Parachute"
 	| "Wingsuit"
 	| "LandingRoll"
@@ -56,12 +57,12 @@ local STRAFE_CAM_ROLL_RAD = math.rad(1.2)
 local SLIDE_LINEAR_MAX_FORCE = 120000
 
 local DIVE_HOLD_THRESHOLD_SECONDS = 0.22
-local DIVE_HORIZONTAL_SPEED = Constants.DIVE_HORIZONTAL_SPEED
-local DIVE_VERTICAL_IMPULSE = Constants.DIVE_VERTICAL_IMPULSE
-local DIVE_AIR_MAX_SECONDS = 1.1
-local DIVE_RECOVERY_SECONDS = 0.35
-local DIVE_RECOVERY_EXHAUSTED_EXTRA = 0.3
-local DIVE_CAM_OFFSET = -2.2
+local DIVE_HORIZONTAL_SPEED = 38
+local DIVE_VERTICAL_IMPULSE = 20
+local DIVE_GRAVITY = 85
+local DIVE_LIFT_SECONDS = 0.42
+local PRONE_DRAG_SECONDS = 0.45
+local DIVE_CAM_OFFSET = -3.1
 local DIVE_CAM_ROLL_RAD = math.rad(2.2)
 
 local VAULT_DURATION_SECONDS = 0.28
@@ -156,9 +157,12 @@ local slideRollSign = 1
 local slideVelocity: LinearVelocity? = nil
 local slideAttachment: Attachment? = nil
 
-local divePhase: "None" | "Air" | "Recovery" = "None"
 local diveElapsed = 0
-local diveRecoveryRemaining = 0
+local diveScope: TroveLike? = nil
+local diveLift: VectorForce? = nil
+local diveDrive: LinearVelocity? = nil
+local diveImpactPending = false
+local diveStandRequested = false
 local diveHasLeftGround = false
 local diveDirection = Vector3.zero
 
@@ -403,7 +407,8 @@ local function performSlideCancel(mode: "Sprint" | "Jump" | "ADS")
 			humanoid.UseJumpPower = true
 			humanoid.JumpPower = jumpPower
 			humanoid.WalkSpeed = computeSprintSpeed()
-			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
 			rootPart.AssemblyLinearVelocity = Vector3.new(
 				slideDirection.X * SLIDE_CANCEL_JUMP_MOMENTUM,
 				jumpPower,
@@ -419,48 +424,93 @@ local function performSlideCancel(mode: "Sprint" | "Jump" | "ADS")
 	end
 end
 
+local function endDive()
+	if diveScope then
+		diveScope:Destroy()
+		diveScope = nil
+	end
+	diveLift = nil
+	diveDrive = nil
+	diveStandRequested = false
+end
+
 local function startDolphinDive()
-	local _, humanoid, rootPart = getCharacterParts()
-	if humanoid == nil or rootPart == nil or humanoid.Health <= 0 then
+	local _, humanoid, root = getCharacterParts()
+	if humanoid == nil or root == nil or humanoid.Health <= 0 or humanoid.MoveDirection.Magnitude <= 0.05 then
 		return
 	end
-	if currentState == "DolphinDive" or currentState == "Vault" then
-		return
-	end
-	if humanoid.FloorMaterial == Enum.Material.Air and currentState ~= "Slide" then
+	if
+		currentState == "DolphinDive"
+		or currentState == "ProneLanding"
+		or currentState == "Vault"
+		or humanoid.FloorMaterial == Enum.Material.Air
+	then
 		return
 	end
 
 	clearSlideConstraint()
+	endDive()
 	crouchHoldActive = false
-	diveDirection = getHorizontalDirection(humanoid, rootPart)
-
-	local camera = workspace.CurrentCamera
-	local rollSign = 1
-	if camera ~= nil then
-		rollSign = if camera.CFrame.RightVector:Dot(diveDirection) >= 0 then -1 else 1
-	end
-
-	local wasExhausted = isExhausted
+	diveDirection = getHorizontalDirection(humanoid, root)
 	consumeStamina(STAMINA_COST_DIVE)
 
 	currentState = "DolphinDive"
-	divePhase = "Air"
 	diveElapsed = 0
 	diveHasLeftGround = false
-	diveRecoveryRemaining = DIVE_RECOVERY_SECONDS + (if wasExhausted then DIVE_RECOVERY_EXHAUSTED_EXTRA else 0)
 	targetCamOffset = -0.8
-	targetCamRoll = DIVE_CAM_ROLL_RAD * rollSign
+	local camera = workspace.CurrentCamera
+	targetCamRoll = if camera and camera.CFrame.RightVector:Dot(diveDirection) >= 0
+		then -DIVE_CAM_ROLL_RAD
+		else DIVE_CAM_ROLL_RAD
 
-	local horizSpeed = DIVE_HORIZONTAL_SPEED * (if wasExhausted then 0.72 else 1.0)
-	rootPart.AssemblyLinearVelocity =
-		Vector3.new(diveDirection.X * horizSpeed, DIVE_VERTICAL_IMPULSE, diveDirection.Z * horizSpeed)
+	local trove = newTrove()
+	diveScope = trove
+	local autoRotate = humanoid.AutoRotate
+	local jumpingEnabled = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+	trove:Add(function()
+		if humanoid.Parent then
+			humanoid.AutoRotate = autoRotate
+			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, jumpingEnabled)
+		end
+	end)
+	humanoid.AutoRotate = false
+	humanoid.WalkSpeed = 0
+	local attachment = trove:Add(Instance.new("Attachment"))
+	attachment.Parent = root
+	local lift = trove:Add(Instance.new("VectorForce"))
+	lift.Attachment0 = attachment
+	lift.RelativeTo = Enum.ActuatorRelativeTo.World
+	lift.ApplyAtCenterOfMass = true
+	lift.Force = Vector3.yAxis * root.AssemblyMass * math.max(0, workspace.Gravity - DIVE_GRAVITY)
+	lift.Parent = root
+	diveLift = lift
+	local drive = trove:Add(Instance.new("LinearVelocity"))
+	drive.Attachment0 = attachment
+	drive.RelativeTo = Enum.ActuatorRelativeTo.World
+	drive.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	drive.PrimaryTangentAxis = Vector3.xAxis
+	drive.SecondaryTangentAxis = Vector3.zAxis
+	drive.PlaneVelocity = Vector2.new(diveDirection.X, diveDirection.Z) * DIVE_HORIZONTAL_SPEED
+	drive.MaxForce = root.AssemblyMass * 160
+	drive.Parent = root
+	diveDrive = drive
+
+	root.CFrame = CFrame.lookAlong(root.Position, diveDirection)
+	humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+	root.AssemblyLinearVelocity = diveDirection * DIVE_HORIZONTAL_SPEED + Vector3.yAxis * DIVE_VERTICAL_IMPULSE
 end
 
 local function stepMovement(dt: number)
 	local now = os.clock()
 	local _, humanoid, rootPart = getCharacterParts()
 
+	if
+		crouchHoldActive
+		and (localPlayer:GetAttribute("CursorUnlocked") == true or localPlayer:GetAttribute("PlusMenuOpen") == true)
+	then
+		crouchHoldActive = false
+	end
 	if crouchHoldActive then
 		if now - crouchHoldStart >= DIVE_HOLD_THRESHOLD_SECONDS then
 			crouchHoldActive = false
@@ -477,7 +527,7 @@ local function stepMovement(dt: number)
 	end
 
 	-- Sprint e Tac-Sprint NUNCA drenam stamina
-	if currentState ~= "Slide" and currentState ~= "DolphinDive" then
+	if currentState ~= "Slide" and currentState ~= "DolphinDive" and currentState ~= "ProneLanding" then
 		if now - lastAcrobaticTime >= 0.35 and stamina < Constants.STAMINA_MAX then
 			stamina = math.min(Constants.STAMINA_MAX, stamina + STAMINA_REGEN_PER_SEC * dt)
 			if stamina >= Constants.STAMINA_MAX then
@@ -538,26 +588,45 @@ local function stepMovement(dt: number)
 		elseif currentState == "DolphinDive" then
 			diveElapsed += dt
 			sprintElapsed = 0
-
-			if divePhase == "Air" then
-				if humanoid.FloorMaterial == Enum.Material.Air then
-					diveHasLeftGround = true
+			if diveElapsed >= DIVE_LIFT_SECONDS then
+				if diveLift then
+					diveLift.Enabled = false
 				end
-				local landed = diveHasLeftGround and humanoid.FloorMaterial ~= Enum.Material.Air and diveElapsed > 0.12
-				if landed or diveElapsed >= DIVE_AIR_MAX_SECONDS then
-					divePhase = "Recovery"
-					targetCamOffset = DIVE_CAM_OFFSET
+				if diveDrive then
+					diveDrive.Enabled = false
 				end
-			else
-				diveRecoveryRemaining -= dt
-				humanoid.WalkSpeed = WALK_SPEED * 0.45
-				targetCamOffset = DIVE_CAM_OFFSET * math.clamp(diveRecoveryRemaining / DIVE_RECOVERY_SECONDS, 0, 1)
-				if diveRecoveryRemaining <= 0 then
-					divePhase = "None"
-					targetCamOffset = 0
-					targetCamRoll = 0
-					currentState = if sprintHeld then "Sprint" else "Run"
+			end
+			if humanoid.FloorMaterial == Enum.Material.Air then
+				diveHasLeftGround = true
+			elseif (diveHasLeftGround and flatVel.Y <= 0) or diveElapsed >= 0.28 then
+				if diveLift then
+					diveLift.Enabled = false
 				end
+				if diveDrive then
+					diveDrive.Enabled = false
+				end
+				currentState = "ProneLanding"
+				diveElapsed = 0
+				diveImpactPending = true
+				targetCamOffset = DIVE_CAM_OFFSET
+				targetCamRoll = 0
+			end
+		elseif currentState == "ProneLanding" then
+			diveElapsed += dt
+			local remaining = 1 - math.clamp(diveElapsed / PRONE_DRAG_SECONDS, 0, 1)
+			rootPart.AssemblyLinearVelocity = diveDirection * (18 * remaining * remaining) + Vector3.yAxis * flatVel.Y
+			local camera = workspace.CurrentCamera
+			if camera then
+				local look = camera.CFrame.LookVector
+				local flatLook = Vector3.new(look.X, 0, look.Z)
+				if flatLook.Magnitude > 0.05 then
+					rootPart.CFrame = CFrame.lookAlong(rootPart.Position, flatLook.Unit)
+				end
+			end
+			if (diveStandRequested and remaining <= 0) or humanoid.FloorMaterial == Enum.Material.Air then
+				endDive()
+				targetCamOffset = 0
+				currentState = "Run"
 			end
 		elseif currentState == "Vault" then
 			vaultRemaining -= dt
@@ -600,6 +669,10 @@ local function stepMovement(dt: number)
 		end
 	else
 		clearSlideConstraint()
+		endDive()
+		if currentState == "DolphinDive" or currentState == "ProneLanding" then
+			currentState = "Idle"
+		end
 		currentHorizontalSpeed = 0
 		targetCamOffset = 0
 		targetCamRoll = 0
@@ -652,10 +725,13 @@ local function restoreTransforms()
 end
 
 local function cacheMotors(character: Model)
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if character ~= localPlayer.Character or not isStarted then
+		return
+	end
 	restoreTransforms()
 	table.clear(motors)
 	table.clear(poseOffsets)
-	local humanoid = character:WaitForChild("Humanoid", 5)
 	if not humanoid or not humanoid:IsA("Humanoid") or humanoid.RigType ~= Enum.HumanoidRigType.R15 then
 		return
 	end
@@ -692,14 +768,18 @@ local function applyPose(dt: number)
 			LeftKnee = Vector3.new(rad(75), 0, 0),
 			RightKnee = Vector3.new(rad(8), 0, 0),
 		}
-	elseif currentState == "DolphinDive" then
+	elseif currentState == "DolphinDive" or currentState == "ProneLanding" then
 		angles = {
-			Root = Vector3.new(rad(-65), 0, 0),
-			Waist = Vector3.new(rad(-15), 0, 0),
-			LeftShoulder = Vector3.new(rad(75), 0, rad(-12)),
-			RightShoulder = Vector3.new(rad(75), 0, rad(12)),
-			LeftHip = Vector3.new(rad(12), 0, 0),
-			RightHip = Vector3.new(rad(12), 0, 0),
+			Root = Vector3.new(rad(-85), 0, 0),
+			Waist = Vector3.new(0, 0, 0),
+			LeftShoulder = Vector3.new(rad(145), 0, rad(-10)),
+			RightShoulder = Vector3.new(rad(145), 0, rad(10)),
+			LeftElbow = Vector3.new(rad(20), 0, 0),
+			RightElbow = Vector3.new(rad(20), 0, 0),
+			LeftHip = Vector3.zero,
+			RightHip = Vector3.zero,
+			LeftKnee = Vector3.zero,
+			RightKnee = Vector3.zero,
 		}
 	elseif currentState == "Vault" then
 		angles = {
@@ -725,13 +805,21 @@ local function applyPose(dt: number)
 		if not motor.Parent then
 			continue
 		end
-		local angle = angles[name]
+		local rootJoint = name == "Root" or (name == "RootJoint" and motors.Root == nil)
+		local angle = angles[if rootJoint then "Root" else name]
 		local target = if angle then CFrame.Angles(angle.X, angle.Y, angle.Z) else CFrame.identity
+		if rootJoint and currentState == "ProneLanding" then
+			local jointFrame = if motor:IsA("Motor6D") then motor.C0 else CFrame.identity
+			target = target + jointFrame:VectorToObjectSpace(Vector3.new(0, -2.15, 0))
+		end
 		local offset = (poseOffsets[name] or CFrame.identity):Lerp(target, math.clamp(dt * 18, 0, 1))
 		poseOffsets[name] = offset
 		if angle or offset ~= CFrame.identity then
 			transforms[motor] = motor.Transform
-			motor.Transform = offset * motor.Transform
+			local diving = currentState == "DolphinDive" or currentState == "ProneLanding"
+			motor.Transform = if diving and angle
+				then motor.Transform:Lerp(offset, math.clamp(diveElapsed * 30 + 0.5, 0, 1))
+				else offset * motor.Transform
 		end
 	end
 end
@@ -752,6 +840,9 @@ local function stepAdvanced(dt: number)
 	local traversalUntil = localPlayer:GetAttribute("TraversalUntil")
 	local traversalKind = localPlayer:GetAttribute("TraversalKind")
 	if type(traversalUntil) == "number" and traversalUntil > workspace:GetServerTimeNow() then
+		if diveScope then
+			endDive()
+		end
 		currentState = if traversalKind == "Zipline" then "Zipline" else "ZipHook"
 	elseif currentState == "Zipline" or currentState == "ZipHook" then
 		currentState = "Idle"
@@ -792,6 +883,12 @@ local function stepAdvanced(dt: number)
 	else
 		restoreFlight()
 	end
+end
+
+function MovementController.ConsumeDiveImpact(): boolean
+	local pending = diveImpactPending
+	diveImpactPending = false
+	return pending
 end
 
 function MovementController.GetState(): MovementState
@@ -861,6 +958,31 @@ function MovementController.Start()
 			return
 		end
 		local input = inputObj :: InputObject
+		local key = input.KeyCode
+		if
+			localPlayer:GetAttribute("CursorUnlocked") == true
+			or localPlayer:GetAttribute("PlusMenuOpen") == true
+			or localPlayer:GetAttribute("ActiveToolSlot") == "HackerDrone"
+			or localPlayer:GetAttribute("InVehicleControl") == true
+		then
+			return
+		end
+		if currentState == "ProneLanding" then
+			if
+				key == Enum.KeyCode.W
+				or key == Enum.KeyCode.A
+				or key == Enum.KeyCode.S
+				or key == Enum.KeyCode.D
+				or key == Enum.KeyCode.Space
+				or key == Enum.KeyCode.C
+				or key == Enum.KeyCode.LeftControl
+			then
+				diveStandRequested = true
+			end
+			return
+		elseif currentState == "DolphinDive" and (key == Enum.KeyCode.Z or key == Enum.KeyCode.Space) then
+			return
+		end
 		if input.KeyCode == Enum.KeyCode.Z then
 			local _, humanoid, root = getCharacterParts()
 			if
@@ -951,7 +1073,8 @@ function MovementController.Start()
 		table.clear(motors)
 		fallPeak = nil
 		crouchHoldActive = false
-		divePhase = "None"
+		endDive()
+		diveImpactPending = false
 		currentState = "Idle"
 	end)
 
@@ -977,6 +1100,8 @@ function MovementController.Start()
 end
 
 function MovementController.Destroy()
+	endDive()
+	diveImpactPending = false
 	clearSlideConstraint()
 	restoreFlight()
 	restoreTransforms()
