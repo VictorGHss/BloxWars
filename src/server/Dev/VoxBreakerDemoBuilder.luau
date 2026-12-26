@@ -182,6 +182,7 @@ end
 
 function VoxBreakerDemoBuilder.Impact(position: Vector3, sizeKey: ImpactSize): number
 	local createHitbox = VoxBreaker.CreateHitbox :: ((
+		self: { [string]: unknown },
 		size: Vector3,
 		cframe: CFrame,
 		shape: Enum.PartType?,
@@ -194,7 +195,7 @@ function VoxBreakerDemoBuilder.Impact(position: Vector3, sizeKey: ImpactSize): n
 	end
 
 	local hitboxSize = IMPACT_SIZES[sizeKey] or IMPACT_SIZES.Medium
-	local voxels = createHitbox(hitboxSize, CFrame.new(position), Enum.PartType.Ball, 2, -1)
+	local voxels = createHitbox(VoxBreaker, hitboxSize, CFrame.new(position), Enum.PartType.Ball, 2, -1)
 	local count = 0
 	if type(voxels) == "table" then
 		for _, voxel in ipairs(voxels) do

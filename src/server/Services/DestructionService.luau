@@ -1158,6 +1158,7 @@ function DestructionService.ApplyAuthoritativeDamage(
 		local vb = loadVoxBreaker()
 		if vb ~= nil and type(vb.CreateHitbox) == "function" then
 			local createHitbox = vb.CreateHitbox :: (
+				self: { [string]: unknown },
 				size: Vector3,
 				cframe: CFrame,
 				shape: Enum.PartType?,
@@ -1169,7 +1170,7 @@ function DestructionService.ApplyAuthoritativeDamage(
 				elseif toolType == "TankCannon" then Vector3.new(10.0, 10.0, 10.0)
 				else Vector3.new(6.0, 6.0, 6.0)
 			local ok = pcall(function()
-				local voxels = createHitbox(size, CFrame.new(impactPos), Enum.PartType.Ball, 2, -1)
+				local voxels = createHitbox(vb, size, CFrame.new(impactPos), Enum.PartType.Ball, 2, -1)
 				if type(voxels) == "table" then
 					for _, voxel in ipairs(voxels) do
 						if typeof(voxel) == "Instance" and voxel:IsA("BasePart") then
