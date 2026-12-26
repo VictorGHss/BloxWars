@@ -31,13 +31,20 @@ type TroveLike = {
 }
 
 type DestructionServiceLike = {
-	ApplyAuthoritativeDamage: (
+	ApplyAuthoritativeDamage: ((
 		targetPart: BasePart,
 		damage: number,
 		toolType: string,
 		attacker: Player?,
 		impactPos: Vector3
-	) -> boolean,
+	) -> boolean)?,
+	ApplyExplosion: ((
+		center: Vector3,
+		radius: number,
+		damage: number,
+		attacker: Player?,
+		toolType: string
+	) -> ())?,
 }
 
 type ScorestreakServiceLike = {
@@ -48,7 +55,9 @@ type VehicleWeaponSpec = {
 	Damage: number,
 	CooldownSeconds: number,
 	Range: number,
+	ExplosionRadius: number,
 	CanDamageColumns: boolean,
+	IsExplosive: boolean,
 }
 
 type CountermeasureRuntime = {
@@ -72,13 +81,62 @@ type VehicleRecord = {
 }
 
 local VEHICLE_WEAPONS: { [string]: VehicleWeaponSpec } = {
-	MountedLMG = { Damage = 24, CooldownSeconds = 0.14, Range = 320, CanDamageColumns = false },
-	MBTCannon = { Damage = 160, CooldownSeconds = 2.6, Range = 520, CanDamageColumns = true },
-	CoaxialHMG = { Damage = 32, CooldownSeconds = 0.16, Range = 360, CanDamageColumns = false },
-	AACannon = { Damage = 42, CooldownSeconds = 0.2, Range = 600, CanDamageColumns = false },
-	DoorMinigun = { Damage = 20, CooldownSeconds = 0.09, Range = 340, CanDamageColumns = false },
-	JetAutocannon = { Damage = 38, CooldownSeconds = 0.11, Range = 680, CanDamageColumns = false },
-	BowGun = { Damage = 34, CooldownSeconds = 0.18, Range = 360, CanDamageColumns = false },
+	MountedLMG = {
+		Damage = 24,
+		CooldownSeconds = 0.14,
+		Range = 320,
+		ExplosionRadius = 0,
+		CanDamageColumns = false,
+		IsExplosive = false,
+	},
+	MBTCannon = {
+		Damage = 250,
+		CooldownSeconds = 2.0,
+		Range = 550,
+		ExplosionRadius = 12,
+		CanDamageColumns = true,
+		IsExplosive = true,
+	},
+	CoaxialHMG = {
+		Damage = 32,
+		CooldownSeconds = 0.15,
+		Range = 360,
+		ExplosionRadius = 0,
+		CanDamageColumns = false,
+		IsExplosive = false,
+	},
+	AACannon = {
+		Damage = 48,
+		CooldownSeconds = 0.2,
+		Range = 620,
+		ExplosionRadius = 6,
+		CanDamageColumns = false,
+		IsExplosive = true,
+	},
+	DoorMinigun = {
+		Damage = 20,
+		CooldownSeconds = 0.09,
+		Range = 340,
+		ExplosionRadius = 0,
+		CanDamageColumns = false,
+		IsExplosive = false,
+	},
+	JetAutocannon = {
+		Damage = 40,
+		CooldownSeconds = 0.11,
+		Range = 680,
+		ExplosionRadius = 4,
+		CanDamageColumns = false,
+		IsExplosive = true,
+	},
+	BowGun = {
+		Damage = 34,
+		CooldownSeconds = 0.18,
+		Range = 360,
+		ExplosionRadius = 0,
+		CanDamageColumns = false,
+		IsExplosive = false,
+	},
 }
 
 local COUNTERMEASURE_SPECS: { [CountermeasureType]: { Duration: number, Cooldown: number } } = {
@@ -87,10 +145,10 @@ local COUNTERMEASURE_SPECS: { [CountermeasureType]: { Duration: number, Cooldown
 	ECMJammer = { Duration = 4.0, Cooldown = 18.0 },
 }
 
-local ENTER_MAX_DISTANCE_STUDS = 14
+local ENTER_MAX_DISTANCE_STUDS = 16
 local EXIT_TRANSITION_SECONDS = 0.6
 local MOBILITY_HIT_DURATION_SECONDS = 4.0
-local RAM_MIN_SPEED_STUDS = 18
+local RAM_MIN_SPEED_STUDS = 16
 local ACTIVE_VEHICLES_FOLDER_NAME = "ActiveVehicles"
 
 local function createFallbackTrove(): TroveLike
@@ -153,10 +211,7 @@ local function resolveDestructionService(): DestructionServiceLike?
 	if mod ~= nil and mod:IsA("ModuleScript") then
 		local ok, result = pcall(require, mod)
 		if ok and type(result) == "table" then
-			local fn = (result :: { [string]: unknown }).ApplyAuthoritativeDamage
-			if type(fn) == "function" then
-				return result :: DestructionServiceLike
-			end
+			return result :: DestructionServiceLike
 		end
 	end
 	return nil
@@ -186,6 +241,23 @@ local vehiclesByModel: { [Model]: VehicleRecord } = {}
 local playerTransitionUntil: { [number]: number } = {}
 local isInitialized = false
 local isStarted = false
+
+local function setPlayerVehicleControlAttributes(player: Player, seat: Seat?)
+	if seat == nil then
+		player:SetAttribute("InVehicleControl", false)
+		player:SetAttribute("ActiveToolSlot", "Primary")
+		return
+	end
+
+	local allowsPrimary = seat:GetAttribute("AllowsPrimaryWeapon") == true
+	if allowsPrimary then
+		player:SetAttribute("InVehicleControl", false)
+		player:SetAttribute("ActiveToolSlot", "Primary")
+	else
+		player:SetAttribute("InVehicleControl", true)
+		player:SetAttribute("ActiveToolSlot", "Vehicle")
+	end
+end
 
 local function getSeatByRole(model: Model, role: string?): Seat?
 	if role ~= nil then
@@ -250,6 +322,39 @@ local function setNetworkOwnerSafe(chassis: BasePart, player: Player?)
 	end)
 end
 
+local function getMuzzleWorldPosition(model: Model, fallbackSeat: Seat): Vector3
+	local muzzleInst = model:FindFirstChild("MuzzleTip", true)
+	if muzzleInst ~= nil and muzzleInst:IsA("Attachment") then
+		return muzzleInst.WorldPosition
+	end
+	if muzzleInst ~= nil and muzzleInst:IsA("BasePart") then
+		return muzzleInst.Position
+	end
+	return fallbackSeat.Position + fallbackSeat.CFrame.LookVector * 4 + Vector3.new(0, 1.5, 0)
+end
+
+local function applyTurretAngles(model: Model, turretYaw: number?, barrelPitch: number?)
+	if turretYaw ~= nil then
+		local yawMotor = model:FindFirstChild("TurretYawMotor", true)
+		if yawMotor ~= nil and yawMotor:IsA("Motor6D") then
+			local baseC0 = yawMotor:GetAttribute("BaseC0")
+			if typeof(baseC0) == "CFrame" then
+				yawMotor.C0 = baseC0 * CFrame.Angles(0, turretYaw, 0)
+			end
+		end
+	end
+	if barrelPitch ~= nil then
+		local pitchMotor = model:FindFirstChild("BarrelPitchMotor", true)
+		if pitchMotor ~= nil and pitchMotor:IsA("Motor6D") then
+			local baseC0 = pitchMotor:GetAttribute("BaseC0")
+			if typeof(baseC0) == "CFrame" then
+				local clampedPitch = math.clamp(barrelPitch, math.rad(-12), math.rad(32))
+				pitchMotor.C0 = baseC0 * CFrame.Angles(clampedPitch, 0, 0)
+			end
+		end
+	end
+end
+
 local function spawnVehicle(spawnSpec: SpawnPointSpec)
 	if Workspace:GetAttribute("VehiclesEnabled") == false then
 		return
@@ -272,6 +377,7 @@ local function spawnVehicle(spawnSpec: SpawnPointSpec)
 		model:SetAttribute("Team", spawnSpec.TeamName)
 	end
 	model.Parent = folder
+	chassis.Anchored = false
 
 	local countermeasures: { [CountermeasureType]: CountermeasureRuntime } = {}
 	for _, cmType in ipairs(config.Countermeasures) do
@@ -320,11 +426,14 @@ local function destroyVehicle(record: VehicleRecord, attacker: Player?)
 	vehiclesById[record.VehicleId] = nil
 	vehiclesByModel[record.Model] = nil
 
-	-- Ejeta ocupantes
 	for _, child in ipairs(record.Model:GetChildren()) do
 		if child:IsA("Seat") and child.Occupant ~= nil then
 			local hum = child.Occupant
+			local occupantPlayer = Players:GetPlayerFromCharacter(hum.Parent)
 			hum.Sit = false
+			if occupantPlayer ~= nil then
+				setPlayerVehicleControlAttributes(occupantPlayer, nil)
+			end
 			hum:TakeDamage(60)
 		end
 	end
@@ -460,7 +569,11 @@ function VehicleService.TryEnterVehicle(player: Player, vehicleId: string, reque
 		if record.IsDestroyed or player.Parent ~= Players or humanoid.Health <= 0 or seat.Occupant ~= nil then
 			return
 		end
+		record.Chassis.Anchored = false
+		seat.Disabled = false
 		seat:Sit(humanoid)
+		setPlayerVehicleControlAttributes(player, seat)
+
 		local role = seat:GetAttribute("SeatRole")
 		if role == "Driver" or role == "PilotSeat" then
 			setNetworkOwnerSafe(record.Chassis, player)
@@ -500,13 +613,16 @@ function VehicleService.TryExitVehicle(player: Player)
 	task.delay(EXIT_TRANSITION_SECONDS, function()
 		if seat.Occupant == humanoid then
 			humanoid.Sit = false
+			seat.Disabled = true
+			setPlayerVehicleControlAttributes(player, nil)
+
 			local role = seat:GetAttribute("SeatRole")
 			if role == "Driver" or role == "PilotSeat" then
 				setNetworkOwnerSafe(record.Chassis, nil)
 			end
 			local exitPos = record.Chassis.Position
-				+ record.Chassis.CFrame.RightVector * (record.Chassis.Size.X * 0.65 + 3)
-				+ Vector3.new(0, 2, 0)
+				+ record.Chassis.CFrame.RightVector * (record.Chassis.Size.X * 0.65 + 3.5)
+				+ Vector3.new(0, 2.5, 0)
 			root.CFrame = CFrame.new(exitPos)
 		end
 	end)
@@ -547,9 +663,87 @@ local function handleCountermeasure(player: Player)
 	end
 end
 
-local function handleFireVehicleWeapon(player: Player, direction: Vector3)
+local function applyExplosiveDamageAt(
+	attacker: Player,
+	shooterRecord: VehicleRecord,
+	weaponId: string,
+	weaponSpec: VehicleWeaponSpec,
+	hitPos: Vector3,
+	unitDir: Vector3
+)
+	local radius = weaponSpec.ExplosionRadius
+	for _, target in ipairs(Players:GetPlayers()) do
+		local char = target.Character
+		if char == nil then
+			continue
+		end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local root = char:FindFirstChild("HumanoidRootPart")
+		if hum == nil or hum.Health <= 0 or root == nil or not root:IsA("BasePart") then
+			continue
+		end
+		local dist = (root.Position - hitPos).Magnitude
+		if dist <= radius then
+			local falloff = 1 - (dist / radius) * 0.6
+			hum:TakeDamage(weaponSpec.Damage * falloff)
+		end
+	end
+
+	for _, otherRecord in pairs(vehiclesById) do
+		if otherRecord == shooterRecord or otherRecord.IsDestroyed then
+			continue
+		end
+		local dist = (otherRecord.Chassis.Position - hitPos).Magnitude
+		if dist <= radius + otherRecord.Chassis.Size.Magnitude * 0.5 then
+			local dir = if dist > 0.1 then (otherRecord.Chassis.Position - hitPos).Unit else unitDir
+			VehicleService.ApplyDamage(otherRecord.VehicleId, weaponSpec.Damage * 0.85, dir, attacker, true)
+		end
+	end
+
+	local destruction = resolveDestructionService()
+	if destruction ~= nil then
+		local toolType = if weaponId == "MBTCannon" then "TankCannon" else "Explosive"
+		if destruction.ApplyExplosion ~= nil then
+			destruction.ApplyExplosion(hitPos, 9, weaponSpec.Damage, attacker, toolType)
+		elseif destruction.ApplyAuthoritativeDamage ~= nil then
+			local includeList: { Instance } = {}
+			local houses = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleHouses)
+			local buildings = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.DestructibleBuildings)
+			local fortifications = Workspace:FindFirstChild("Fortifications")
+			if houses ~= nil then
+				table.insert(includeList, houses)
+			end
+			if buildings ~= nil then
+				table.insert(includeList, buildings)
+			end
+			if fortifications ~= nil then
+				table.insert(includeList, fortifications)
+			end
+			if #includeList > 0 then
+				local overlap = OverlapParams.new()
+				overlap.FilterType = Enum.RaycastFilterType.Include
+				overlap.FilterDescendantsInstances = includeList
+				local parts = Workspace:GetPartBoundsInRadius(hitPos, 9, overlap)
+				for _, part in ipairs(parts) do
+					if not weaponSpec.CanDamageColumns and part:HasTag(Constants.TAGS.StructuralColumn) then
+						continue
+					end
+					destruction.ApplyAuthoritativeDamage(part, weaponSpec.Damage * 1.4, toolType, attacker, hitPos)
+				end
+			end
+		end
+	end
+end
+
+local function handleFireVehicleWeapon(
+	player: Player,
+	direction: Vector3,
+	targetPos: Vector3?,
+	turretYaw: number?,
+	barrelPitch: number?
+)
 	local record, seat = findPlayerSeat(player)
-	if record == nil or seat == nil or direction.Magnitude <= 0.01 then
+	if record == nil or seat == nil then
 		return
 	end
 
@@ -569,30 +763,42 @@ local function handleFireVehicleWeapon(player: Player, direction: Vector3)
 	end
 	record.WeaponCooldownBySeat[seat.Name] = now + weaponSpec.CooldownSeconds
 
-	local muzzleInst = record.Model:FindFirstChild("Muzzle")
-	local origin = if muzzleInst ~= nil and muzzleInst:IsA("BasePart")
-		then muzzleInst.Position
-		else seat.Position + Vector3.new(0, 1.5, 0)
-	local unitDir = direction.Unit
+	applyTurretAngles(record.Model, turretYaw, barrelPitch)
 
-	local params = RaycastUtil.CreateParams({ record.Model }, Enum.RaycastFilterType.Exclude, true, nil)
+	local origin = getMuzzleWorldPosition(record.Model, seat)
+	local aimVec = if targetPos ~= nil then (targetPos - origin) else direction
+	if aimVec.Magnitude <= 0.01 then
+		aimVec = direction
+	end
+	if aimVec.Magnitude <= 0.01 then
+		return
+	end
+	local unitDir = aimVec.Unit
+
+	local ignoreList: { Instance } = { record.Model }
+	if player.Character ~= nil then
+		table.insert(ignoreList, player.Character)
+	end
+	local params = RaycastUtil.CreateParams(ignoreList, Enum.RaycastFilterType.Exclude, true, nil)
 	local hit = RaycastUtil.CastFiltered(origin, unitDir * weaponSpec.Range, params)
 	local endPos = if hit ~= nil then hit.Position else origin + unitDir * weaponSpec.Range
 
-	-- Traçante visual leve
-	local dist = (endPos - origin).Magnitude
-	if dist > 1 then
-		local tracer = Instance.new("Part")
-		tracer.Name = "VehicleTracer"
-		tracer.Anchored = true
-		tracer.CanCollide = false
-		tracer.CanQuery = false
-		tracer.Material = Enum.Material.Neon
-		tracer.Color = Color3.fromRGB(255, 200, 90)
-		tracer.Size = Vector3.new(0.25, 0.25, math.min(dist, 500))
-		tracer.CFrame = CFrame.lookAt(origin + unitDir * (math.min(dist, 500) * 0.5), endPos)
-		tracer.Parent = Workspace
-		Debris:AddItem(tracer, 0.08)
+	-- Replica clarão + traçante grosso + explosão para todos os clientes
+	local remote = interactRemote
+	if remote ~= nil then
+		remote:FireAllClients({
+			kind = "WeaponFired",
+			weaponId = weaponIdAttr,
+			origin = origin,
+			endPos = endPos,
+			isExplosive = weaponSpec.IsExplosive,
+			explosionRadius = weaponSpec.ExplosionRadius,
+		})
+	end
+
+	if weaponSpec.IsExplosive and weaponSpec.ExplosionRadius > 0 then
+		applyExplosiveDamageAt(player, record, weaponIdAttr, weaponSpec, endPos, unitDir)
+		return
 	end
 
 	if hit == nil or not hit.Instance:IsA("BasePart") then
@@ -603,13 +809,7 @@ local function handleFireVehicleWeapon(player: Player, direction: Vector3)
 	if hitModel ~= nil then
 		local targetVehicle = vehiclesByModel[hitModel]
 		if targetVehicle ~= nil and targetVehicle ~= record then
-			VehicleService.ApplyDamage(
-				targetVehicle.VehicleId,
-				weaponSpec.Damage,
-				unitDir,
-				player,
-				weaponIdAttr == "MBTCannon"
-			)
+			VehicleService.ApplyDamage(targetVehicle.VehicleId, weaponSpec.Damage, unitDir, player, false)
 			return
 		end
 
@@ -621,12 +821,11 @@ local function handleFireVehicleWeapon(player: Player, direction: Vector3)
 	end
 
 	local destruction = resolveDestructionService()
-	if destruction ~= nil then
+	if destruction ~= nil and destruction.ApplyAuthoritativeDamage ~= nil then
 		if not weaponSpec.CanDamageColumns and hit.Instance:HasTag(Constants.TAGS.StructuralColumn) then
 			return
 		end
-		local toolType = if weaponIdAttr == "MBTCannon" then "TankCannon" else "Explosive"
-		destruction.ApplyAuthoritativeDamage(hit.Instance, weaponSpec.Damage * 1.6, toolType, player, hit.Position)
+		destruction.ApplyAuthoritativeDamage(hit.Instance, weaponSpec.Damage * 1.4, "Explosive", player, hit.Position)
 	end
 end
 
@@ -652,7 +851,12 @@ local function stepVehicles(dt: number)
 		end
 
 		-- Atropelamento MBT/AA em DestructibleHouses e Fortifications (respeita ImmuneToRam)
-		if record.Config.CanRamDestructibleHouses and destruction ~= nil and now >= record.RamCooldownUntil then
+		if
+			record.Config.CanRamDestructibleHouses
+			and destruction ~= nil
+			and destruction.ApplyAuthoritativeDamage ~= nil
+			and now >= record.RamCooldownUntil
+		then
 			local speed = record.Chassis.AssemblyLinearVelocity.Magnitude
 			if speed >= RAM_MIN_SPEED_STUDS then
 				local includeList: { Instance } = {}
@@ -668,14 +872,14 @@ local function stepVehicles(dt: number)
 					local overlap = OverlapParams.new()
 					overlap.FilterType = Enum.RaycastFilterType.Include
 					overlap.FilterDescendantsInstances = includeList
-					local frontCF = record.Chassis.CFrame * CFrame.new(0, 0, -(record.Chassis.Size.Z * 0.5 + 1.2))
+					local frontCF = record.Chassis.CFrame * CFrame.new(0, 0, -(record.Chassis.Size.Z * 0.5 + 1.4))
 					local parts = Workspace:GetPartBoundsInBox(
 						frontCF,
-						Vector3.new(record.Chassis.Size.X * 1.05, record.Chassis.Size.Y, 4.0),
+						Vector3.new(record.Chassis.Size.X * 1.1, record.Chassis.Size.Y, 4.2),
 						overlap
 					)
 					if #parts > 0 then
-						record.RamCooldownUntil = now + 0.35
+						record.RamCooldownUntil = now + 0.3
 						local driverSeat = record.Model:FindFirstChild("Driver")
 						local driver: Player? = nil
 						if driverSeat ~= nil and driverSeat:IsA("Seat") and driverSeat.Occupant ~= nil then
@@ -716,7 +920,12 @@ local function handleInteractRemote(player: Player, rawPayload: unknown)
 	elseif action == "FireWeapon" then
 		local dir = payload["direction"]
 		if typeof(dir) == "Vector3" then
-			handleFireVehicleWeapon(player, dir :: Vector3)
+			local targetPos = if typeof(payload["targetPos"]) == "Vector3" then payload["targetPos"] :: Vector3 else nil
+			local turretYaw = if type(payload["turretYaw"]) == "number" then payload["turretYaw"] :: number else nil
+			local barrelPitch = if type(payload["barrelPitch"]) == "number"
+				then payload["barrelPitch"] :: number
+				else nil
+			handleFireVehicleWeapon(player, dir :: Vector3, targetPos, turretYaw, barrelPitch)
 		end
 	end
 end
@@ -767,11 +976,9 @@ function VehicleService.Start()
 	end)
 
 	local spawnsFolder = Workspace:FindFirstChild(Constants.WORKSPACE_FOLDERS.VehicleSpawns)
-	if spawnsFolder ~= nil then
-		local spawnSpecs = VehicleModelsBuilder.CollectSpawnPoints(spawnsFolder)
-		for _, spec in ipairs(spawnSpecs) do
-			spawnVehicle(spec)
-		end
+	local spawnSpecs = VehicleModelsBuilder.CollectSpawnPoints(spawnsFolder)
+	for _, spec in ipairs(spawnSpecs) do
+		spawnVehicle(spec)
 	end
 
 	local accum = 0

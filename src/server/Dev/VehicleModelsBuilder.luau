@@ -161,6 +161,36 @@ local function makeVisualPart(
 	return part
 end
 
+local function makeDetachedPart(
+	parent: Model,
+	name: string,
+	size: Vector3,
+	cframe: CFrame,
+	color: Color3,
+	material: Enum.Material,
+	canCollide: boolean
+): BasePart
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.Color = color
+	part.Material = material
+	part.Anchored = false
+	part.CanCollide = canCollide
+	part.Massless = true
+	part.CFrame = cframe
+	part.Parent = parent
+	return part
+end
+
+local function createMuzzleAttachment(parentPart: BasePart, localOffset: Vector3): Attachment
+	local muzzle = Instance.new("Attachment")
+	muzzle.Name = "MuzzleTip"
+	muzzle.Position = localOffset
+	muzzle.Parent = parentPart
+	return muzzle
+end
+
 local function getSeatOffset(configId: string, role: VehicleSeatRole, hullSize: Vector3): CFrame
 	local halfX = hullSize.X * 0.5
 	local topY = hullSize.Y * 0.5 + 0.6
@@ -247,19 +277,20 @@ function VehicleModelsBuilder.BuildVehicle(configId: string, spawnCFrame: CFrame
 	model.Name = string.format("%s_%s", configId, vehicleId)
 
 	local chassis = Instance.new("Part")
-	chassis.Name = "Chassis"
+	chassis.Name = "ChassisRoot"
 	chassis.Size = spec.Size
 	chassis.Color = spec.Color
 	chassis.Material = spec.Material
 	chassis.Anchored = false
 	chassis.CanCollide = true
+	-- Baixa fricção para o LinearVelocity vencer rampas/paredes sem engasgar
 	chassis.CustomPhysicalProperties =
-		PhysicalProperties.new(if configId == "MBT" or configId == "AA" then 4.5 else 1.8, 0.4, 0.05, 1.0, 1.0)
-	chassis.CFrame = spawnCFrame + Vector3.new(0, spec.Size.Y * 0.5 + 1.5, 0)
+		PhysicalProperties.new(if configId == "MBT" or configId == "AA" then 3.2 else 1.4, 0.12, 0.05, 1.0, 1.0)
+	chassis.CFrame = spawnCFrame + Vector3.new(0, spec.Size.Y * 0.5 + 2.0, 0)
 	chassis.Parent = model
 	model.PrimaryPart = chassis
 
-	-- Frente visual (farol / nariz) para indicar claramente a direção LookVector
+	-- Frente visual (farol / nariz) indicando a direção LookVector
 	makeVisualPart(
 		model,
 		chassis,
@@ -331,40 +362,55 @@ function VehicleModelsBuilder.BuildVehicle(configId: string, spawnCFrame: CFrame
 	end
 
 	if spec.HasTurret then
-		local turret = makeVisualPart(
+		local turretSize = Vector3.new(spec.Size.X * 0.62, 2.6, spec.Size.Z * 0.42)
+		local turretBaseOffset = CFrame.new(0, spec.Size.Y * 0.5 + 1.3, -0.5)
+		local turret = makeDetachedPart(
 			model,
-			chassis,
 			"Turret",
-			Vector3.new(spec.Size.X * 0.62, 2.6, spec.Size.Z * 0.42),
-			CFrame.new(0, spec.Size.Y * 0.5 + 1.2, -0.5),
+			turretSize,
+			chassis.CFrame * turretBaseOffset,
 			Color3.fromRGB(58, 66, 52),
 			Enum.Material.Metal,
-			true
+			false
 		)
-		local barrelLength = if configId == "MBT" then 11.5 else 7.5
-		local barrel = makeVisualPart(
+		turret:SetAttribute("IsTurret", true)
+
+		local yawMotor = Instance.new("Motor6D")
+		yawMotor.Name = "TurretYawMotor"
+		yawMotor.Part0 = chassis
+		yawMotor.Part1 = turret
+		yawMotor.C0 = turretBaseOffset
+		yawMotor.C1 = CFrame.identity
+		yawMotor.Parent = turret
+		yawMotor:SetAttribute("BaseC0", turretBaseOffset)
+
+		local barrelLength = if configId == "MBT" then 11.5 else 7.8
+		local barrelPivotOffset = CFrame.new(0, 0.1, -(turretSize.Z * 0.45))
+		local barrelC1 = CFrame.new(0, 0, barrelLength * 0.5)
+		local barrel = makeDetachedPart(
 			model,
-			chassis,
 			"CannonBarrel",
 			Vector3.new(0.85, 0.85, barrelLength),
-			CFrame.new(0, spec.Size.Y * 0.5 + 1.3, -(spec.Size.Z * 0.2 + barrelLength * 0.5)),
+			turret.CFrame * barrelPivotOffset * barrelC1:Inverse(),
 			Color3.fromRGB(40, 44, 42),
 			Enum.Material.Metal,
 			false
 		)
-		local muzzle = makeVisualPart(
-			model,
-			chassis,
-			"Muzzle",
-			Vector3.new(0.5, 0.5, 0.5),
-			CFrame.new(0, spec.Size.Y * 0.5 + 1.3, -(spec.Size.Z * 0.2 + barrelLength)),
-			Color3.fromRGB(255, 220, 120),
-			Enum.Material.Neon,
-			false
-		)
-		muzzle.Transparency = 1
-		turret:SetAttribute("IsTurret", true)
 		barrel:SetAttribute("IsCannon", true)
+
+		local pitchMotor = Instance.new("Motor6D")
+		pitchMotor.Name = "BarrelPitchMotor"
+		pitchMotor.Part0 = turret
+		pitchMotor.Part1 = barrel
+		pitchMotor.C0 = barrelPivotOffset
+		pitchMotor.C1 = barrelC1
+		pitchMotor.Parent = barrel
+		pitchMotor:SetAttribute("BaseC0", barrelPivotOffset)
+
+		-- MuzzleTip posicionado FORA da ponta do cano para nunca acertar o próprio tanque
+		createMuzzleAttachment(barrel, Vector3.new(0, 0, -(barrelLength * 0.5 + 1.4)))
+	elseif configId == "Caminhonete" or configId == "HeliTransporte" or configId == "Jato" or configId == "Barco" then
+		createMuzzleAttachment(chassis, Vector3.new(0, spec.Size.Y * 0.3, -(spec.Size.Z * 0.5 + 2.5)))
 	end
 
 	if spec.HasRotor then
@@ -432,11 +478,19 @@ function VehicleModelsBuilder.BuildVehicle(configId: string, spawnCFrame: CFrame
 		createSeat(model, chassis, configId, seatConfig, spec.Size)
 	end
 
+	-- Garantia extra: nenhuma peça do veículo nasce ancorada
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+		end
+	end
+
 	local prompt = Instance.new("ProximityPrompt")
 	prompt.Name = "VehicleEnterPrompt"
-	prompt.ActionText = "Entrar"
+	prompt.ActionText = string.format("Entrar - %s [E]", config.Id)
 	prompt.ObjectText = config.DisplayName
-	prompt.MaxActivationDistance = 12
+	prompt.KeyboardKeyCode = Enum.KeyCode.E
+	prompt.MaxActivationDistance = 14
 	prompt.HoldDuration = 0
 	prompt.RequiresLineOfSight = false
 	prompt.Parent = chassis
@@ -454,42 +508,56 @@ function VehicleModelsBuilder.BuildVehicle(configId: string, spawnCFrame: CFrame
 	return model
 end
 
-function VehicleModelsBuilder.CollectSpawnPoints(spawnsFolder: Instance): { SpawnPointSpec }
+function VehicleModelsBuilder.CollectSpawnPoints(spawnsFolder: Instance?): { SpawnPointSpec }
 	local specs: { SpawnPointSpec } = {}
 
-	for _, child in ipairs(spawnsFolder:GetChildren()) do
-		if child:IsA("BasePart") then
-			local attrType = child:GetAttribute("VehicleType")
-			local teamAttr = child:GetAttribute("Team")
-			local teamName = if type(teamAttr) == "string" then teamAttr else nil
+	if spawnsFolder ~= nil then
+		for _, child in ipairs(spawnsFolder:GetChildren()) do
+			if child:IsA("BasePart") then
+				local attrType = child:GetAttribute("VehicleType")
+				local teamAttr = child:GetAttribute("Team")
+				local teamName = if type(teamAttr) == "string" then teamAttr else nil
 
-			if type(attrType) == "string" and VehiclesConfig.Get(attrType) ~= nil then
-				table.insert(specs, {
-					ConfigId = attrType,
-					CFrame = child.CFrame,
-					TeamName = teamName,
-				})
-			elseif VehiclesConfig.Get(child.Name) ~= nil then
-				table.insert(specs, {
-					ConfigId = child.Name,
-					CFrame = child.CFrame,
-					TeamName = teamName,
-				})
-			else
-				-- Pad genérico (ex.: TestRange): gera frota de teste ao redor do pad
-				local baseCF = child.CFrame
-				table.insert(specs, { ConfigId = "Moto", CFrame = baseCF * CFrame.new(-16, 0, 0), TeamName = teamName })
-				table.insert(
-					specs,
-					{ ConfigId = "Transporte6", CFrame = baseCF * CFrame.new(0, 0, 0), TeamName = teamName }
-				)
-				table.insert(specs, { ConfigId = "MBT", CFrame = baseCF * CFrame.new(20, 0, 0), TeamName = teamName })
-				table.insert(
-					specs,
-					{ ConfigId = "HeliTransporte", CFrame = baseCF * CFrame.new(44, 0, 0), TeamName = teamName }
-				)
+				if type(attrType) == "string" and VehiclesConfig.Get(attrType) ~= nil then
+					table.insert(specs, {
+						ConfigId = attrType,
+						CFrame = child.CFrame,
+						TeamName = teamName,
+					})
+				elseif VehiclesConfig.Get(child.Name) ~= nil then
+					table.insert(specs, {
+						ConfigId = child.Name,
+						CFrame = child.CFrame,
+						TeamName = teamName,
+					})
+				else
+					local baseCF = child.CFrame
+					table.insert(
+						specs,
+						{ ConfigId = "Moto", CFrame = baseCF * CFrame.new(-22, 0, 0), TeamName = teamName }
+					)
+					table.insert(
+						specs,
+						{ ConfigId = "Transporte6", CFrame = baseCF * CFrame.new(-2, 0, 0), TeamName = teamName }
+					)
+					table.insert(
+						specs,
+						{ ConfigId = "MBT", CFrame = baseCF * CFrame.new(22, 0, 0), TeamName = teamName }
+					)
+					table.insert(
+						specs,
+						{ ConfigId = "HeliTransporte", CFrame = baseCF * CFrame.new(48, 0, 0), TeamName = teamName }
+					)
+				end
 			end
 		end
+	end
+
+	-- Fallback se VehicleSpawns estiver vazio
+	if #specs == 0 then
+		table.insert(specs, { ConfigId = "Moto", CFrame = CFrame.new(-20, 4, 24), TeamName = nil })
+		table.insert(specs, { ConfigId = "MBT", CFrame = CFrame.new(12, 4, 24), TeamName = nil })
+		table.insert(specs, { ConfigId = "HeliTransporte", CFrame = CFrame.new(42, 4, 24), TeamName = nil })
 	end
 
 	return specs
