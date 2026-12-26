@@ -44,7 +44,7 @@ export type EvaluationResult = {
 }
 
 local OVERLOAD_DURATION_SECONDS = 0.15
-local CONTACT_TOLERANCE_STUDS = 0.6
+local CONTACT_TOLERANCE_STUDS = 1.0
 
 local SupportGraph = {}
 
@@ -501,8 +501,18 @@ local function computeSolidContactArea(
 	)
 
 	local pitch = sampleMember.CellPitch
+	local otherPitch = otherMember.CellPitch
+	local pointTolerance = CONTACT_TOLERANCE_STUDS + math.max(otherPitch.X, otherPitch.Y, otherPitch.Z) * 0.5
 	local cellArea = if isHorizontal then pitch.Y * math.max(pitch.X, pitch.Z) else pitch.X * pitch.Z
 	local solidArea = 0
+
+	local function cellTouchesOther(worldCenter: Vector3, cMin: Vector3, cMax: Vector3): boolean
+		if otherComp.IsIntactFull then
+			local touches = aabbOverlap(cMin, cMax, otherComp.WorldMin, otherComp.WorldMax, CONTACT_TOLERANCE_STUDS)
+			return touches
+		end
+		return worldPointHitsComponent(otherMember, otherComp, otherAnalysis, worldCenter, pointTolerance)
+	end
 
 	if sampleComp.IsIntactFull then
 		local _sa = fromAnalysis
@@ -511,16 +521,7 @@ local function computeSolidContactArea(
 				for gx = 0, sampleMember.GridX - 1 do
 					local worldCenter, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
 					local hitOv = aabbOverlap(cMin, cMax, ovMin, ovMax, 0)
-					if
-						hitOv
-						and worldPointHitsComponent(
-							otherMember,
-							otherComp,
-							otherAnalysis,
-							worldCenter,
-							CONTACT_TOLERANCE_STUDS
-						)
-					then
+					if hitOv and cellTouchesOther(worldCenter, cMin, cMax) then
 						solidArea += cellArea
 					end
 				end
@@ -531,10 +532,7 @@ local function computeSolidContactArea(
 			local gx, gy, gz = GridCodec.UnpackCellId(sampleMember, cid)
 			local worldCenter, cMin, cMax = computeCellWorldBounds(sampleMember, gx, gy, gz)
 			local hitOv = aabbOverlap(cMin, cMax, ovMin, ovMax, 0)
-			if
-				hitOv
-				and worldPointHitsComponent(otherMember, otherComp, otherAnalysis, worldCenter, CONTACT_TOLERANCE_STUDS)
-			then
+			if hitOv and cellTouchesOther(worldCenter, cMin, cMax) then
 				solidArea += cellArea
 			end
 		end
