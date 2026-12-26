@@ -39,8 +39,21 @@ local selectedSlot = 1
 local menuOpen = false
 local droneSend = 0
 local noiseTime = 0
+local feedback = ""
+local feedbackUntil = 0
+local anchorFeedback = ""
+
+local function showFeedback(message: string)
+	feedback = message
+	feedbackUntil = os.clock() + 2
+end
+
+local function cursorUnlocked(): boolean
+	return menuOpen or player:GetAttribute("CursorUnlocked") == true or player:GetAttribute("PlusMenuOpen") == true
+end
 
 local menuScope: Cleanup? = nil
+local SLOT_KEYS = { "Q", "E", "G" }
 local tactical = { "FragM67", "MedStim", "ThrowingKnife" }
 local extraClass: { [string]: { string } } = { Engineer = { "MBTLAW", "VehicleSupply" } }
 local variants: { [string]: { string } } = {
@@ -110,7 +123,8 @@ end
 local function startDrone(part: BasePart)
 	stopDrone()
 	local camera = workspace.CurrentCamera
-	if not camera then
+	if not camera or cursorUnlocked() then
+		ew("DroneExit", Vector3.zero)
 		return
 	end
 	drone = part
@@ -123,6 +137,9 @@ local function startDrone(part: BasePart)
 	camera.CameraType = Enum.CameraType.Scriptable
 	UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
 	ContextActionService:BindActionAtPriority("BloxWarsDroneFire", function(_name: string, state: Enum.UserInputState)
+		if cursorUnlocked() then
+			return Enum.ContextActionResult.Pass
+		end
 		if state == Enum.UserInputState.Begin then
 			ew("DroneHack", cameraAim())
 		end
@@ -162,6 +179,9 @@ local function button(parent: Instance, text: string, y: number, callback: () ->
 end
 
 local function closeMenu()
+	if not menuOpen then
+		return
+	end
 	if menuScope then
 		menuScope:Destroy()
 		menuScope = nil
@@ -171,6 +191,8 @@ local function closeMenu()
 		panel = nil
 	end
 	menuOpen = false
+	player:SetAttribute("GadgetMenuOpen", false)
+	player:SetAttribute("CursorUnlocked", false)
 end
 
 local function openMenu(respawn: boolean)
@@ -181,6 +203,9 @@ local function openMenu(respawn: boolean)
 	end
 	menuScope = Trove.new() :: Cleanup
 	menuOpen = true
+	heldSlot = nil
+	player:SetAttribute("GadgetMenuOpen", true)
+	player:SetAttribute("CursorUnlocked", true)
 
 	local frame = Instance.new("Frame")
 	frame.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -189,7 +214,16 @@ local function openMenu(respawn: boolean)
 	frame.BackgroundColor3 = Color3.fromRGB(20, 27, 34)
 	frame.Parent = root
 	panel = frame
+	local modal = Instance.new("TextButton")
+	modal.Name = "CursorModal"
+	modal.Size = UDim2.fromScale(1, 1)
+	modal.BackgroundTransparency = 1
+	modal.Text = ""
+	modal.Modal = true
+	modal.Selectable = false
+	modal.Parent = frame
 	local scroll = Instance.new("ScrollingFrame")
+	scroll.ZIndex = 2
 	scroll.Size = UDim2.new(1, 0, 1, -42)
 	scroll.Position = UDim2.fromOffset(0, 42)
 	scroll.BackgroundTransparency = 1
@@ -203,6 +237,7 @@ local function openMenu(respawn: boolean)
 		UDim2.new(1, 0, 0, 40),
 		UDim2.new()
 	)
+	title.ZIndex = 2
 	title.BackgroundTransparency = 1
 	local y = 4
 	if respawn then
@@ -234,7 +269,7 @@ local function openMenu(respawn: boolean)
 			button(
 				scroll,
 				(if selectedSlot == slot then "● " else "○ ")
-					.. (if slot == 1 then "G" elseif slot == 2 then "X" else "F")
+					.. SLOT_KEYS[slot]
 					.. " · "
 					.. tostring(player:GetAttribute("GadgetSlot" .. slot)),
 				y,
@@ -312,14 +347,14 @@ local function mark(position: Vector3, kind: string)
 end
 
 local function activate(slot: number)
-	if drone then
-		ew("GadgetUse", cameraAim(), { targetId = tostring(slot) })
+	if cursorUnlocked() or drone then
 		return
 	end
 	ew("GadgetUse", cameraAim(), { targetId = tostring(slot) })
 end
 
 local function updatePreview()
+	anchorFeedback = ""
 	local part = preview
 	local char = player.Character
 	local root = if char then char:FindFirstChild("HumanoidRootPart") else nil
@@ -338,6 +373,9 @@ local function updatePreview()
 	end
 	local aim = cameraAim() - root.Position
 	local result = RaycastUtil.ValidateZiplineAnchors(root.Position, aim, 80, 8, 55, { char, part })
+	anchorFeedback = if result.Valid
+		then "Tirolesa · solte a tecla para instalar"
+		else "Tirolesa · buscando duas ancoragens"
 	if result.StartPosition and result.EndPosition then
 		local a, b = result.StartPosition, result.EndPosition
 		part.Size = Vector3.new(0.15, 0.15, math.max(0.1, (b - a).Magnitude))
@@ -404,10 +442,11 @@ local function buildUi()
 	local root = Instance.new("ScreenGui")
 	root.Name = "GadgetHUD"
 	root.ResetOnSpawn = false
+	root.DisplayOrder = 16
 	root.IgnoreGuiInset = true
 	root.Parent = player:WaitForChild("PlayerGui")
 	ui = root
-	local info = label(root, "", UDim2.fromOffset(300, 52), UDim2.new(1, -312, 1, -64))
+	local info = label(root, "", UDim2.fromOffset(340, 72), UDim2.new(1, -352, 1, -84))
 	info.TextXAlignment = Enum.TextXAlignment.Left
 	info.TextWrapped = true
 	status = info
@@ -446,7 +485,7 @@ local function updateHud()
 	local info = status
 	if info then
 		if drone then
-			info.Text = "  DRONE · WASD / Espaço / Ctrl · clique: hack · R: PEM · G/X: sair"
+			info.Text = "  DRONE · WASD: mover · Espaço/Ctrl: subir/descer\nClique: hack · R: PEM · E/Esc: sair"
 		else
 			local function slotText(slot: number): string
 				return tostring(player:GetAttribute("GadgetSlot" .. slot) or "—")
@@ -454,13 +493,20 @@ local function updateHud()
 					.. tostring(player:GetAttribute("GadgetCharges" .. slot) or 0)
 					.. ")"
 			end
-			info.Text = "  G "
+			info.Text = "  Q "
 				.. slotText(1)
-				.. "  |  X "
+				.. "  |  E "
 				.. slotText(2)
-				.. "\n  F "
+				.. "\n  G "
 				.. slotText(3)
-				.. "  |  V: spot · Shift+V: ordem · P: equipar"
+				.. "  |  V: spot · Shift+V: ordem · P: trocar gadgets"
+		end
+		local message = if anchorFeedback ~= ""
+			then anchorFeedback
+			elseif os.clock() < feedbackUntil then feedback
+			else ""
+		if message ~= "" then
+			info.Text ..= "\n" .. message
 		end
 	end
 	local layer = staticLayer
@@ -487,7 +533,7 @@ local function bindCharacter(char: Model)
 	closeMenu()
 	local hum = char:WaitForChild("Humanoid", 5)
 	local trove = scope
-	if hum and hum:IsA("Humanoid") and trove then
+	if hum and hum:IsA("Humanoid") and trove and char == player.Character then
 		trove:Connect(hum.Died, function()
 			stopDrone()
 			openMenu(true)
@@ -520,6 +566,8 @@ function Controller.Start()
 			startDrone(data.part :: BasePart)
 		elseif data.kind == "DroneOff" then
 			stopDrone()
+		elseif data.kind == "GadgetFeedback" and type(data.message) == "string" then
+			showFeedback(data.message)
 		end
 	end)
 	trove:Connect(Remotes.GetRemoteEvent("Squad_SpotOrOrder").OnClientEvent, function(raw: unknown)
@@ -531,28 +579,65 @@ function Controller.Start()
 			mark(data.position :: Vector3, data.type)
 		end
 	end)
-	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processed: unknown)
-		if processed == true or UserInputService:GetFocusedTextBox() then
-			return
+	local function slotForKey(key: Enum.KeyCode): number?
+		return if key == Enum.KeyCode.Q
+			then 1
+			elseif key == Enum.KeyCode.E then 2
+			elseif key == Enum.KeyCode.G then 3
+			else nil
+	end
+	trove:Connect(player:GetAttributeChangedSignal("PlusMenuOpen"), function()
+		if player:GetAttribute("PlusMenuOpen") == true then
+			closeMenu()
+			heldSlot = nil
+			if drone then
+				ew("DroneExit", Vector3.zero)
+				stopDrone()
+			end
 		end
+	end)
+	trove:Connect(player:GetAttributeChangedSignal("SoldierClass"), function()
+		heldSlot = nil
+		closeMenu()
+	end)
+	trove:Connect(UserInputService.InputBegan, function(inputObj: unknown, processed: unknown)
 		local input = inputObj :: InputObject
 		local key = input.KeyCode
-		if key == Enum.KeyCode.P then
+		if key == Enum.KeyCode.Escape and (menuOpen or drone) then
 			if menuOpen then
 				closeMenu()
 			else
+				ew("DroneExit", Vector3.zero)
+				stopDrone()
+			end
+			return
+		end
+		if processed == true or UserInputService:GetFocusedTextBox() then
+			return
+		end
+		if drone then
+			if key == Enum.KeyCode.E then
+				ew("DroneExit", Vector3.zero)
+				stopDrone()
+			elseif key == Enum.KeyCode.R and not cursorUnlocked() then
+				ew("DroneEMP", Vector3.zero)
+			end
+			return
+		end
+		if key == Enum.KeyCode.P then
+			if menuOpen then
+				closeMenu()
+			elseif not cursorUnlocked() and player:GetAttribute("InVehicleControl") ~= true then
 				openMenu(false)
 			end
-		elseif drone and key == Enum.KeyCode.R then
-			ew("DroneEMP", Vector3.zero)
-		elseif key == Enum.KeyCode.G or key == Enum.KeyCode.X or key == Enum.KeyCode.F then
-			if menuOpen then
-				return
-			end
-			local slot = if key == Enum.KeyCode.G then 1 elseif key == Enum.KeyCode.X then 2 else 3
-			if drone then
-				activate(slot)
-			else
+			return
+		end
+		if cursorUnlocked() or player:GetAttribute("InVehicleControl") == true then
+			return
+		end
+		local slot = slotForKey(key)
+		if slot then
+			if key ~= Enum.KeyCode.Q or player:GetAttribute("ActiveToolSlot") ~= "Fortification" then
 				heldSlot = slot
 			end
 		elseif key == Enum.KeyCode.V or input.UserInputType == Enum.UserInputType.MouseButton3 then
@@ -563,14 +648,12 @@ function Controller.Start()
 	end)
 	trove:Connect(UserInputService.InputEnded, function(inputObj: unknown)
 		local input = inputObj :: InputObject
-		local slot = if input.KeyCode == Enum.KeyCode.G
-			then 1
-			elseif input.KeyCode == Enum.KeyCode.X then 2
-			elseif input.KeyCode == Enum.KeyCode.F then 3
-			else nil
+		local slot = slotForKey(input.KeyCode)
 		if slot and heldSlot == slot then
 			heldSlot = nil
-			activate(slot)
+			if player:GetAttribute("InVehicleControl") ~= true then
+				activate(slot)
+			end
 		end
 	end)
 	trove:Connect(player.CharacterAdded, function(char: unknown)
@@ -586,7 +669,7 @@ function Controller.Start()
 	local elapsed = 0
 	trove:Connect(RunService.RenderStepped, function(dtObj: unknown)
 		local dt = dtObj :: number
-		if drone then
+		if drone and not cursorUnlocked() then
 			stepDrone(dt)
 		end
 		elapsed += dt
