@@ -83,6 +83,8 @@ local LETHAL_DROP_SWEEP_STUDS = 12
 local MAX_VFX_DISTANCE = 200
 local MAX_VFX_BOXES = 10
 local FORTIFICATIONS_FOLDER_NAME = "Fortifications"
+local debugLoggingEnabled = false
+local lastDebugLogAt = 0
 
 local SLEDGE_DAMAGE_BY_ROLE: { [MemberRole]: number } = {
 	Wall = 55,
@@ -453,8 +455,8 @@ local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePa
 	local isFoundation = role == "Foundation"
 	local selfWeight = if isFoundation then 0 else math.max(8, volume * 0.08)
 	local intactCapacity = if role == "Pillar"
-		then math.max(85, volume * 1.4)
-		elseif role == "Slab" then math.max(140, selfWeight * 3.0)
+		then math.max(45, volume * 0.42)
+		elseif role == "Slab" then math.max(100, selfWeight * 2.2)
 		else 9999
 
 	local memberData: MemberData = {
@@ -1062,6 +1064,10 @@ local function applyCarveToMember(
 	return true
 end
 
+function DestructionService.SetDebugLogging(enabled: boolean)
+	debugLoggingEnabled = enabled
+end
+
 function DestructionService.IsWorldAnchorSolid(memberId: string, cellId: number): boolean
 	local memberRec = membersById[memberId]
 	if memberRec == nil or memberRec.Broken then
@@ -1248,6 +1254,25 @@ local function stepSupportAndPublish(dt: number)
 			building.ContactCache
 		)
 		building.NeedsSupportEval = #eval.OverloadedIds > 0
+
+		if
+			debugLoggingEnabled
+			and (#eval.OverloadedIds > 0 or #eval.FailedOverloadIds > 0 or #eval.DisconnectedIslands > 0)
+		then
+			local nowLog = os.clock()
+			if nowLog - lastDebugLogAt >= 0.5 then
+				lastDebugLogAt = nowLog
+				print(
+					string.format(
+						"[DestructionDebug] %s | overloaded=%d failed=%d disconnected=%d",
+						building.BuildingId,
+						#eval.OverloadedIds,
+						#eval.FailedOverloadIds,
+						#eval.DisconnectedIslands
+					)
+				)
+			end
+		end
 
 		for _, island in ipairs(eval.DisconnectedIslands) do
 			collapseDisconnectedIsland(building, island)
