@@ -1,0 +1,21 @@
+# Wally packages
+Packages/
+ServerPackages/
+DevPackages/
+
+# Roblox Studio artifacts
+*.rbxl
+*.rbxlx
+*.rbxm
+*.rbxmx
+*.rbxl.lock
+*.rbxlx.lock
+
+# Generated tooling metadata
+sourcemap.json
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
