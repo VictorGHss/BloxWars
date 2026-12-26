@@ -93,6 +93,7 @@ local hpFill: Frame? = nil
 local hpText: TextLabel? = nil
 local staminaBg: Frame? = nil
 local staminaFill: Frame? = nil
+local moveStateBadge: TextLabel? = nil
 local weaponNameLabel: TextLabel? = nil
 local ammoLabel: TextLabel? = nil
 local stateLabel: TextLabel? = nil
@@ -274,6 +275,32 @@ local function buildUI(trove: TroveLike)
 	stFill.Parent = stBg
 	staminaFill = stFill
 
+	-- Badge discreto de estado de movimento (acima da barra de stamina)
+	local moveBadge = Instance.new("TextLabel")
+	moveBadge.Size = UDim2.fromOffset(96, 18)
+	moveBadge.Position = UDim2.new(0, 24, 1, -100)
+	moveBadge.BackgroundColor3 = Color3.fromRGB(16, 20, 26)
+	moveBadge.BackgroundTransparency = 0.3
+	moveBadge.BorderSizePixel = 0
+	moveBadge.Font = Enum.Font.GothamBold
+	moveBadge.TextSize = 11
+	moveBadge.TextColor3 = Color3.fromRGB(220, 228, 236)
+	moveBadge.Text = "IDLE"
+	moveBadge.Parent = gui
+	moveStateBadge = moveBadge
+
+	-- Dicas curtas de controles de movimentação (rodapé central)
+	local hints = Instance.new("TextLabel")
+	hints.Size = UDim2.fromOffset(560, 18)
+	hints.Position = UDim2.new(0.5, -280, 1, -24)
+	hints.BackgroundTransparency = 1
+	hints.Font = Enum.Font.GothamMedium
+	hints.TextSize = 11
+	hints.TextTransparency = 0.25
+	hints.TextColor3 = Color3.fromRGB(225, 232, 240)
+	hints.Text = "Shift: Correr  |  C/Ctrl: Slide  |  Slide+Shift/Espaço: Cancel  |  Alt: Dolphin Dive"
+	hints.Parent = gui
+
 	-- Painel de arma / munição (inferior direita)
 	local ammoPanel = Instance.new("Frame")
 	ammoPanel.Size = UDim2.fromOffset(240, 64)
@@ -383,6 +410,29 @@ local function stepHUD()
 		staminaFill.BackgroundColor3 = if exhausted then Color3.fromRGB(235, 110, 60) else Color3.fromRGB(115, 195, 255)
 	end
 
+	if moveStateBadge ~= nil then
+		local moveState = MovementController.GetState()
+		if moveState == "Run" then
+			moveStateBadge.Text = "WALK"
+			moveStateBadge.TextColor3 = Color3.fromRGB(210, 220, 230)
+		elseif moveState == "Sprint" then
+			moveStateBadge.Text = "SPRINT"
+			moveStateBadge.TextColor3 = Color3.fromRGB(120, 225, 155)
+		elseif moveState == "Slide" or moveState == "SlideCancel" then
+			moveStateBadge.Text = "SLIDE"
+			moveStateBadge.TextColor3 = Color3.fromRGB(120, 200, 255)
+		elseif moveState == "DolphinDive" then
+			moveStateBadge.Text = "DIVE"
+			moveStateBadge.TextColor3 = Color3.fromRGB(255, 185, 90)
+		elseif moveState == "Vault" then
+			moveStateBadge.Text = "VAULT"
+			moveStateBadge.TextColor3 = Color3.fromRGB(235, 210, 115)
+		else
+			moveStateBadge.Text = "IDLE"
+			moveStateBadge.TextColor3 = Color3.fromRGB(175, 185, 198)
+		end
+	end
+
 	if crosshairFrame ~= nil then
 		crosshairFrame.Visible = not CameraRecoilController.IsADS()
 	end
@@ -478,6 +528,7 @@ function HUDController.Destroy()
 	hpText = nil
 	staminaBg = nil
 	staminaFill = nil
+	moveStateBadge = nil
 	weaponNameLabel = nil
 	ammoLabel = nil
 	stateLabel = nil
