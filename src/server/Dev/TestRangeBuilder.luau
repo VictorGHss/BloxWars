@@ -323,6 +323,7 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 	local wallThickness = 2
 	local foundationHeight = 1
 	local floors = 2
+	local upstairsDoorX = 9
 
 	local floor1BaseY = position.Y + foundationHeight
 	local floor2SlabY = floor1BaseY + floorHeight + slabThickness * 0.5
@@ -397,27 +398,25 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		end
 		local halfD = (depth - wallThickness) / 2
 		local halfW = (width - wallThickness) / 2
-		if floorIndex == 1 then
-			local doorWidth, doorHeight = 8, 8
-			local side = (width - doorWidth) / 2
-			panel(
-				"Front_Left",
-				Vector3.new(side, floorHeight, wallThickness),
-				Vector3.new(-(doorWidth + side) / 2, floorHeight / 2, halfD)
-			)
-			panel(
-				"Front_Right",
-				Vector3.new(side, floorHeight, wallThickness),
-				Vector3.new((doorWidth + side) / 2, floorHeight / 2, halfD)
-			)
-			panel(
-				"Front_Lintel",
-				Vector3.new(doorWidth, floorHeight - doorHeight, wallThickness),
-				Vector3.new(0, doorHeight + (floorHeight - doorHeight) / 2, halfD)
-			)
-		else
-			panel("Front", Vector3.new(width, floorHeight, wallThickness), Vector3.new(0, floorHeight / 2, halfD))
-		end
+		local doorWidth, doorHeight = 8, 8
+		local doorX = if floorIndex == 1 then 0 else upstairsDoorX
+		local leftEdge, rightEdge = doorX - doorWidth / 2, doorX + doorWidth / 2
+		local leftWidth, rightWidth = leftEdge + width / 2, width / 2 - rightEdge
+		panel(
+			"Front_Left",
+			Vector3.new(leftWidth, floorHeight, wallThickness),
+			Vector3.new(-width / 2 + leftWidth / 2, floorHeight / 2, halfD)
+		)
+		panel(
+			"Front_Right",
+			Vector3.new(rightWidth, floorHeight, wallThickness),
+			Vector3.new(width / 2 - rightWidth / 2, floorHeight / 2, halfD)
+		)
+		panel(
+			"Front_Lintel",
+			Vector3.new(doorWidth, floorHeight - doorHeight, wallThickness),
+			Vector3.new(doorX, doorHeight + (floorHeight - doorHeight) / 2, halfD)
+		)
 		panel("Back", Vector3.new(width, floorHeight, wallThickness), Vector3.new(0, floorHeight / 2, -halfD))
 		panel(
 			"Left",
@@ -463,6 +462,23 @@ local function buildDestructibleBuilding(position: Vector3, parent: Folder): (Mo
 		column:SetAttribute("IsStructuralColumn", true)
 	end
 
+	local stairs = ensureFolder(building, "Stairs")
+	local stepDepth = 1.6
+	local stepCount = math.ceil(floor2BaseY - position.Y)
+	local rise = (floor2BaseY - position.Y) / stepCount
+	for index = 1, stepCount do
+		local height = index * rise
+		local z = depth / 2 + (stepCount - index + 0.5) * stepDepth
+		local step = createPart(
+			"Step_" .. index,
+			Vector3.new(6, height, stepDepth),
+			CFrame.new(position.X + upstairsDoorX, position.Y + height / 2, position.Z + z),
+			Color3.fromRGB(115, 118, 122),
+			Enum.Material.Concrete,
+			stairs
+		)
+		step:SetAttribute("Destructible", false)
+	end
 	building:SetAttribute("TotalStructuralColumns", #columnOffsets)
 	building.Parent = parent
 

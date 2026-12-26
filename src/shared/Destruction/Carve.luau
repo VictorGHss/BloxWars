@@ -4,22 +4,11 @@ local GridCodec = require(script.Parent:WaitForChild("GridCodec"))
 local Types = require(script.Parent:WaitForChild("Types"))
 
 type ChunkKey = Types.ChunkKey
-type CellId = Types.CellId
 type MemberData = Types.MemberData
 type CarveShape = Types.CarveShape
 type CarveResult = Types.CarveResult
 
 local CHUNK_SIZE = GridCodec.CHUNK_SIZE
-
-local function pointToSegmentDistance(point: Vector3, segStart: Vector3, segEnd: Vector3): number
-	local seg = segEnd - segStart
-	local lenSq = seg:Dot(seg)
-	if lenSq <= 0.00001 then
-		return (point - segStart).Magnitude
-	end
-	local t = math.clamp((point - segStart):Dot(seg) / lenSq, 0, 1)
-	return (point - (segStart + seg * t)).Magnitude
-end
 
 local function clampGridRange(
 	member: MemberData,
@@ -71,7 +60,6 @@ function Carve.ApplyShape(member: MemberData, shape: CarveShape): CarveResult
 	local halfExt = member.Extents * 0.5
 	local cellHalfMag = member.CellPitch.Magnitude * 0.5
 	local dirtySet: { [ChunkKey]: boolean } = {}
-	local visitedFirst: { [CellId]: boolean } = {}
 
 	local function applyToCell(gx: number, gy: number, gz: number, damage: number)
 		if gx < 0 or gx >= member.GridX or gy < 0 or gy >= member.GridY or gz < 0 or gz >= member.GridZ then
@@ -108,38 +96,22 @@ function Carve.ApplyShape(member: MemberData, shape: CarveShape): CarveResult
 	end
 
 	if shape.Kind == "Capsule" then
-		if shape.FirstCell ~= nil then
-			local fc = shape.FirstCell
-			visitedFirst[GridCodec.PackCellId(member, fc.X, fc.Y, fc.Z)] = true
-			applyToCell(fc.X, fc.Y, fc.Z, shape.Damage)
+		local function cellAt(point: Vector3): Vector3
+			local x, y, z = clampGridRange(member, point + halfExt, point + halfExt)
+			return Vector3.new(x, y, z)
 		end
 
-		local pad = Vector3.new(shape.Radius, shape.Radius, shape.Radius)
-		local minLocal = Vector3.new(
-			math.min(shape.StartLocal.X, shape.EndLocal.X),
-			math.min(shape.StartLocal.Y, shape.EndLocal.Y),
-			math.min(shape.StartLocal.Z, shape.EndLocal.Z)
-		) + halfExt - pad
-		local maxLocal = Vector3.new(
-			math.max(shape.StartLocal.X, shape.EndLocal.X),
-			math.max(shape.StartLocal.Y, shape.EndLocal.Y),
-			math.max(shape.StartLocal.Z, shape.EndLocal.Z)
-		) + halfExt + pad
+		local first = shape.FirstCell or cellAt(shape.StartLocal)
+		applyToCell(first.X, first.Y, first.Z, shape.Damage)
 
-		local minGX, minGY, minGZ, maxGX, maxGY, maxGZ = clampGridRange(member, minLocal, maxLocal)
-		for gz = minGZ, maxGZ do
-			for gy = minGY, maxGY do
-				for gx = minGX, maxGX do
-					local cellId = GridCodec.PackCellId(member, gx, gy, gz)
-					if visitedFirst[cellId] then
-						continue
-					end
-					local cellCenter = GridCodec.GetCellLocalBounds(member, gx, gy, gz)
-					local dist = pointToSegmentDistance(cellCenter, shape.StartLocal, shape.EndLocal)
-					if dist <= shape.Radius + cellHalfMag * 0.45 then
-						applyToCell(gx, gy, gz, shape.Damage)
-					end
-				end
+		-- Only the next layer along the hit normal can receive secondary damage.
+		local stroke = shape.EndLocal - shape.StartLocal
+		local reach = math.clamp(shape.Radius, 0, 1.35)
+		if stroke.Magnitude > 0 and reach > 0 then
+			local second = cellAt(shape.StartLocal + stroke.Unit * math.min(stroke.Magnitude, reach))
+			local delta = second - first
+			if member.Role == "Wall" and math.abs(delta.X) + math.abs(delta.Y) + math.abs(delta.Z) == 1 then
+				applyToCell(second.X, second.Y, second.Z, shape.Damage * 0.5)
 			end
 		end
 	elseif shape.Kind == "Sphere" then
