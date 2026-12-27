@@ -9,17 +9,17 @@ return table.freeze({
 
 	-- Velocidades base
 	WalkSpeed = 22,
-	SprintSpeed = 34,
+	SprintSpeed = 40,
 	CrouchSpeed = 10,
 	ProneSpeed = 6,
 	ADSSpeed = 10,
 	JumpSpeed = 52,
 
-	-- Slide 360° (ponto de partida experimental: 1.35x sprint, 0.95s)
-	SlideDuration = 0.95,
-	SlideEntryMultiplier = 1.35,
-	SlideMaxEntrySpeed = 49,
-	SlideEndSpeed = 15,
+	-- Slide 360° (ALPHA-06)
+	SlideDuration = 1.35,
+	SlideEntryMultiplier = 1.45,
+	SlideMaxEntrySpeed = 65,
+	SlideEndSpeed = 18,
 	SlideMinSpeed = 14,
 	SlideCooldown = 0.25,
 

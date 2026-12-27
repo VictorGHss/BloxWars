@@ -99,7 +99,7 @@ makePart(
 	Enum.Material.Water
 )
 
--- Nível 0 — Costa e praias (~1560 x 900)
+-- Nível 0 — Costa e praias (~1560 x 900) — offsets Y evitam z-fighting entre placas
 makePart(
 	terrainFolder,
 	"Island_L0_Main",
@@ -111,7 +111,7 @@ makePart(
 makePart(
 	terrainFolder,
 	"Island_L0_WestLobe",
-	Vector3.new(-680, -2, 90),
+	Vector3.new(-680, -2.15, 90),
 	Vector3.new(260, 4, 520),
 	COL_ROCK_LOW,
 	Enum.Material.Slate
@@ -119,7 +119,7 @@ makePart(
 makePart(
 	terrainFolder,
 	"Island_L0_EastLobe",
-	Vector3.new(680, -2, -90),
+	Vector3.new(680, -2.15, -90),
 	Vector3.new(260, 4, 520),
 	COL_ROCK_LOW,
 	Enum.Material.Slate
