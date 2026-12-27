@@ -98,6 +98,7 @@ local weaponNameLabel: TextLabel? = nil
 local ammoLabel: TextLabel? = nil
 local stateLabel: TextLabel? = nil
 local crosshairFrame: Frame? = nil
+local crosshairProngs: { Frame } = {}
 local hitmarkerFrame: Frame? = nil
 local killfeedFrame: Frame? = nil
 local weaponButtons: { [string]: TextButton } = {}
@@ -217,6 +218,7 @@ local function buildUI(trove: TroveLike)
 		{ UDim2.fromOffset(6, 2), UDim2.new(0, 0, 0.5, -1) },
 		{ UDim2.fromOffset(6, 2), UDim2.new(1, -6, 0.5, -1) },
 	}
+	table.clear(crosshairProngs)
 	for _, def in ipairs(prongDefs) do
 		local prong = Instance.new("Frame")
 		prong.Size = def[1]
@@ -226,6 +228,7 @@ local function buildUI(trove: TroveLike)
 		prong.BorderSizePixel = 1
 		prong.BorderColor3 = Color3.fromRGB(15, 20, 25)
 		prong.Parent = crosshair
+		table.insert(crosshairProngs, prong)
 	end
 
 	-- Hitmarker
@@ -466,7 +469,12 @@ local function stepHUD()
 	end
 
 	if crosshairFrame ~= nil then
-		crosshairFrame.Visible = not CameraRecoilController.IsADS() and not isAnyMenuOpen()
+		local menuOpen = isAnyMenuOpen()
+		local inADS = CameraRecoilController.IsADS()
+		crosshairFrame.Visible = not menuOpen
+		for _, prong in ipairs(crosshairProngs) do
+			prong.Visible = not inADS
+		end
 	end
 
 	if hitmarkerFrame ~= nil and hitmarkerFrame.Visible and os.clock() >= hitmarkerUntil then

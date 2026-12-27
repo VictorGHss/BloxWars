@@ -1099,6 +1099,16 @@ function DestructionService.IsWorldAnchorSolid(memberId: string, cellId: number)
 	return GridCodec.IsMemberCellSolid(member, gx, gy, gz)
 end
 
+local function computeEffectiveRoleDamage(baseDamage: number, toolType: string, role: MemberRole): number
+	if toolType == "Sledgehammer" then
+		return SLEDGE_DAMAGE_BY_ROLE[role]
+	end
+	if toolType == "TankCannon" and role == "Pillar" then
+		return baseDamage * 1.65
+	end
+	return baseDamage
+end
+
 function DestructionService.ApplyAuthoritativeDamage(
 	targetPart: BasePart,
 	damage: number,
@@ -1120,11 +1130,7 @@ function DestructionService.ApplyAuthoritativeDamage(
 
 	local member = memberRec.Data
 	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
-	local baseDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
-	-- Balanceamento: preserva ImmuneToRam contra abalroamento, mas projétil de tanque rompe pilares de forma satisfatória.
-	local effectiveDamage = if toolType == "TankCannon" and member.Role == "Pillar"
-		then baseDamage * 1.65
-		else baseDamage
+	local effectiveDamage = computeEffectiveRoleDamage(damage, toolType, member.Role)
 	if toolType == "Sledgehammer" then
 		local normal = impactNormal
 		if not normal then
@@ -1198,14 +1204,16 @@ function DestructionService.ApplyExplosion(
 			continue
 		end
 		touchedMembers[memberRec.Data.MemberId] = true
+		local resolvedSource = sourceType or "Explosion"
+		local roleDamage = computeEffectiveRoleDamage(damage, resolvedSource, memberRec.Data.Role)
 		local localCenter = memberRec.Data.OriginCFrame:PointToObjectSpace(origin)
 		applyCarveToMember(memberRec, {
 			Kind = "Sphere",
 			CenterLocal = localCenter,
 			Radius = effectiveRadius,
-			Damage = damage,
+			Damage = roleDamage,
 			MinDamageFactor = 0.35,
-		}, origin, attacker, sourceType or "Explosion")
+		}, origin, attacker, resolvedSource)
 	end
 end
 
@@ -1424,10 +1432,16 @@ function DestructionService.Start()
 						applyCarveToMember(memberRec, {
 							Kind = "Sphere",
 							CenterLocal = localCenter,
-							Radius = 0.9,
-							Damage = 12,
+							Radius = 0.7,
+							Damage = 8,
 							MinDamageFactor = 0.5,
 						}, hitPos, attacker, "Bullet")
+						fireNearbyClients(hitPos, {
+							Action = "SurfaceHit",
+							Origin = hitPos,
+							Color = memberRec.Data.Color,
+							Material = memberRec.Data.Material,
+						})
 					end
 				)
 				trove:Add(function()

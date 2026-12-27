@@ -822,6 +822,40 @@ end
 local lastSourceAudio: { [string]: number } = {}
 local sourceAudioCount = 0
 
+local MAX_SURFACE_MARKS = 24
+local surfaceMarks: { Part } = {}
+local surfaceMarkCursor = 0
+
+local function spawnSurfaceHitMark(position: Vector3, color: Color3, material: Enum.Material)
+	local camera = Workspace.CurrentCamera
+	if camera ~= nil and (camera.CFrame.Position - position).Magnitude > MAX_SHAKE_DISTANCE then
+		return
+	end
+	local mark: Part
+	if #surfaceMarks < MAX_SURFACE_MARKS then
+		mark = Instance.new("Part")
+		mark.Name = "SurfaceHitMark"
+		mark.Anchored = true
+		mark.CanCollide = false
+		mark.CanQuery = false
+		mark.CanTouch = false
+		mark.CastShadow = false
+		mark.Size = Vector3.new(0.45, 0.45, 0.08)
+		mark.Material = Enum.Material.Concrete
+		mark.Color = Color3.fromRGB(40, 38, 36)
+		mark.Transparency = 0.25
+		mark.Parent = Workspace
+		table.insert(surfaceMarks, mark)
+	else
+		surfaceMarkCursor = (surfaceMarkCursor % MAX_SURFACE_MARKS) + 1
+		mark = surfaceMarks[surfaceMarkCursor]
+	end
+	mark.CFrame = CFrame.new(position)
+	mark.Material = material
+	local anchor = createAnchorPart(position, 0.6)
+	emitDustBurst(anchor, color, 5, 0.15, 0.45, 2, 7, 0.15, 0.35)
+end
+
 local function onDestructionEvent(rawPayload: unknown)
 	if typeof(rawPayload) ~= "table" then
 		return
@@ -861,6 +895,13 @@ local function onDestructionEvent(rawPayload: unknown)
 			if source == "Explosive" then 0.9 else 0.7,
 			if source == "Explosive" then 0.55 else 0.78
 		)
+	elseif action == "SurfaceHit" then
+		local origin = extractVector3(payload, "Origin")
+		if origin ~= nil then
+			local color = extractColor(payload, "Color", Color3.fromRGB(165, 160, 152))
+			local material = extractMaterial(payload, "Material", Enum.Material.Concrete)
+			spawnSurfaceHitMark(origin, color, material)
+		end
 	elseif action == "Collapse" or eventType == "StructureCollapsed" then
 		emitRemovedBoxes(payload)
 		handleStructureCollapsed(payload)
