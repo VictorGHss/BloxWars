@@ -1,0 +1,17 @@
+{
+  "name": "BloxWars-VOXEL-VALIDATION",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ServerScriptService": { "DestructionSpike": { "$path": "experiments/destruction-spike/server" } },
+    "ReplicatedStorage": {
+      "SpikeScene": { "$path": "experiments/destruction-spike/shared/Scene.luau" },
+      "VoxelValidation": { "$path": "experiments/destruction-spike/shared/VoxelValidation.luau" }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "DestructionSpike": { "$path": "experiments/destruction-spike/client/Bench.client.luau" }
+      }
+    }
+  }
+}

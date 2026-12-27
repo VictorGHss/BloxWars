@@ -1,0 +1,17 @@
+{
+  "name": "BloxWars-R1.1-C3B",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ReplicatedStorage": { "FpsSpike": { "$path": "experiments/movement-gunplay/shared" } },
+    "ServerScriptService": {
+      "Arena": {
+        "$path": "arena/server",
+        "Combat": { "$path": "experiments/movement-gunplay/server/Combat.luau" },
+        "VoxelMember": { "$path": "experiments/destruction-spike/server/VoxelMember.luau" },
+        "VoxelLegacy": { "$path": "experiments/destruction-spike/server/VoxelLegacy" }
+      }
+    },
+    "StarterPlayer": { "StarterPlayerScripts": { "FpsSpike": { "$path": "experiments/movement-gunplay/client" } } }
+  }
+}

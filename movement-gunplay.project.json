@@ -1,0 +1,10 @@
+{
+  "name": "BloxWars-MOVEMENT-GUNPLAY-SPIKE",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ReplicatedStorage": { "FpsSpike": { "$path": "experiments/movement-gunplay/shared" } },
+    "ServerScriptService": { "FpsSpike": { "$path": "experiments/movement-gunplay/server" } },
+    "StarterPlayer": { "StarterPlayerScripts": { "FpsSpike": { "$path": "experiments/movement-gunplay/client" } } }
+  }
+}

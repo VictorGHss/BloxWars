@@ -1,0 +1,14 @@
+{
+  "name": "BloxWars-DESTRUCTION-SPIKE-01",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ServerScriptService": { "DestructionSpike": { "$path": "experiments/destruction-spike/server" } },
+    "ReplicatedStorage": { "SpikeScene": { "$path": "experiments/destruction-spike/shared/Scene.luau" } },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "DestructionSpike": { "$path": "experiments/destruction-spike/client/Bench.client.luau" }
+      }
+    }
+  }
+}
