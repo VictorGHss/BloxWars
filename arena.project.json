@@ -1,9 +1,14 @@
 {
-  "name": "BloxWars-R1.1-D1C",
+  "name": "BloxWars-R1.1-D1D",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
-    "ReplicatedStorage": { "FpsSpike": { "$path": "experiments/movement-gunplay/shared" } },
+    "ReplicatedStorage": {
+      "FpsSpike": {
+        "$path": "experiments/movement-gunplay/shared",
+        "AK12_Viewmodel": { "$path": "experiments/movement-gunplay/assets/AK12_Viewmodel.rbxm" }
+      }
+    },
     "ServerScriptService": {
       "Arena": {
         "$path": "arena/server",
