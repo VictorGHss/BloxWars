@@ -123,10 +123,15 @@ local function publish()
 	revision += 1
 	arena:SetAttribute("Colliders", alive)
 	arena:SetAttribute("GlassIntact", structure:FindFirstChild("Glass") ~= nil)
-	arena:SetAttribute(
-		"UpperStanding",
-		SupportGraph.AnalyzeMember(graphMembers.Platform).TotalSolidCells > 0
-	)
+	local platformAlive = false
+	for _, bayName in { "Platform_W", "Platform_CW", "Platform_CE", "Platform_E", "Platform" } do
+		local bay = graphMembers[bayName]
+		if bay and SupportGraph.AnalyzeMember(bay).TotalSolidCells > 0 then
+			platformAlive = true
+			break
+		end
+	end
+	arena:SetAttribute("UpperStanding", platformAlive)
 	arena:SetAttribute("DetachedCells", detachedCells)
 	arena:SetAttribute("Revision", revision)
 end
@@ -173,9 +178,59 @@ local function reset()
 			definition[4],
 		}, "Concrete")
 	end
+	-- 4 pilares modulares + 4 lajes independentes para sustentação parcial real
 	add({ "PillarWest", Vector3.new(-20, 5.5, 4), Vector3.new(4, 11, 4), "Pillar" }, "Concrete")
+	add({ "PillarCenterWest", Vector3.new(-8, 5.5, 11), Vector3.new(3, 11, 3), "Pillar" }, "Brick")
+	add({ "PillarCenterEast", Vector3.new(8, 5.5, 11), Vector3.new(3, 11, 3), "Pillar" }, "Brick")
 	add({ "PillarEast", Vector3.new(18, 5.5, 4), Vector3.new(4, 11, 4), "Pillar" }, "Concrete")
-	add({ "Platform", Vector3.new(0, SLAB_Y, 7), Vector3.new(48, 1, 16), "Slab" }, "Concrete")
+
+	add({ "Platform_W", Vector3.new(-18, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
+	add({ "Platform_CW", Vector3.new(-6, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
+	add({ "Platform_CE", Vector3.new(6, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
+	add({ "Platform_E", Vector3.new(18, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
+
+	-- Cobertura industrial costeira (telhado acessível + parapeitos)
+	local roofY = SLAB_Y + 11.5
+	add(
+		{ "Roof_W", Vector3.new(-12, roofY, 7), Vector3.new(22, 1, 14), "Slab" },
+		"ReinforcedConcrete"
+	)
+	add({ "Roof_E", Vector3.new(12, roofY, 7), Vector3.new(22, 1, 14), "Slab" }, "Metal")
+	add(
+		{ "RoofParapetFront", Vector3.new(0, roofY + 2, 0), Vector3.new(44, 3, 1), "Wall" },
+		"Brick"
+	)
+	add(
+		{ "RoofParapetBack", Vector3.new(0, roofY + 2, 14), Vector3.new(44, 3, 1), "Wall" },
+		"Brick"
+	)
+
+	-- Marcadores visuais de pontos de gancho (âncoras costeiras industriais)
+	local trimAmber = part(
+		structure,
+		"GrappleTrim_SW",
+		Vector3.new(-21, SLAB_Y + 1, 0),
+		Vector3.new(2, 1.2, 1.2),
+		amber
+	)
+	trimAmber.Material = Enum.Material.Metal
+	local trimEast = part(
+		structure,
+		"GrappleTrim_NE",
+		Vector3.new(21, SLAB_Y + 1, 14),
+		Vector3.new(2, 1.2, 1.2),
+		amber
+	)
+	trimEast.Material = Enum.Material.Metal
+	local trimRoof = part(
+		structure,
+		"GrappleTrim_Roof",
+		Vector3.new(0, roofY + 3.2, 0),
+		Vector3.new(3, 1.0, 1.0),
+		amber
+	)
+	trimRoof.Material = Enum.Material.Metal
+
 	pane("Glass", 3.65)
 	pane("UpperGlass", 15.65)
 
