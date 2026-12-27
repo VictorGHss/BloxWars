@@ -873,9 +873,6 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 				end
 			end
 			table.clear(rec.ChunkParts)
-			if not building.IsStandalone and rec.Container.Parent ~= nil then
-				rec.Container:Destroy()
-			end
 			onAnchorInvalidatedSignal:Fire(memberId, -1)
 		else
 			-- Colapso parcial: remove apenas as células desconectadas desta ilha e mantém o membro vivo
@@ -1025,6 +1022,50 @@ local function applyCarveToMember(
 
 	broadcastCarveVFX(member, removedSnapshots, worldOrigin)
 	return true
+end
+
+-- Restore the authored buildings in the current server. Player fortifications
+-- belong to FortificationService and retain their existing lifecycle.
+function DestructionService.ResetMapStructures(): number
+	if not isStarted or isShuttingDown then
+		return 0
+	end
+	StructuralDebris.Clear()
+	local count = 0
+	for _, building in pairs(buildingsById) do
+		if building.IsStandalone then
+			continue
+		end
+		table.clear(building.BrokenMembers)
+		table.clear(building.OverloadTimers)
+		table.clear(building.AnalysisCache)
+		table.clear(building.ContactCache)
+		for _, rec in pairs(building.MemberRecords) do
+			local member = rec.Data
+			if member.IsFoundation then
+				continue
+			end
+			rec.Broken = true
+			onAnchorInvalidatedSignal:Fire(member.MemberId, -1)
+			for _, chunkMap in pairs(rec.ChunkParts) do
+				for _, part in pairs(chunkMap) do
+					retirePart(part, true)
+				end
+			end
+			table.clear(rec.ChunkParts)
+			member.Chunks = GridCodec.CreateMemberChunks(member.GridX, member.GridY, member.GridZ)
+			rec.Broken = false
+			rec.LastDamageTool = nil
+			for chunkKey in pairs(member.Chunks) do
+				publishChunkBoxes(rec, chunkKey)
+			end
+			count += 1
+		end
+		building.LastAttacker = nil
+		building.PortsDirty = true
+		building.NeedsSupportEval = false
+	end
+	return count
 end
 
 function DestructionService.SetDebugLogging(enabled: boolean)
@@ -1358,6 +1399,14 @@ function DestructionService.Start()
 		local player = playerObj :: Player
 		sledgeCooldowns[player.UserId] = nil
 	end)
+
+	if RunService:IsStudio() then
+		local reset = Instance.new("BindableFunction")
+		reset.Name = "ResetMapStructures"
+		reset.OnInvoke = DestructionService.ResetMapStructures
+		reset.Parent = game:GetService("ServerStorage")
+		trove:Add(reset)
+	end
 
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
 		stepSupport(dtObj :: number)

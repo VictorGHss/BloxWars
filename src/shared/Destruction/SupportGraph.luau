@@ -1166,7 +1166,7 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 		return false, "2 pilares restantes deveriam sobrecarregar e falhar em cascata."
 	end
 
-	-- 6. R3: Geometria real do TestBuilding_01 (36x24, 6 pilares 4x12x4 por andar, cap=80.64, peso=15.36)
+	-- 6. Fixture de dois andares baseada no TestBuilding_01: isola a falha por capacidade dos pilares.
 	local tbCap = 192 * 0.42
 	local tbColW = 192 * 0.08
 	local tbMembers: { [MemberId]: MemberData } = {
@@ -1187,7 +1187,7 @@ function SupportGraph.RunSelfTest(): (boolean, string)
 			Vector3.new(36, 1, 24),
 			Vector3.new(4, 1, 4),
 			false,
-			160,
+			300, -- A laje transfere 235.28 unidades no caso intacto; este teste mede os pilares.
 			69.12
 		),
 		TBRoof = makeMember(
