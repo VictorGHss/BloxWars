@@ -234,6 +234,29 @@ local function reset()
 	pane("Glass", 3.65)
 	pane("UpperGlass", 15.65)
 
+	-- Camada arquitetônica cosmética real (PrefabBuilding_C sem colisores invisíveis)
+	local archAssets = game:GetService("ServerStorage"):FindFirstChild("ArchAssets")
+	local prefabC = archAssets and archAssets:FindFirstChild("PrefabBuilding_C")
+	if prefabC and prefabC:IsA("Model") then
+		local cosmeticRef = prefabC:Clone()
+		cosmeticRef.Name = "CoastalRef_PrefabBuilding_C"
+		for _, desc in cosmeticRef:GetDescendants() do
+			if desc:IsA("BasePart") then
+				desc.Anchored = true
+				desc.CanCollide = false
+				desc.CanQuery = false
+				desc.CanTouch = false
+			end
+		end
+		local _, refSize = cosmeticRef:GetBoundingBox()
+		local targetHeight = 26
+		if refSize.Y > 0.1 then
+			cosmeticRef:ScaleTo(cosmeticRef:GetScale() * (targetHeight / refSize.Y))
+		end
+		cosmeticRef:PivotTo(CFrame.new(-36, targetHeight * 0.5, -34))
+		cosmeticRef.Parent = structure
+	end
+
 	-- Bancada experimental de materiais (lado oeste da arena)
 	for _, b in BENCH_DEFS do
 		add({ b.Name, Vector3.new(-38, 4, b.Z), Vector3.new(2, 8, 6), "Wall" }, b.Kind)

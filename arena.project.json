@@ -1,8 +1,15 @@
 {
-  "name": "BloxWars-R1.2-A",
+  "name": "BloxWars-R1.2-A2",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ServerStorage": {
+      "ArchAssets": {
+        "$className": "Folder",
+        "ModularBuildingKit": { "$path": "arena/assets/ModularBuildingKit.rbxm" },
+        "PrefabBuilding_C": { "$path": "arena/assets/PrefabBuilding_C.rbxm" }
+      }
+    },
     "ReplicatedStorage": {
       "FpsSpike": {
         "$path": "experiments/movement-gunplay/shared",
