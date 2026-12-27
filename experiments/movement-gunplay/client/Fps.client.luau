@@ -17,6 +17,8 @@ local inputFrame = require(shared.InputFrame)
 local rifle = require(shared.Rifle)
 local materials = require(shared.Materials)
 local worldTools = require(shared.WorldTools)
+local FirstPersonRig = require(script.Parent.FirstPersonRig)
+local bodyRig = FirstPersonRig.Create()
 local gui = Instance.new("ScreenGui")
 gui.Name = "FpsSpike"
 gui.ResetOnSpawn = false
@@ -224,6 +226,25 @@ local function prepareImported(template)
 	local muzzle = findAttachment(model, "Muzzle") or makeAttachment(barrel, "Muzzle", Vector3.zero)
 	muzzle.Position =
 		muzzle.Parent.CFrame:PointToObjectSpace(barrel.Position + forward * (barrel.Size.Z * 0.5))
+
+	-- Open sight aligned to the rifle bore in the normalized presentation pivot.
+	local pivot = model:GetPivot()
+	local authored = pivot:PointToObjectSpace(sight.WorldPosition)
+	local center = Vector3.new(
+		pivot:PointToObjectSpace(muzzle.WorldPosition).X,
+		authored.Y + 0.052,
+		authored.Z
+	)
+	sight.Position = sight.Parent.CFrame:PointToObjectSpace(pivot:PointToWorldSpace(center))
+	local color = Color3.fromRGB(38, 45, 46)
+	for _, side in { -1, 1 } do
+		local post =
+			makePiece(model, "OpenSightPost", Vector3.new(0.024, 0.067, 0.04), Vector3.zero, color)
+		post.CFrame = pivot * CFrame.new(center + Vector3.new(side * 0.079, -0.027, 0))
+	end
+	local bridge =
+		makePiece(model, "OpenSightBase", Vector3.new(0.18, 0.029, 0.055), Vector3.zero, color)
+	bridge.CFrame = pivot * CFrame.new(center + Vector3.new(0, -0.07, 0))
 	return model, sight, muzzle
 end
 
@@ -358,6 +379,8 @@ end
 
 -- Calcula o offset local exato do AimPoint em relação ao pivô do viewmodel (para alinhamento matemático do ADS)
 local aimPointLocal = viewmodel:GetPivot():PointToObjectSpace(aimPointAtt.WorldPosition)
+local rifleGrip = findAttachment(viewmodel, "Grip")
+local rifleSupport = viewmodel:FindFirstChild("Handguard", true)
 
 -- Viewmodel procedural da Marreta
 local sledgeModel = Instance.new("Model")
@@ -466,6 +489,7 @@ local cameraOffset = Vector2.zero
 local vmKick = 0
 local vmKickVel = 0
 local aimAlpha = 0
+local reloadStartedAt: number? = nil
 local shotAt = -math.huge
 local hitAt = -math.huge
 local nextShot = 0
@@ -490,6 +514,8 @@ local function attach(character)
 	slideEnd, slideCooldownUntil, speed, aimAlpha = 0, 0, 0, 0
 	cameraOffset = Vector2.zero
 	vmKick, vmKickVel = 0, 0
+	reloadStartedAt = nil
+	FirstPersonRig.Reset(bodyRig)
 	diveActive, diveStartedAt, diveCooldownUntil, diveRecoveryUntil = false, 0, 0, 0
 	movement = Vector3.zero
 	grappleAnchor = nil
@@ -1081,7 +1107,7 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 				math.min(cameraOffset.X + pitchKick, rifle.RecoilAccumulationCap),
 				math.clamp(cameraOffset.Y + yawKick, -0.045, 0.045)
 			)
-			vmKickVel += rifle.ViewmodelSpringStiffness * 0.18
+			vmKickVel += rifle.ViewmodelSpringStiffness * 0.07
 		end
 	end
 	-- Spring independente para o viewmodel
@@ -1099,12 +1125,26 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		+ (rifle.AimFOV - rifle.HipFOV) * aimAlpha
 		+ (currentState == "Sprint" and rifle.SprintFOVBoost or 0)
 
-	local swayFreq = if currentState == "Sprint" then 16 else 11
-	local swayAmp = (if currentState == "Sprint" then 0.042 else 0.024)
-		* movement.Magnitude
-		* (1 - aimAlpha * 0.78)
-	local bob = math.sin(now * swayFreq) * swayAmp
-	local bobX = math.cos(now * swayFreq * 0.5) * swayAmp * 0.65
+	local poseState = if diveActive
+		then "Dive"
+		elseif prone then "Prone"
+		elseif currentState == "Slide" then "Slide"
+		elseif currentState == "Sprint" then "Sprint"
+		elseif movement.Magnitude > 0.1 then "Walk"
+		else "Idle"
+	local stancePose = FirstPersonRig.Pose(bodyRig, dt, poseState, movement.Magnitude, aimAlpha)
+	if reloading then
+		reloadStartedAt = reloadStartedAt or now
+	else
+		reloadStartedAt = nil
+	end
+	local reloadPhase = if reloadStartedAt
+		then math.clamp((now - reloadStartedAt) / rifle.Reload, 0, 1)
+		else 0
+	local reloadReach = math.sin(reloadPhase * math.pi) ^ 2
+	local equippedTransform
+	local rightGrip
+	local leftGrip
 	if equippedTool == "Sledge" then
 		viewmodel.Parent = nil
 		if sledgeModel.Parent ~= camera then
@@ -1127,43 +1167,54 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		end
 		sledgeModel:PivotTo(
 			camera.CFrame
-				* CFrame.new(0.68 + bobX, -0.78 + bob, -0.95 + swingForward)
+				* CFrame.new(0.68, -0.78, -0.95 + swingForward)
+				* stancePose
 				* CFrame.Angles(swingPitch, 0.2, -0.18)
 		)
+		equippedTransform = sledgeModel:GetPivot()
+		rightGrip = equippedTransform:PointToWorldSpace(Vector3.new(0, -0.29, 0))
+		leftGrip = equippedTransform:PointToWorldSpace(Vector3.new(0, 0.27, 0))
 	else
 		sledgeModel.Parent = nil
 		if viewmodel.Parent ~= camera then
 			viewmodel.Parent = camera
 		end
-		-- Alinhamento matemático do ADS: posiciona AimPoint exatamente no centro da câmera
-		local hipOffset = if imported
-			then Vector3.new(0.55, -0.50, -0.92)
-			else Vector3.new(0.52, -0.50, -0.45)
-		local sightDepth = if imported then -0.78 - aimPointLocal.Z else -0.46
-		local adsOffset = Vector3.new(-aimPointLocal.X, -aimPointLocal.Y, sightDepth)
-		local offset = hipOffset:Lerp(adsOffset, aimAlpha)
-		local reloadDrop = if reloading then 0.36 else 0
-		local reloadTilt = if reloading then -0.42 else 0
-		local sprintTilt = if currentState == "Sprint" and aimAlpha < 0.2 then -0.18 else 0
-		viewmodel:PivotTo(
-			camera.CFrame
-				* CFrame.new(
-					offset
-						+ Vector3.new(
-							bobX,
-							bob - reloadDrop + vmKick * 0.03,
-							vmKick * rifle.ViewmodelKickBack
-						)
-				)
-				* CFrame.Angles(
-					vmKick * rifle.ViewmodelKickPitch + reloadTilt,
-					sprintTilt,
-					sprintTilt * 0.5
-				)
-		)
+		local hip = CFrame.new(0.48, -0.46, if imported then -0.94 else -0.6)
+			* stancePose
+			* CFrame.new(0, -0.14 * reloadReach, vmKick * rifle.ViewmodelKickBack)
+			* CFrame.Angles(
+				vmKick * rifle.ViewmodelKickPitch - 0.20 * reloadReach,
+				0,
+				0.1 * reloadReach
+			)
+		-- Pivot the ADS pose around the optic. Cosmetic recoil moves in depth only
+		-- at full ADS, so the optic and center ray agree while the camera recoils.
+		local ads = CFrame.new(0, 0, -0.85 + vmKick * rifle.ViewmodelKickBack * 0.4)
+			* CFrame.new(-aimPointLocal)
+		local adsWeight = aimAlpha * (1 - reloadReach)
+		viewmodel:PivotTo(camera.CFrame * hip:Lerp(ads, adsWeight))
 		flash.CFrame = muzzleAtt.WorldCFrame
+		equippedTransform = viewmodel:GetPivot()
+		rightGrip = if rifleGrip
+			then rifleGrip.WorldPosition
+			else equippedTransform:PointToWorldSpace(Vector3.new(0.03, -0.26, 0.23))
+		leftGrip = if rifleSupport and rifleSupport:IsA("BasePart")
+			then rifleSupport.Position - equippedTransform.UpVector * 0.09
+			else equippedTransform:PointToWorldSpace(Vector3.new(-0.08, -0.12, -0.57))
 	end
-
+	FirstPersonRig.Render(
+		bodyRig,
+		camera,
+		root,
+		humanoid,
+		poseState,
+		movement.Magnitude,
+		equippedTransform,
+		rightGrip,
+		leftGrip,
+		reloadReach,
+		dt
+	)
 	-- Atualiza cabos visuais de todos os jogadores com gancho ativo
 	for owner, entry in grappleCables do
 		local char = owner.Character

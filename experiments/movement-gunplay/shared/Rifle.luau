@@ -17,19 +17,19 @@ local Rifle = {
 
 	-- Câmera e ADS
 	HipFOV = 80,
-	AimFOV = 58,
+	AimFOV = 63,
 	SprintFOVBoost = 3,
 
 	-- Recoil de câmera (altera efetivamente a direção da mira)
-	RecoilPitchPerShot = 0.044,
-	RecoilYawRange = 0.015,
-	RecoilAccumulationCap = 0.34,
+	RecoilPitchPerShot = 0.027,
+	RecoilYawRange = 0.005,
+	RecoilAccumulationCap = 0.12,
 	RecoilADSMultiplier = 0.78, -- mais controlável em ADS
-	RecoilRecoveryRate = 5.2,
+	RecoilRecoveryRate = 8.0,
 
 	-- Recoil visual independente no viewmodel
-	ViewmodelKickBack = 0.22,
-	ViewmodelKickPitch = 0.16,
+	ViewmodelKickBack = 0.085,
+	ViewmodelKickPitch = 0.06,
 	ViewmodelSpringStiffness = 190,
 	ViewmodelSpringDamping = 20,
 

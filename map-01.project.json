@@ -1,11 +1,12 @@
 {
-  "name": "BloxWars-MAP-01",
+  "name": "BloxWars-FPS-02-Ilha-de-Pedra-Negra",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
     "ReplicatedStorage": {
       "FpsSpike": {
         "$path": "experiments/movement-gunplay/shared",
+        "ArenaBuild": { "$className": "StringValue", "$properties": { "Value": "FPS-02 Ilha" } },
         "AK12_Viewmodel": { "$path": "experiments/movement-gunplay/assets/AK12_Viewmodel.rbxm" }
       }
     },

@@ -1,5 +1,5 @@
 {
-  "name": "BloxWars-R1.2-A4",
+  "name": "BloxWars-FPS-02-Arena",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
@@ -13,7 +13,7 @@
     "ReplicatedStorage": {
       "FpsSpike": {
         "$path": "experiments/movement-gunplay/shared",
-        "ArenaBuild": { "$className": "StringValue", "$properties": { "Value": "R1.2-A4" } },
+        "ArenaBuild": { "$className": "StringValue", "$properties": { "Value": "FPS-02 Arena" } },
         "AK12_Viewmodel": { "$path": "experiments/movement-gunplay/assets/AK12_Viewmodel.rbxm" }
       }
     },
