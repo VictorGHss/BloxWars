@@ -11,7 +11,7 @@ end
 
 local Combat = require(script.Parent.Combat)
 local VoxelMember = require(script.Parent.VoxelMember)
-local SupportGraph = require(script.Parent.VoxelLegacy.SupportGraph)
+local StructuralCapacity = require(script.Parent.StructuralCapacity)
 local Materials = require(ReplicatedStorage:WaitForChild("FpsSpike"):WaitForChild("Materials"))
 
 local mapFolder = Instance.new("Folder")
@@ -496,9 +496,18 @@ local function worldHit(
 		(baseDamage or 5) * mult
 	)
 	if result.RemovedCells > 0 and member.data.Role == "Pillar" then
-		local analysis = SupportGraph.AnalyzeMember(member.data)
-		if analysis.TotalSolidCells == 0 then
+		local isCapable, minCross, solidRatio =
+			StructuralCapacity.EvaluateSupport(member.data, matKind)
+		if not isCapable then
 			destructibleFolder:SetAttribute("PillarLost_" .. folder.Name, true)
+			destructibleFolder:SetAttribute(
+				"PillarCross_" .. folder.Name,
+				math.round(minCross * 100) / 100
+			)
+			destructibleFolder:SetAttribute(
+				"PillarSolid_" .. folder.Name,
+				math.round(solidRatio * 100) / 100
+			)
 		end
 	end
 	return result.DamagedCells > 0, matKind

@@ -15,6 +15,7 @@
         "$path": "maps/pedra-negra/server",
         "Combat": { "$path": "experiments/movement-gunplay/server/Combat.luau" },
         "VoxelMember": { "$path": "experiments/destruction-spike/server/VoxelMember.luau" },
+        "StructuralCapacity": { "$path": "experiments/destruction-spike/server/StructuralCapacity.luau" },
         "VoxelLegacy": { "$path": "experiments/destruction-spike/server/VoxelLegacy" }
       }
     },
