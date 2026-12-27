@@ -497,6 +497,8 @@ local nextShot = 0
 local nextSledge = 0
 local sledgeSwingAt = -math.huge
 local equippedTool = "Rifle"
+local lastSentTool = "Rifle"
+local lastSentState = "Normal"
 local grappleAnchor: Vector3? = nil
 local currentState = "Normal"
 
@@ -1258,6 +1260,47 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		then "Marreta"
 		elseif reloading then "Recarregando"
 		else "Rifle"
+	if equippedTool ~= lastSentTool then
+		lastSentTool = equippedTool
+		remote:FireServer("tool", equippedTool)
+	end
+	if currentState ~= lastSentState then
+		lastSentState = currentState
+		remote:FireServer("state", currentState)
+	end
+
+	-- Poses procedurais 3P para outros jogadores (não altera o controlador local)
+	for _, other in Players:GetPlayers() do
+		if other ~= player and other.Character then
+			local lt = other.Character:FindFirstChild("LowerTorso")
+			local rootMotor = lt and lt:FindFirstChild("Root")
+			if rootMotor and rootMotor:IsA("Motor6D") then
+				local st = (other:GetAttribute("MovementState") :: string?) or "Normal"
+				local targetC1 = if st == "Slide"
+					then CFrame.new(0, 1.15, 0) * CFrame.Angles(math.rad(-42), 0, 0)
+					elseif st == "Dive" then CFrame.new(0, 0.85, 0) * CFrame.Angles(
+						math.rad(-72),
+						0,
+						0
+					)
+					elseif st == "Deitado" then CFrame.new(0, 1.45, 0) * CFrame.Angles(
+						math.rad(-82),
+						0,
+						0
+					)
+					elseif st == "Agachado" then CFrame.new(0, 0.65, 0) * CFrame.Angles(
+						math.rad(12),
+						0,
+						0
+					)
+					elseif st == "Sprint" then CFrame.Angles(math.rad(-14), 0, 0)
+					elseif st == "Gancho" then CFrame.Angles(math.rad(16), 0, 0)
+					else CFrame.identity
+				rootMotor.C1 = rootMotor.C1:Lerp(targetC1, math.clamp(dt * 12, 0, 1))
+			end
+		end
+	end
+
 	local grenades = (player:GetAttribute("Grenades") :: number?) or 0
 	status.Text = string.format(
 		"%s    %02d / %03d    G:%d    %s",

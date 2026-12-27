@@ -63,12 +63,67 @@ function Combat.Start(map)
 		end
 	end
 
+	local function attachThirdPersonWeapons(character: Model, toolName: string)
+		local oldRifle = character:FindFirstChild("ThirdPersonRifle")
+		if oldRifle then
+			oldRifle:Destroy()
+		end
+		local oldSledge = character:FindFirstChild("ThirdPersonSledge")
+		if oldSledge then
+			oldSledge:Destroy()
+		end
+		local anchor = character:FindFirstChild("RightHand")
+			or character:FindFirstChild("Right Arm")
+			or character:FindFirstChild("HumanoidRootPart")
+		if not anchor or not anchor:IsA("BasePart") then
+			return
+		end
+		if toolName == "Sledge" then
+			local sledge = Instance.new("Part")
+			sledge.Name = "ThirdPersonSledge"
+			sledge.Size = Vector3.new(0.22, 2.2, 0.45)
+			sledge.Color = Color3.fromRGB(112, 82, 54)
+			sledge.Material = Enum.Material.Wood
+			sledge.CanCollide = false
+			sledge.CanTouch = false
+			sledge.CanQuery = false
+			sledge.Massless = true
+			sledge.CFrame = anchor.CFrame
+				* CFrame.new(0, -0.35, -0.95)
+				* CFrame.Angles(math.rad(-75), 0, 0)
+			sledge.Parent = character
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0 = anchor
+			weld.Part1 = sledge
+			weld.Parent = sledge
+		else
+			local gun = Instance.new("Part")
+			gun.Name = "ThirdPersonRifle"
+			gun.Size = Vector3.new(0.24, 0.34, 2.4)
+			gun.Color = Color3.fromRGB(36, 42, 48)
+			gun.Material = Enum.Material.Metal
+			gun.CanCollide = false
+			gun.CanTouch = false
+			gun.CanQuery = false
+			gun.Massless = true
+			gun.CFrame = anchor.CFrame * CFrame.new(0.05, 0.1, -1.0)
+			gun.Parent = character
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0 = anchor
+			weld.Part1 = gun
+			weld.Parent = gun
+		end
+	end
+
 	local function register(player)
 		if map.SpawnFor then
 			player.RespawnLocation = map.SpawnFor(player)
 		end
 		local function reset(character)
 			clearGrapple(player, "Respawn")
+			player:SetAttribute("EquippedTool", "Rifle")
+			player:SetAttribute("MovementState", "Normal")
+			attachThirdPersonWeapons(character, "Rifle")
 			local state = {
 				character = character,
 				ammo = rifle.Magazine,
@@ -191,6 +246,17 @@ function Combat.Start(map)
 
 		if action == "grappleCancel" then
 			clearGrapple(player, "Cancelled")
+			return
+		end
+
+		if action == "tool" and (direction == "Rifle" or direction == "Sledge") then
+			player:SetAttribute("EquippedTool", direction)
+			attachThirdPersonWeapons(character, direction)
+			return
+		end
+
+		if action == "state" and typeof(direction) == "string" then
+			player:SetAttribute("MovementState", string.sub(direction, 1, 16))
 			return
 		end
 
