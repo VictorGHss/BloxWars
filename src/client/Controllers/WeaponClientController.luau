@@ -405,19 +405,21 @@ local function stepViewmodel(dt: number)
 		return
 	end
 
-	visualRecoilZ += (0 - visualRecoilZ) * math.clamp(dt * 16, 0, 1)
-	visualRecoilPitch += (0 - visualRecoilPitch) * math.clamp(dt * 14, 0, 1)
+	visualRecoilZ += (0 - visualRecoilZ) * math.clamp(dt * 18, 0, 1)
+	visualRecoilPitch += (0 - visualRecoilPitch) * math.clamp(dt * 16, 0, 1)
 
 	local adsAlpha = CameraRecoilController.GetADSAlpha()
-	local hipOffset = CFrame.new(0.85, -0.78, -0.35)
-	local adsOffset = CFrame.new(0, -0.26, -0.15)
+	local hipOffset = CFrame.new(0.72, -0.64, -0.42)
+	local adsOffset = CFrame.new(0, -0.22, -0.18)
 	local swapDrop = if isSwapping then -0.55 else 0
-	local reloadDrop = if state.IsReloading then -0.7 else 0
+	local reloadDrop = if state.IsReloading then -0.48 else 0
+	local reloadRoll = if state.IsReloading then math.rad(-28) else 0
+	local reloadPitch = if state.IsReloading then math.rad(16) else 0
 
 	local baseCFrame = camera.CFrame
 		* hipOffset:Lerp(adsOffset, adsAlpha)
 		* CFrame.new(0, swapDrop + reloadDrop, visualRecoilZ)
-		* CFrame.Angles(visualRecoilPitch, 0, 0)
+		* CFrame.Angles(visualRecoilPitch + reloadPitch, 0, reloadRoll)
 
 	for _, child in ipairs(model:GetChildren()) do
 		if child:IsA("BasePart") then

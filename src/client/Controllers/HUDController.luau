@@ -195,10 +195,10 @@ local function buildUI(trove: TroveLike)
 	gui.Parent = playerGui
 	trove:Add(gui)
 
-	-- Crosshair central
+	-- Crosshair central (retículo legível com ponto + 4 traços e contorno suave)
 	local crosshair = Instance.new("Frame")
-	crosshair.Size = UDim2.fromOffset(18, 18)
-	crosshair.Position = UDim2.new(0.5, -9, 0.5, -9)
+	crosshair.Size = UDim2.fromOffset(26, 26)
+	crosshair.Position = UDim2.new(0.5, -13, 0.5, -13)
 	crosshair.BackgroundTransparency = 1
 	crosshair.Parent = gui
 	crosshairFrame = crosshair
@@ -206,9 +206,27 @@ local function buildUI(trove: TroveLike)
 	local dot = Instance.new("Frame")
 	dot.Size = UDim2.fromOffset(4, 4)
 	dot.Position = UDim2.new(0.5, -2, 0.5, -2)
-	dot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-	dot.BorderSizePixel = 0
+	dot.BackgroundColor3 = Color3.fromRGB(240, 255, 240)
+	dot.BorderSizePixel = 1
+	dot.BorderColor3 = Color3.fromRGB(15, 20, 25)
 	dot.Parent = crosshair
+
+	local prongDefs = {
+		{ UDim2.fromOffset(2, 6), UDim2.new(0.5, -1, 0, 0) },
+		{ UDim2.fromOffset(2, 6), UDim2.new(0.5, -1, 1, -6) },
+		{ UDim2.fromOffset(6, 2), UDim2.new(0, 0, 0.5, -1) },
+		{ UDim2.fromOffset(6, 2), UDim2.new(1, -6, 0.5, -1) },
+	}
+	for _, def in ipairs(prongDefs) do
+		local prong = Instance.new("Frame")
+		prong.Size = def[1]
+		prong.Position = def[2]
+		prong.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		prong.BackgroundTransparency = 0.15
+		prong.BorderSizePixel = 1
+		prong.BorderColor3 = Color3.fromRGB(15, 20, 25)
+		prong.Parent = crosshair
+	end
 
 	-- Hitmarker
 	local hm = Instance.new("Frame")
