@@ -191,6 +191,24 @@ RunService.Heartbeat:Connect(function(dt: number)
 				end
 			end
 		end
+		local mapFolder = workspace:FindFirstChild("IlhaDePedraNegra")
+		local botsFolder = mapFolder and mapFolder:FindFirstChild("Bots")
+		if botsFolder then
+			for _, bot in botsFolder:GetChildren() do
+				local hrp = bot:FindFirstChild("HumanoidRootPart")
+				local hum = bot:FindFirstChildOfClass("Humanoid")
+				if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+					if (hrp.Position - obj.Position).Magnitude <= Config.CaptureRadius then
+						local tName = bot:GetAttribute("TeamName")
+						if tName == "Alpha" then
+							alphaHere += 1
+						elseif tName == "Bravo" then
+							bravoHere += 1
+						end
+					end
+				end
+			end
+		end
 
 		obj.Contested = alphaHere > 0 and bravoHere > 0
 		if not obj.Contested then
