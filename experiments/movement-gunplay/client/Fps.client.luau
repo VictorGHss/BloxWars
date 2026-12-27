@@ -119,26 +119,170 @@ local function makePiece(parent, name, size, offset, color, material)
 	return part
 end
 
--- Viewmodel do Rifle
-local viewmodel = Instance.new("Model")
-viewmodel.Name = "LocalRifle"
-local dark = Color3.fromRGB(36, 44, 50)
-local trim = Color3.fromRGB(69, 102, 104)
-makePiece(viewmodel, "Receiver", Vector3.new(0.28, 0.32, 1.3), Vector3.new(0, 0, -0.4), dark)
-makePiece(viewmodel, "Guard", Vector3.new(0.24, 0.24, 0.62), Vector3.new(0, 0.015, -1.07), trim)
-makePiece(viewmodel, "Barrel", Vector3.new(0.09, 0.09, 0.52), Vector3.new(0, 0.08, -1.58), dark)
-makePiece(viewmodel, "Magazine", Vector3.new(0.18, 0.40, 0.34), Vector3.new(0, -0.30, -0.55), dark)
-makePiece(viewmodel, "Sight", Vector3.new(0.075, 0.09, 0.14), Vector3.new(0, 0.21, -0.98), trim)
-local flash = makePiece(
-	viewmodel,
-	"Flash",
-	Vector3.new(0.16, 0.16, 0.18),
-	Vector3.new(0, 0.08, -1.9),
-	Color3.fromRGB(255, 212, 111),
-	Enum.Material.Neon
-)
-flash.Transparency = 1
-viewmodel.WorldPivot = CFrame.identity
+-- Helper para criar Attachments do Viewmodel (Grip, AimPoint, Muzzle, MagMount, OpticMount)
+local function makeAttachment(parent: BasePart, name: string, offset: Vector3): Attachment
+	local att = Instance.new("Attachment")
+	att.Name = name
+	att.Position = offset
+	att.Parent = parent
+	return att
+end
+
+-- Helper de áudio local com variação leve de pitch
+local function playSound(soundId: string, volume: number, pitchJitter: number?, parent: Instance?)
+	if not soundId or soundId == "" then
+		return
+	end
+	local s = Instance.new("Sound")
+	s.SoundId = soundId
+	s.Volume = volume
+	local jitter = pitchJitter or 0.04
+	s.PlaybackSpeed = 1 + (math.random() * 2 - 1) * jitter
+	s.Parent = parent or workspace.CurrentCamera
+	s:Play()
+	Debris:AddItem(s, 2.5)
+end
+
+-- Viewmodel do Rifle (usa AK12_Viewmodel importado em ReplicatedStorage.FpsSpike se disponível;
+-- caso contrário usa o modelo piloto com os 5 Attachments e mira aberta desobstruída)
+local viewmodel: Model
+local aimPointAtt: Attachment
+local muzzleAtt: Attachment
+local flash: Part
+
+local importedTemplate = shared:FindFirstChild("AK12_Viewmodel")
+if importedTemplate and importedTemplate:IsA("Model") then
+	viewmodel = importedTemplate:Clone()
+	viewmodel.Name = "LocalRifle"
+	for _, desc in viewmodel:GetDescendants() do
+		if desc:IsA("BasePart") then
+			desc.Anchored = true
+			desc.CanCollide = false
+			desc.CanTouch = false
+			desc.CanQuery = false
+			desc.CastShadow = false
+		end
+	end
+	local primary = viewmodel.PrimaryPart or viewmodel:FindFirstChildWhichIsA("BasePart", true)
+	aimPointAtt = (viewmodel:FindFirstChild("AimPoint", true) :: Attachment?)
+		or makeAttachment(primary :: BasePart, "AimPoint", Vector3.new(0, 0.28, -0.6))
+	muzzleAtt = (viewmodel:FindFirstChild("Muzzle", true) :: Attachment?)
+		or makeAttachment(primary :: BasePart, "Muzzle", Vector3.new(0, 0.08, -1.9))
+	flash = makePiece(
+		viewmodel,
+		"Flash",
+		Vector3.new(0.18, 0.18, 0.22),
+		Vector3.zero,
+		Color3.fromRGB(255, 212, 111),
+		Enum.Material.Neon
+	)
+	flash.Transparency = 1
+else
+	viewmodel = Instance.new("Model")
+	viewmodel.Name = "LocalRifle"
+	local dark = Color3.fromRGB(34, 40, 46)
+	local gunmetal = Color3.fromRGB(54, 62, 70)
+	local polymer = Color3.fromRGB(46, 52, 56)
+	local receiver = makePiece(
+		viewmodel,
+		"Receiver",
+		Vector3.new(0.24, 0.28, 1.35),
+		Vector3.new(0, 0, -0.42),
+		dark
+	)
+	viewmodel.PrimaryPart = receiver
+	makePiece(
+		viewmodel,
+		"Handguard",
+		Vector3.new(0.22, 0.22, 0.72),
+		Vector3.new(0, 0.01, -1.25),
+		polymer
+	)
+	makePiece(
+		viewmodel,
+		"Barrel",
+		Vector3.new(0.08, 0.08, 0.65),
+		Vector3.new(0, 0.06, -1.85),
+		gunmetal
+	)
+	makePiece(
+		viewmodel,
+		"MuzzleBrake",
+		Vector3.new(0.11, 0.11, 0.16),
+		Vector3.new(0, 0.06, -2.22),
+		dark
+	)
+	makePiece(
+		viewmodel,
+		"Magazine",
+		Vector3.new(0.15, 0.48, 0.28),
+		Vector3.new(0, -0.34, -0.62),
+		polymer
+	)
+	makePiece(
+		viewmodel,
+		"Grip",
+		Vector3.new(0.14, 0.34, 0.18),
+		Vector3.new(0, -0.26, 0.02),
+		polymer
+	)
+	makePiece(
+		viewmodel,
+		"Stock",
+		Vector3.new(0.16, 0.26, 0.65),
+		Vector3.new(0, -0.04, 0.48),
+		polymer
+	)
+	-- Mira aberta estilo colimador (moldura vazada para visão 100% desobstruída no ADS)
+	makePiece(
+		viewmodel,
+		"OpticBase",
+		Vector3.new(0.16, 0.04, 0.28),
+		Vector3.new(0, 0.16, -0.58),
+		dark
+	)
+	makePiece(
+		viewmodel,
+		"OpticLeft",
+		Vector3.new(0.025, 0.14, 0.18),
+		Vector3.new(-0.075, 0.24, -0.58),
+		dark
+	)
+	makePiece(
+		viewmodel,
+		"OpticRight",
+		Vector3.new(0.025, 0.14, 0.18),
+		Vector3.new(0.075, 0.24, -0.58),
+		dark
+	)
+	makePiece(
+		viewmodel,
+		"OpticDot",
+		Vector3.new(0.014, 0.014, 0.014),
+		Vector3.new(0, 0.25, -0.58),
+		Color3.fromRGB(255, 72, 64),
+		Enum.Material.Neon
+	)
+	-- 5 Attachments canônicos para integração do viewmodel
+	makeAttachment(receiver, "Grip", Vector3.new(0, -0.26, 0.44))
+	aimPointAtt = makeAttachment(receiver, "AimPoint", Vector3.new(0, 0.25, -0.16))
+	muzzleAtt = makeAttachment(receiver, "Muzzle", Vector3.new(0, 0.06, -1.90))
+	makeAttachment(receiver, "MagMount", Vector3.new(0, -0.14, -0.20))
+	makeAttachment(receiver, "OpticMount", Vector3.new(0, 0.14, -0.16))
+	flash = makePiece(
+		viewmodel,
+		"Flash",
+		Vector3.new(0.18, 0.18, 0.22),
+		Vector3.new(0, 0.06, -2.36),
+		Color3.fromRGB(255, 212, 111),
+		Enum.Material.Neon
+	)
+	flash.Transparency = 1
+	viewmodel.WorldPivot = CFrame.identity
+end
+
+-- Calcula o offset local exato do AimPoint em relação ao pivô do viewmodel (para alinhamento matemático do ADS)
+local aimPointLocal = viewmodel:GetPivot():PointToObjectSpace(aimPointAtt.WorldPosition)
 
 -- Viewmodel procedural da Marreta
 local sledgeModel = Instance.new("Model")
@@ -482,6 +626,12 @@ end)
 reload.Pressed:Connect(function()
 	if active() and equippedTool == "Rifle" then
 		remote:FireServer("reload")
+		if
+			(player:GetAttribute("Magazine") or 0) < rifle.Magazine
+			and not player:GetAttribute("Reloading")
+		then
+			playSound(rifle.Audio.Reload, 0.55, 0.02)
+		end
 	end
 end)
 
@@ -580,6 +730,7 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 			spawnImpactBurst(endpoint, color, 0.85)
 			if matName ~= "Player" then
 				spawnLocalDebris(endpoint, color, 6, 0.55)
+				playSound(rifle.Audio.SledgeHit, 0.65, 0.06)
 			end
 		end
 		return
@@ -600,19 +751,26 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 		spawnImpactBurst(endpoint, color, 0.38)
 		if matName ~= "Player" then
 			spawnLocalDebris(endpoint, color, 2, 0.28)
+			local impactSfx = if matName == "Metal"
+				then rifle.Audio.ImpactMetal
+				else rifle.Audio.ImpactConcrete
+			playSound(impactSfx, 0.42, 0.08)
 		end
 	end
 	if typeof(origin) ~= "Vector3" or typeof(endpoint) ~= "Vector3" then
 		return
 	end
-	local span = (endpoint - origin).Magnitude
+	local visualOrigin = if actor == player and equippedTool == "Rifle"
+		then muzzleAtt.WorldPosition
+		else origin
+	local span = (endpoint - visualOrigin).Magnitude
 	if span < 0.1 then
 		return
 	end
 	local tracer = Instance.new("Part")
 	tracer.Name = "ShotTrace"
 	tracer.Size = Vector3.new(0.035, 0.035, span)
-	tracer.CFrame = CFrame.lookAt((origin + endpoint) / 2, endpoint)
+	tracer.CFrame = CFrame.lookAt((visualOrigin + endpoint) / 2, endpoint)
 	tracer.Anchored = true
 	tracer.CanCollide = false
 	tracer.CanTouch = false
@@ -834,6 +992,7 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 			nextShot = now + rifle.Interval + 0.005
 			shotAt = now
 			remote:FireServer("fire", aimRay.Direction, aimRay.Origin)
+			playSound(rifle.Audio.Fire, 0.62, 0.05)
 			local adsMult = 1 - aimAlpha * (1 - rifle.RecoilADSMultiplier)
 			local pitchKick = rifle.RecoilPitchPerShot * rifle.Modifiers.RecoilVertical * adsMult
 			local yawKick = (math.random() * 2 - 1)
@@ -842,9 +1001,9 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 				* adsMult
 			cameraOffset = Vector2.new(
 				math.min(cameraOffset.X + pitchKick, rifle.RecoilAccumulationCap),
-				math.clamp(cameraOffset.Y + yawKick, -0.02, 0.02)
+				math.clamp(cameraOffset.Y + yawKick, -0.045, 0.045)
 			)
-			vmKickVel += rifle.ViewmodelSpringStiffness * 0.14
+			vmKickVel += rifle.ViewmodelSpringStiffness * 0.18
 		end
 	end
 	-- Spring independente para o viewmodel
@@ -898,20 +1057,30 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		if viewmodel.Parent ~= camera then
 			viewmodel.Parent = camera
 		end
-		local offset = Vector3.new(0.54, -0.53, -0.48):Lerp(Vector3.new(0, -0.21, -0.52), aimAlpha)
-		local reloadDrop = if reloading then 0.38 else 0
+		-- Alinhamento matemático do ADS: posiciona AimPoint exatamente no centro da câmera
+		local hipOffset = Vector3.new(0.52, -0.50, -0.45)
+		local adsOffset = Vector3.new(-aimPointLocal.X, -aimPointLocal.Y, -0.46)
+		local offset = hipOffset:Lerp(adsOffset, aimAlpha)
+		local reloadDrop = if reloading then 0.36 else 0
+		local reloadTilt = if reloading then -0.42 else 0
+		local sprintTilt = if currentState == "Sprint" and aimAlpha < 0.2 then -0.18 else 0
 		viewmodel:PivotTo(
 			camera.CFrame
 				* CFrame.new(
 					offset
 						+ Vector3.new(
 							bobX,
-							bob - reloadDrop + vmKick * 0.025,
+							bob - reloadDrop + vmKick * 0.03,
 							vmKick * rifle.ViewmodelKickBack
 						)
 				)
-				* CFrame.Angles(vmKick * rifle.ViewmodelKickPitch, 0, 0)
+				* CFrame.Angles(
+					vmKick * rifle.ViewmodelKickPitch + reloadTilt,
+					sprintTilt,
+					sprintTilt * 0.5
+				)
 		)
+		flash.CFrame = muzzleAtt.WorldCFrame
 	end
 
 	-- Atualiza cabos visuais de todos os jogadores com gancho ativo

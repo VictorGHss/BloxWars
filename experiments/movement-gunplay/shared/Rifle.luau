@@ -21,17 +21,26 @@ local Rifle = {
 	SprintFOVBoost = 3,
 
 	-- Recoil de câmera (altera efetivamente a direção da mira)
-	RecoilPitchPerShot = 0.013,
-	RecoilYawRange = 0.004,
-	RecoilAccumulationCap = 0.075,
-	RecoilADSMultiplier = 0.72, -- mais controlável em ADS
-	RecoilRecoveryRate = 9.5,
+	RecoilPitchPerShot = 0.044,
+	RecoilYawRange = 0.015,
+	RecoilAccumulationCap = 0.34,
+	RecoilADSMultiplier = 0.78, -- mais controlável em ADS
+	RecoilRecoveryRate = 5.2,
 
 	-- Recoil visual independente no viewmodel
-	ViewmodelKickBack = 0.14,
-	ViewmodelKickPitch = 0.11,
+	ViewmodelKickBack = 0.22,
+	ViewmodelKickPitch = 0.16,
 	ViewmodelSpringStiffness = 190,
-	ViewmodelSpringDamping = 22,
+	ViewmodelSpringDamping = 20,
+
+	-- Áudio público gratuito verificado (Roblox Creator Store — AudioConfig legado)
+	Audio = table.freeze({
+		Fire = "rbxassetid://113879008765178",
+		Reload = "rbxassetid://117963160131194",
+		ImpactConcrete = "rbxassetid://85805517776968",
+		ImpactMetal = "rbxassetid://110295421669790",
+		SledgeHit = "rbxassetid://9125672726",
+	}),
 
 	-- Modificadores neutros (ponto de extensão para futuros acessórios do Gunsmith)
 	Modifiers = table.freeze({
