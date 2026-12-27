@@ -1,12 +1,12 @@
 {
-  "name": "BloxWars-FPS-02-Ilha-de-Pedra-Negra",
+  "name": "BloxWars-MODE-01",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
     "ReplicatedStorage": {
+      "ConquestShared": { "$path": "maps/pedra-negra/shared" },
       "FpsSpike": {
         "$path": "experiments/movement-gunplay/shared",
-        "ArenaBuild": { "$className": "StringValue", "$properties": { "Value": "FPS-02 Ilha" } },
         "AK12_Viewmodel": { "$path": "experiments/movement-gunplay/assets/AK12_Viewmodel.rbxm" }
       }
     },
@@ -19,6 +19,11 @@
         "VoxelLegacy": { "$path": "experiments/destruction-spike/server/VoxelLegacy" }
       }
     },
-    "StarterPlayer": { "StarterPlayerScripts": { "FpsSpike": { "$path": "experiments/movement-gunplay/client" } } }
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "FpsSpike": { "$path": "experiments/movement-gunplay/client" },
+        "ConquestHUD": { "$path": "maps/pedra-negra/client/ConquestHUD.client.luau" }
+      }
+    }
   }
 }
