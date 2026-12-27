@@ -20,6 +20,7 @@ local Carve = require(DestructionDir:WaitForChild("Carve"))
 local GreedyBoxes = require(DestructionDir:WaitForChild("GreedyBoxes"))
 local SupportGraph = require(DestructionDir:WaitForChild("SupportGraph"))
 local StructuralDebris = require(script.Parent.Parent.Destruction.StructuralDebris)
+local StructuralCapacity = require(script.Parent.Parent.Destruction.StructuralCapacity)
 
 type BuildingId = Types.BuildingId
 type MemberId = Types.MemberId
@@ -414,10 +415,7 @@ local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePa
 	local volume = extents.X * extents.Y * extents.Z
 	local isFoundation = role == "Foundation"
 	local selfWeight = if isFoundation then 0 else math.max(8, volume * 0.08)
-	local intactCapacity = if role == "Pillar"
-		then math.max(45, volume * 0.42)
-		elseif role == "Slab" then math.max(100, selfWeight * 2.2)
-		else 9999
+	local intactCapacity = StructuralCapacity.Resolve(sourcePart, building.Model, role, selfWeight)
 
 	local memberData: MemberData = {
 		BuildingId = building.BuildingId,
