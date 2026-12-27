@@ -44,6 +44,9 @@ type BotEntry = {
 	Reloading: boolean,
 	NextFire: number,
 	NextRepath: number,
+	TargetSector: string,
+	LastPos: Vector3,
+	StuckTime: number,
 	Waypoints: { PathWaypoint },
 	WaypointIndex: number,
 	Alive: boolean,
@@ -108,6 +111,53 @@ local function createBotRig(
 	weldHead.Part1 = head
 	weldHead.Parent = head
 
+	-- Capacete militar simples na cor da equipe
+	local helmet = Instance.new("Part")
+	helmet.Name = "Helmet"
+	helmet.Size = Vector3.new(1.38, 0.55, 1.38)
+	helmet.Color = (TEAM_COLORS[teamName] or Color3.fromRGB(90, 96, 100)):Lerp(
+		Color3.new(0, 0, 0),
+		0.35
+	)
+	helmet.Material = Enum.Material.SmoothPlastic
+	helmet.CanCollide = false
+	helmet.CFrame = head.CFrame * CFrame.new(0, 0.48, 0)
+	helmet.Parent = model
+	local weldHelmet = Instance.new("WeldConstraint")
+	weldHelmet.Part0 = head
+	weldHelmet.Part1 = helmet
+	weldHelmet.Parent = helmet
+
+	-- Rifle visível simples
+	local weapon = Instance.new("Part")
+	weapon.Name = "BotRifle"
+	weapon.Size = Vector3.new(0.24, 0.32, 2.2)
+	weapon.Color = Color3.fromRGB(34, 38, 42)
+	weapon.Material = Enum.Material.Metal
+	weapon.CanCollide = false
+	weapon.CFrame = hrp.CFrame * CFrame.new(1.15, 0.15, -0.85)
+	weapon.Parent = model
+	local weldWeapon = Instance.new("WeldConstraint")
+	weldWeapon.Part0 = hrp
+	weldWeapon.Part1 = weapon
+	weldWeapon.Parent = weapon
+
+	-- Pernas simples para leitura visual
+	for _, xOff in { -0.5, 0.5 } do
+		local leg = Instance.new("Part")
+		leg.Name = if xOff < 0 then "LeftLeg" else "RightLeg"
+		leg.Size = Vector3.new(0.85, 2.0, 0.9)
+		leg.Color = Color3.fromRGB(44, 48, 52)
+		leg.Material = Enum.Material.Fabric
+		leg.CanCollide = false
+		leg.CFrame = hrp.CFrame * CFrame.new(xOff, -2.0, 0)
+		leg.Parent = model
+		local weldLeg = Instance.new("WeldConstraint")
+		weldLeg.Part0 = hrp
+		weldLeg.Part1 = leg
+		weldLeg.Parent = leg
+	end
+
 	local hum = Instance.new("Humanoid")
 	hum.RigType = Enum.HumanoidRigType.R15
 	hum.WalkSpeed = 16
@@ -168,6 +218,9 @@ local function spawnBot(teamName: string)
 		Reloading = false,
 		NextFire = 0,
 		NextRepath = 0,
+		TargetSector = "",
+		LastPos = pos,
+		StuckTime = 0,
 		Waypoints = {},
 		WaypointIndex = 1,
 		Alive = true,
@@ -224,17 +277,36 @@ local function pickObjectiveTarget(bot: BotEntry): Vector3?
 	if not objFolder then
 		return nil
 	end
+	-- Conta quantos bots aliados já estão indo para cada setor (evita aglomeração)
+	local sectorLoad: { [string]: number } = {}
+	for _, other in bots do
+		if
+			not other.Destroyed
+			and other.Alive
+			and other ~= bot
+			and other.TeamName == bot.TeamName
+		then
+			if other.TargetSector ~= "" then
+				sectorLoad[other.TargetSector] = (sectorLoad[other.TargetSector] or 0) + 1
+			end
+		end
+	end
+
 	local bestPos: Vector3? = nil
-	local bestDist = math.huge
+	local bestId = ""
+	local bestScore = math.huge
 	for _, id in Config.SectorOrder do
 		local owner = (ConquestState:GetAttribute("Obj_" .. id) :: string?) or ""
 		if owner ~= bot.TeamName then
 			local zone = objFolder:FindFirstChild("Objective_" .. id)
 			if zone and zone:IsA("BasePart") then
 				local d = (zone.Position - bot.Root.Position).Magnitude
-				if d < bestDist then
-					bestDist = d
+				local loadPenalty = (sectorLoad[id] or 0) * 180
+				local score = d + loadPenalty
+				if score < bestScore then
+					bestScore = score
 					bestPos = zone.Position
+					bestId = id
 				end
 			end
 		end
@@ -242,10 +314,17 @@ local function pickObjectiveTarget(bot: BotEntry): Vector3?
 	if not bestPos then
 		local fallback = objFolder:FindFirstChild("Objective_C")
 		if fallback and fallback:IsA("BasePart") then
-			return fallback.Position
+			bestPos = fallback.Position
+			bestId = "C"
 		end
 	end
-	return bestPos
+	bot.TargetSector = bestId
+	if bestPos then
+		local angle = math.random() * math.pi * 2
+		local r = math.random(6, 16)
+		return bestPos + Vector3.new(math.cos(angle) * r, 0, math.sin(angle) * r)
+	end
+	return nil
 end
 
 local function findVisibleEnemy(bot: BotEntry): (BasePart?, Humanoid?)
@@ -332,6 +411,20 @@ local function stepBot(bot: BotEntry, now: number)
 				end
 			end
 		end
+	end
+
+	-- Detecção simples de bloqueio / bot preso
+	local moved = (bot.Root.Position - bot.LastPos).Magnitude
+	if moved < 1.2 then
+		bot.StuckTime += Config.BotThinkInterval
+		if bot.StuckTime >= 2.2 then
+			bot.StuckTime = 0
+			bot.NextRepath = 0
+			bot.Humanoid.Jump = true
+		end
+	else
+		bot.StuckTime = 0
+		bot.LastPos = bot.Root.Position
 	end
 
 	-- Navegação por objetivo com recálculo limitado
