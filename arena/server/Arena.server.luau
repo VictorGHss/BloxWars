@@ -6,13 +6,19 @@ if not RunService:IsStudio() then
 	return
 end
 
+local shared = ReplicatedStorage.FpsSpike
+local build = shared.ArenaBuild.Value
+shared:SetAttribute("ArenaMode", true)
+shared:SetAttribute("ArenaState", "Building")
 local Combat = require(script.Parent.Combat)
 local ArchitectureFinish = require(script.Parent.ArchitectureFinish)
-local finishFor = ArchitectureFinish.Create(ServerStorage.ArchAssets.ModularBuildingKit)
+local archAssets = ServerStorage:FindFirstChild("ArchAssets")
+local finishFor =
+	ArchitectureFinish.Create(archAssets and archAssets:FindFirstChild("ModularBuildingKit"))
 local VoxelMember = require(script.Parent.VoxelMember)
 local SupportGraph = require(script.Parent.VoxelLegacy.SupportGraph)
 local GridCodec = require(script.Parent.VoxelLegacy.GridCodec)
-local Materials = require(ReplicatedStorage:WaitForChild("FpsSpike"):WaitForChild("Materials"))
+local Materials = require(shared.Materials)
 
 local GLASS_HEALTH = 36
 local SLAB_Y = 11.5
@@ -23,7 +29,7 @@ local amber = Color3.fromRGB(230, 160, 81)
 
 local arena = Instance.new("Folder")
 arena.Name = "Arena"
-arena.Parent = workspace
+arena:SetAttribute("Build", build)
 local fixed = Instance.new("Folder")
 fixed.Name = "Fixed"
 fixed.Parent = arena
@@ -402,15 +408,24 @@ local function worldHit(impact, baseDamage, baseRadius, sourceKind)
 		refreshMarks()
 		publish()
 	end
-	return result.DamagedCells > 0, matKind
+	local surfaceKind = if collider.Material == Enum.Material.Brick then "Brick" else matKind
+	return result.DamagedCells > 0, surfaceKind
 end
 
-reset()
-ReplicatedStorage.FpsSpike:SetAttribute("ArenaMode", true)
-Combat.Start({
-	SpawnFor = function(player)
-		return if player.UserId % 2 == 0 then north else south
-	end,
-	Reset = reset,
-	WorldHit = worldHit,
-})
+local ok, problem = pcall(function()
+	reset()
+	arena.Parent = workspace
+	Combat.Start({
+		SpawnFor = function(player)
+			return if player.UserId % 2 == 0 then north else south
+		end,
+		Reset = reset,
+		WorldHit = worldHit,
+	})
+end)
+if not ok then
+	arena:Destroy()
+	shared:SetAttribute("ArenaState", "Failed")
+	error(("[%s] Arena startup failed: %s"):format(build, tostring(problem)))
+end
+shared:SetAttribute("ArenaState", "Ready")

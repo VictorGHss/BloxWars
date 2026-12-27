@@ -9,7 +9,6 @@ function Combat.Start(map)
 	local worldTools = require(shared.WorldTools)
 	local remote = Instance.new("RemoteEvent")
 	remote.Name = "Combat"
-	remote.Parent = shared
 	local states = {}
 	local activeGrapples = {}
 	local resetting = false
@@ -329,6 +328,7 @@ function Combat.Start(map)
 		end
 		remote:FireAllClients(player, "fire", origin, endpoint, hit, hitMaterial)
 	end)
+	remote.Parent = shared
 end
 
 return Combat

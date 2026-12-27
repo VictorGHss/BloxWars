@@ -8,6 +8,8 @@ local function box(parent, position, size, color)
 	local part = Instance.new("Part")
 	part.Name = "Surface"
 	part.Anchored = true
+	part.CanCollide = true
+	part.CanQuery = true
 	part.Size = size
 	part.Position = position
 	part.Color = color

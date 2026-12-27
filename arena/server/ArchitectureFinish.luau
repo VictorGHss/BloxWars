@@ -48,7 +48,7 @@ local function band(owner, x0, x1, y0, y1, color, template)
 end
 
 function ArchitectureFinish.Create(kit)
-	local set = kit:FindFirstChild("BLDG_B")
+	local set = kit and kit:FindFirstChild("BLDG_B")
 	local brick = set and set:FindFirstChild("Bldg_B_Bot_15_Window_a_wall", true)
 	local frame = set and set:FindFirstChild("Bldg_B_Bot_15_Window_a_trim", true)
 	local cap = set and set:FindFirstChild("Bldg_Cap_30_b", true)

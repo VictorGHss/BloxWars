@@ -10,13 +10,58 @@ if not RunService:IsStudio() then
 end
 
 local player = Players.LocalPlayer
+player.CameraMode = Enum.CameraMode.LockFirstPerson
 local shared = ReplicatedStorage:WaitForChild("FpsSpike")
 local tuning = require(shared.Tuning)
 local inputFrame = require(shared.InputFrame)
 local rifle = require(shared.Rifle)
 local materials = require(shared.Materials)
 local worldTools = require(shared.WorldTools)
-local remote = shared:WaitForChild("Combat")
+local gui = Instance.new("ScreenGui")
+gui.Name = "FpsSpike"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function label(name, position, size, font, text)
+	local object = Instance.new("TextLabel")
+	object.Name = name
+	object.AnchorPoint = Vector2.new(0.5, 0.5)
+	object.Position = position
+	object.Size = size
+	object.Font = font
+	object.Text = text
+	object.TextSize = 17
+	object.TextColor3 = Color3.fromRGB(238, 253, 252)
+	object.BackgroundColor3 = Color3.fromRGB(19, 31, 34)
+	object.BackgroundTransparency = 0.18
+	object.Parent = gui
+	return object
+end
+
+local status =
+	label("Status", UDim2.new(0.5, 0, 1, -42), UDim2.fromOffset(330, 32), Enum.Font.GothamBold, "")
+local build = shared:FindFirstChild("ArenaBuild")
+if build and build:IsA("StringValue") then
+	local badge = label(
+		"Build",
+		UDim2.new(1, -72, 1, -23),
+		UDim2.fromOffset(126, 22),
+		Enum.Font.Gotham,
+		build.Value
+	)
+	badge.TextSize = 12
+end
+
+status.Text = "Carregando arena…"
+local remote = shared:FindFirstChild("Combat") or shared:WaitForChild("Combat", 12)
+if not remote or not remote:IsA("RemoteEvent") then
+	local state = shared:GetAttribute("ArenaState") or "Remote ausente"
+	status.Size = UDim2.fromOffset(460, 42)
+	status.Text = "Arena indisponível · " .. state
+	return
+end
+status.Text = ""
 local keys = Enum.KeyCode
 local context = Instance.new("InputContext")
 context.Name = "FpsActions"
@@ -60,32 +105,7 @@ if shared:GetAttribute("ArenaMode") then
 end
 
 require(player.PlayerScripts:WaitForChild("PlayerModule")):GetControls():Disable()
-player.CameraMode = Enum.CameraMode.LockFirstPerson
 
-local gui = Instance.new("ScreenGui")
-gui.Name = "FpsSpike"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.Parent = player:WaitForChild("PlayerGui")
-
-local function label(name, position, size, font, text)
-	local object = Instance.new("TextLabel")
-	object.Name = name
-	object.AnchorPoint = Vector2.new(0.5, 0.5)
-	object.Position = position
-	object.Size = size
-	object.Font = font
-	object.Text = text
-	object.TextSize = 17
-	object.TextColor3 = Color3.fromRGB(238, 253, 252)
-	object.BackgroundColor3 = Color3.fromRGB(19, 31, 34)
-	object.BackgroundTransparency = 0.18
-	object.Parent = gui
-	return object
-end
-
-local status =
-	label("Status", UDim2.new(0.5, 0, 1, -42), UDim2.fromOffset(330, 32), Enum.Font.GothamBold, "")
 local hint = label(
 	"Controls",
 	UDim2.new(0.5, 0, 0, 44),
@@ -150,9 +170,67 @@ local aimPointAtt: Attachment
 local muzzleAtt: Attachment
 local flash: Part
 
-local importedTemplate = shared:FindFirstChild("AK12_Viewmodel")
-if importedTemplate and importedTemplate:IsA("Model") then
-	viewmodel = importedTemplate:Clone()
+local function findAttachment(model, name)
+	for _, descendant in model:GetDescendants() do
+		if descendant:IsA("Attachment") and descendant.Name == name then
+			return descendant
+		end
+	end
+	return nil
+end
+
+local function prepareImported(template)
+	if not template or not template:IsA("Model") or not template.Archivable then
+		return nil
+	end
+	local model = template:Clone()
+	local receiver = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+	local barrel = model:FindFirstChild("Barrel", true)
+	local stock = model:FindFirstChild("Stock", true)
+	local sight = findAttachment(model, "AimPoint")
+	local grip = findAttachment(model, "Grip")
+	if
+		not receiver
+		or not barrel
+		or not barrel:IsA("BasePart")
+		or not stock
+		or not stock:IsA("BasePart")
+		or not sight
+		or not grip
+	then
+		model:Destroy()
+		return nil
+	end
+
+	local _, bounds = model:GetBoundingBox()
+	local length = math.max(bounds.X, bounds.Y, bounds.Z)
+	local forward = barrel.CFrame.LookVector
+	if forward:Dot(barrel.Position - stock.Position) < 0 then
+		forward = -forward
+	end
+	local up = sight.WorldPosition - grip.WorldPosition
+	up -= forward * up:Dot(forward)
+	if length < 0.1 or up.Magnitude < 0.01 then
+		model:Destroy()
+		return nil
+	end
+
+	-- Normalize the presentation pivot without changing the persisted private mesh.
+	local presentation = CFrame.lookAt(receiver.Position, receiver.Position + forward, up.Unit)
+	model.PrimaryPart = receiver
+	receiver.PivotOffset = receiver.CFrame:ToObjectSpace(presentation)
+	model:ScaleTo(model:GetScale() * (2.35 / length))
+
+	local muzzle = findAttachment(model, "Muzzle") or makeAttachment(barrel, "Muzzle", Vector3.zero)
+	muzzle.Position =
+		muzzle.Parent.CFrame:PointToObjectSpace(barrel.Position + forward * (barrel.Size.Z * 0.5))
+	return model, sight, muzzle
+end
+
+local imported, importedAim, importedMuzzle =
+	prepareImported(shared:FindFirstChild("AK12_Viewmodel"))
+if imported then
+	viewmodel = imported
 	viewmodel.Name = "LocalRifle"
 	for _, desc in viewmodel:GetDescendants() do
 		if desc:IsA("BasePart") then
@@ -163,11 +241,8 @@ if importedTemplate and importedTemplate:IsA("Model") then
 			desc.CastShadow = false
 		end
 	end
-	local primary = viewmodel.PrimaryPart or viewmodel:FindFirstChildWhichIsA("BasePart", true)
-	aimPointAtt = (viewmodel:FindFirstChild("AimPoint", true) :: Attachment?)
-		or makeAttachment(primary :: BasePart, "AimPoint", Vector3.new(0, 0.28, -0.6))
-	muzzleAtt = (viewmodel:FindFirstChild("Muzzle", true) :: Attachment?)
-		or makeAttachment(primary :: BasePart, "Muzzle", Vector3.new(0, 0.08, -1.9))
+	aimPointAtt = importedAim
+	muzzleAtt = importedMuzzle
 	flash = makePiece(
 		viewmodel,
 		"Flash",
@@ -730,7 +805,10 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 			spawnImpactBurst(endpoint, color, 0.85)
 			if matName ~= "Player" then
 				spawnLocalDebris(endpoint, color, 6, 0.55)
-				playSound(rifle.Audio.SledgeHit, 0.65, 0.06)
+				local impactSfx = if matName == "Metal"
+					then rifle.Audio.ImpactMetal
+					else rifle.Audio.ImpactConcrete
+				playSound(impactSfx, 0.65, 0.06)
 			end
 		end
 		return
@@ -1058,8 +1136,11 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 			viewmodel.Parent = camera
 		end
 		-- Alinhamento matemático do ADS: posiciona AimPoint exatamente no centro da câmera
-		local hipOffset = Vector3.new(0.52, -0.50, -0.45)
-		local adsOffset = Vector3.new(-aimPointLocal.X, -aimPointLocal.Y, -0.46)
+		local hipOffset = if imported
+			then Vector3.new(0.55, -0.50, -0.92)
+			else Vector3.new(0.52, -0.50, -0.45)
+		local sightDepth = if imported then -0.78 - aimPointLocal.Z else -0.46
+		local adsOffset = Vector3.new(-aimPointLocal.X, -aimPointLocal.Y, sightDepth)
 		local offset = hipOffset:Lerp(adsOffset, aimAlpha)
 		local reloadDrop = if reloading then 0.36 else 0
 		local reloadTilt = if reloading then -0.42 else 0
