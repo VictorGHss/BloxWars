@@ -1385,8 +1385,8 @@ function VoxBreaker:GetTouchingParts(part : Part) -- Returns all parts touching 
 	end
 end
 
-function VoxBreaker:CutInHalf(Part : Part, TimeToReset : number) -- Cuts a specified part into two pieces. Include parent if you want to change the parent of the parts.
-	return CutPartinHalf(Part,TimeToReset) -- Returns halves
+function VoxBreaker:CutInHalf(Part : Part, TimeToReset : number, holderParent: Instance?)
+	return CutPartinHalf(Part,TimeToReset,holderParent) -- Returns halves
 end
 
 function VoxBreaker:Divide(part:Part,minimumVoxelSize:number,parent:Instance,timeToReset:number) -- Divides a part down once, into four pieces. Will not divide past minimum.

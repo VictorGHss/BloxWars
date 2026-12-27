@@ -1,6 +1,8 @@
 --!strict
 
-if not game:GetService("RunService"):IsStudio() then return end
+if not game:GetService("RunService"):IsStudio() or workspace:FindFirstChild("DestructibleBuildings") then
+	return
+end
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Vox = require(script.Parent.VoxBreakerDemoBuilder)

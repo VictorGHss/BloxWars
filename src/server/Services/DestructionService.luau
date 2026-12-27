@@ -19,6 +19,7 @@ local GridCodec = require(DestructionDir:WaitForChild("GridCodec"))
 local Carve = require(DestructionDir:WaitForChild("Carve"))
 local GreedyBoxes = require(DestructionDir:WaitForChild("GreedyBoxes"))
 local SupportGraph = require(DestructionDir:WaitForChild("SupportGraph"))
+local StructuralDebris = require(script.Parent.Parent.Destruction.StructuralDebris)
 
 type BuildingId = Types.BuildingId
 type MemberId = Types.MemberId
@@ -70,12 +71,6 @@ type BuildingRecord = {
 	IsStandalone: boolean,
 }
 
-type PendingPublish = {
-	MemberRec: MemberRecord,
-	ChunkKey: ChunkKey,
-}
-
-local MAX_PUBLISH_CHANGES_PER_STEP = 64
 local SLEDGEHAMMER_MAX_DISTANCE = 10
 local SLEDGEHAMMER_COOLDOWN = 0.25
 local LETHAL_COLLAPSE_MIN_CELLS = 12
@@ -83,8 +78,8 @@ local LETHAL_DROP_SWEEP_STUDS = 12
 local MAX_VFX_DISTANCE = 200
 local MAX_VFX_BOXES = 10
 local FORTIFICATIONS_FOLDER_NAME = "Fortifications"
-local engineMode: "Legacy" | "VoxBreaker" = "Legacy"
-local cachedVoxBreaker: { [string]: unknown }? = nil
+-- This mode selects fragment presentation. Both modes share canonical damage.
+local engineMode: "Legacy" | "VoxBreaker" = "VoxBreaker"
 
 local function getEffectiveEngineMode(): "Legacy" | "VoxBreaker"
 	local attr = Workspace:GetAttribute("DestructionEngineMode")
@@ -96,22 +91,6 @@ local function getEffectiveEngineMode(): "Legacy" | "VoxBreaker"
 	return engineMode
 end
 
-local function loadVoxBreaker(): { [string]: unknown }?
-	if cachedVoxBreaker ~= nil then
-		return cachedVoxBreaker
-	end
-	local thirdParty = Shared:FindFirstChild("ThirdParty")
-	local vbModule = if thirdParty ~= nil then thirdParty:FindFirstChild("VoxBreaker") else nil
-	if vbModule == nil or not vbModule:IsA("ModuleScript") then
-		return nil
-	end
-	local ok, result = pcall(require, vbModule)
-	if ok and type(result) == "table" then
-		cachedVoxBreaker = result :: { [string]: unknown }
-		return cachedVoxBreaker
-	end
-	return nil
-end
 local debugLoggingEnabled = false
 local lastDebugLogAt = 0
 
@@ -272,7 +251,7 @@ local function computeCellPitchForPart(role: MemberRole, extents: Vector3): Vect
 	return Vector3.new(2, 2, 1)
 end
 
-local function makeBoxPart(member: MemberData, box: BoxSpec, parent: Instance): BasePart
+local function makeBoxPart(member: MemberData, box: BoxSpec): BasePart
 	local part = Instance.new("Part")
 	part.Name = string.format("V_%s_%s", member.MemberId, box.Key)
 	part.Anchored = true
@@ -301,7 +280,6 @@ local function makeBoxPart(member: MemberData, box: BoxSpec, parent: Instance): 
 		part:SetAttribute("IsStructuralColumn", true)
 		CollectionService:AddTag(part, Constants.TAGS.StructuralColumn)
 	end
-	part.Parent = parent
 	return part
 end
 
@@ -319,10 +297,6 @@ local membersById: { [MemberId]: MemberRecord } = {}
 local partToMemberRecord: { [BasePart]: MemberRecord } = {}
 local watchedFolders: { [Instance]: boolean } = {}
 local bakedParts: { [BasePart]: boolean } = {}
-
-local pendingPublishes: { PendingPublish } = {}
-local pendingReadHead = 1
-local pendingPublishSet: { [string]: boolean } = {}
 
 local sledgeCooldowns: { [number]: number } = {}
 local vfxSeedCounter = 0
@@ -346,45 +320,13 @@ local function retirePart(part: BasePart, destroyInstance: boolean?)
 	end
 end
 
-local function queueChunkPublish(memberRec: MemberRecord, chunkKey: ChunkKey)
-	local token = memberRec.Data.MemberId .. "|" .. chunkKey
-	if pendingPublishSet[token] then
-		return
-	end
-	pendingPublishSet[token] = true
-	table.insert(pendingPublishes, {
-		MemberRec = memberRec,
-		ChunkKey = chunkKey,
-	})
-end
+-- Swap the canonical mesh without yielding before reporting cell removal.
+local function publishChunkBoxes(memberRec: MemberRecord, chunkKey: ChunkKey)
 
-local function dequeueChunkPublish(): PendingPublish?
-	if pendingReadHead > #pendingPublishes then
-		if #pendingPublishes > 0 then
-			table.clear(pendingPublishes)
-			pendingReadHead = 1
-		end
-		return nil
-	end
-	local job = pendingPublishes[pendingReadHead]
-	pendingReadHead += 1
-	if pendingReadHead > #pendingPublishes then
-		table.clear(pendingPublishes)
-		pendingReadHead = 1
-	end
-	return job
-end
-
--- P1-01: publicação atômica por chunk — prepara novas Parts fora do Workspace e troca sem yield.
-local function publishChunkBoxes(
-	memberRec: MemberRecord,
-	chunkKey: ChunkKey,
-	budgetRemaining: number
-): (number, boolean)
 	local member = memberRec.Data
 	local chunk = member.Chunks[chunkKey]
 	if chunk == nil or memberRec.Broken then
-		return 0, true
+		return
 	end
 
 	local desiredBoxes = GreedyBoxes.MeshChunk(member, chunk)
@@ -416,22 +358,12 @@ local function publishChunkBoxes(
 	local totalOps = #toRemoveKeys + #toCreateSpecs
 	if totalOps == 0 then
 		chunk.Dirty = false
-		return 0, true
+		return
 	end
 
-	-- Nunca remove caixas antigas sem orçamento para publicar o lote completo do chunk
-	if budgetRemaining > 0 and budgetRemaining < MAX_PUBLISH_CHANGES_PER_STEP and totalOps > budgetRemaining then
-		queueChunkPublish(memberRec, chunkKey)
-		return 0, false
-	end
-
-	-- 1. Prepara TODAS as novas BaseParts fora do Workspace
 	local stagedNew: { { Key: string, Part: BasePart } } = {}
 	for _, spec in ipairs(toCreateSpecs) do
-		local part = makeBoxPart(member, spec, memberRec.Container)
-		-- makeBoxPart já parenteia em Container; criamos fora desvinculando e re-parentando atomicamente
-		part.Parent = nil
-		table.insert(stagedNew, { Key = spec.Key, Part = part })
+		table.insert(stagedNew, { Key = spec.Key, Part = makeBoxPart(member, spec) })
 	end
 
 	-- 2. Troca atômica sem yield: publica novas e aposenta antigas
@@ -452,7 +384,6 @@ local function publishChunkBoxes(
 	end
 
 	chunk.Dirty = false
-	return totalOps, true
 end
 
 local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePart)
@@ -543,7 +474,7 @@ local function bakePartIntoBuilding(building: BuildingRecord, sourcePart: BasePa
 
 	-- Publica caixas iniciais (intactas -> 1 Part por chunk)
 	for chunkKey in pairs(memberData.Chunks) do
-		publishChunkBoxes(memberRec, chunkKey, 0)
+		publishChunkBoxes(memberRec, chunkKey)
 	end
 end
 
@@ -860,7 +791,8 @@ local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxS
 		eventType = "VoxelCarved",
 		BuildingId = member.BuildingId,
 		MemberId = member.MemberId,
-		RemovedBoxes = sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
+		RemovedBoxes = if getEffectiveEngineMode() == "VoxBreaker" and StructuralDebris.Emit(removedBoxes, origin)
+			then {} else sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
 		Center = origin,
 		Origin = origin,
 		Color = member.Color,
@@ -976,10 +908,12 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 					)
 					dirtyChunks[chunkKey] = true
 				end
-				onAnchorInvalidatedSignal:Fire(memberId, cellId)
 			end
 			for chunkKey in pairs(dirtyChunks) do
-				queueChunkPublish(rec, chunkKey)
+				publishChunkBoxes(rec, chunkKey)
+			end
+			for _, cellId in ipairs(cellIds) do
+				onAnchorInvalidatedSignal:Fire(memberId, cellId)
 			end
 		end
 	end
@@ -1029,7 +963,8 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 		eventType = "StructureCollapsed",
 		BuildingId = building.BuildingId,
 		MemberIds = affectedMemberIds,
-		RemovedBoxes = sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
+		RemovedBoxes = if getEffectiveEngineMode() == "VoxBreaker" and StructuralDebris.Emit(removedBoxes, boundsCenter)
+			then {} else sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
 		Center = boundsCenter,
 		Origin = boundsCenter,
 		Color = firstColor or Color3.fromRGB(130, 122, 112),
@@ -1045,21 +980,22 @@ local function applyCarveToMember(
 	memberRec: MemberRecord,
 	shape: Types.CarveShape,
 	worldOrigin: Vector3,
-	attacker: Player?
+	attacker: Player?,
+	toolType: string?
 ): boolean
 	local member = memberRec.Data
-	if member.IsFoundation or memberRec.Broken then
+	if member.IsFoundation or memberRec.Broken or isRamToolBlocked(toolType, member.ImmuneToRam) then
 		return false
 	end
 
 	local carveRes = Carve.ApplyShape(member, shape)
-	if carveRes.RemovedCells <= 0 then
-		-- P2-01: feedback imediato em danos parciais (ex.: 1º golpe da Marreta)
-		if carveRes.DamagedCells > 0 then
-			broadcastHitVFX(member, worldOrigin)
-			return true
-		end
+	if carveRes.DamagedCells == 0 then
 		return false
+	end
+	memberRec.LastDamageTool = toolType
+	if carveRes.RemovedCells == 0 then
+		broadcastHitVFX(member, worldOrigin)
+		return true
 	end
 
 	local removedSnapshots: { RemovedBoxSnapshot } = {}
@@ -1075,14 +1011,12 @@ local function applyCarveToMember(
 		})
 	end
 
+	for _, chunkKey in ipairs(carveRes.DirtyChunks) do
+		publishChunkBoxes(memberRec, chunkKey)
+	end
 	for _, cellId in ipairs(carveRes.RemovedCellIds) do
 		onAnchorInvalidatedSignal:Fire(member.MemberId, cellId)
 	end
-
-	for _, chunkKey in ipairs(carveRes.DirtyChunks) do
-		queueChunkPublish(memberRec, chunkKey)
-	end
-
 	local building = buildingsById[member.BuildingId]
 	if building ~= nil then
 		building.LastAttacker = attacker
@@ -1144,64 +1078,6 @@ function DestructionService.ApplyAuthoritativeDamage(
 	end
 
 	local member = memberRec.Data
-	if member.IsFoundation then
-		return false
-	end
-	if isRamToolBlocked(toolType, member.ImmuneToRam) then
-		return false
-	end
-
-	memberRec.LastDamageTool = toolType
-
-	-- Modo experimental OSS (VoxBreaker): evita duas engines destruindo a mesma geometria.
-	if getEffectiveEngineMode() == "VoxBreaker" then
-		local vb = loadVoxBreaker()
-		if vb ~= nil and type(vb.CreateHitbox) == "function" then
-			local createHitbox = vb.CreateHitbox :: (
-				self: { [string]: unknown },
-				size: Vector3,
-				cframe: CFrame,
-				shape: Enum.PartType?,
-				voxelSize: number?,
-				resetTime: number?
-			) -> { BasePart }
-			local size = if toolType == "Sledgehammer"
-				then Vector3.new(3.0, 3.0, 3.0)
-				elseif toolType == "TankCannon" then Vector3.new(10.0, 10.0, 10.0)
-				else Vector3.new(6.0, 6.0, 6.0)
-			local ok = pcall(function()
-				local voxels = createHitbox(vb, size, CFrame.new(impactPos), Enum.PartType.Ball, 2, -1)
-				if type(voxels) == "table" then
-					for _, voxel in ipairs(voxels) do
-						if typeof(voxel) == "Instance" and voxel:IsA("BasePart") then
-							local pooledVoxel = voxel
-							pooledVoxel.Anchored = false
-							pooledVoxel.CanCollide = false
-							pooledVoxel.AssemblyLinearVelocity = Vector3.new(
-								(math.random() - 0.5) * 24,
-								math.random() * 14 + 4,
-								(math.random() - 0.5) * 24
-							)
-							-- Nunca chamar Debris:AddItem em instâncias pertencentes ao pool PartCache do VoxBreaker.
-							task.delay(1.8, function()
-								if pooledVoxel.Parent ~= nil then
-									pooledVoxel.Anchored = true
-									pooledVoxel.Transparency = 1
-									pooledVoxel.CanQuery = false
-									pooledVoxel.CFrame = CFrame.new(0, -10000, 0)
-								end
-							end)
-						end
-					end
-				end
-			end)
-			if ok then
-				broadcastHitVFX(member, impactPos)
-				return true
-			end
-		end
-	end
-
 	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
 	local effectiveDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
 	if toolType == "Sledgehammer" then
@@ -1224,14 +1100,14 @@ function DestructionService.ApplyAuthoritativeDamage(
 			Radius = 1.35,
 			Damage = effectiveDamage,
 			FirstCell = nil,
-		}, impactPos, attacker)
+		}, impactPos, attacker, toolType)
 	elseif toolType == "BreachCharge" then
 		return applyCarveToMember(memberRec, {
 			Kind = "OrientedBox",
 			LocalCFrame = CFrame.new(localCenter),
 			HalfExtents = Vector3.new(3.0, 3.0, 2.2),
 			Damage = math.max(effectiveDamage, 180),
-		}, impactPos, attacker)
+		}, impactPos, attacker, toolType)
 	end
 
 	return applyCarveToMember(memberRec, {
@@ -1240,7 +1116,7 @@ function DestructionService.ApplyAuthoritativeDamage(
 		Radius = if toolType == "TankCannon" then 5.5 else 3.8,
 		Damage = effectiveDamage,
 		MinDamageFactor = 0.45,
-	}, impactPos, attacker)
+	}, impactPos, attacker, toolType)
 end
 
 function DestructionService.ApplyExplosion(
@@ -1276,11 +1152,7 @@ function DestructionService.ApplyExplosion(
 		if memberRec == nil or memberRec.Broken or touchedMembers[memberRec.Data.MemberId] then
 			continue
 		end
-		if isRamToolBlocked(sourceType, memberRec.Data.ImmuneToRam) then
-			continue
-		end
 		touchedMembers[memberRec.Data.MemberId] = true
-		memberRec.LastDamageTool = sourceType or "Explosion"
 		local localCenter = memberRec.Data.OriginCFrame:PointToObjectSpace(origin)
 		applyCarveToMember(memberRec, {
 			Kind = "Sphere",
@@ -1288,28 +1160,11 @@ function DestructionService.ApplyExplosion(
 			Radius = effectiveRadius,
 			Damage = damage,
 			MinDamageFactor = 0.35,
-		}, origin, attacker)
+		}, origin, attacker, sourceType or "Explosion")
 	end
 end
 
-local function stepSupportAndPublish(dt: number)
-	-- 1. Publica chunks sujos atomicamente respeitando orçamento de ~64 alterações/passo (fila O(1))
-	local budget = MAX_PUBLISH_CHANGES_PER_STEP
-	while budget > 0 do
-		local job = dequeueChunkPublish()
-		if job == nil then
-			break
-		end
-		local token = job.MemberRec.Data.MemberId .. "|" .. job.ChunkKey
-		pendingPublishSet[token] = nil
-		local used, published = publishChunkBoxes(job.MemberRec, job.ChunkKey, budget)
-		budget -= used
-		if not published then
-			break
-		end
-	end
-
-	-- 2. Avalia BFS por componentes + cache incremental + janela 0.15s nos prédios afetados ou sob sobrecarga
+local function stepSupport(dt: number)
 	for _, building in pairs(buildingsById) do
 		if building.IsStandalone then
 			continue
@@ -1505,7 +1360,7 @@ function DestructionService.Start()
 	end)
 
 	trove:Connect(RunService.Heartbeat, function(dtObj: unknown)
-		stepSupportAndPublish(dtObj :: number)
+		stepSupport(dtObj :: number)
 	end)
 end
 
@@ -1521,9 +1376,7 @@ function DestructionService.Shutdown()
 	table.clear(partToMemberRecord)
 	table.clear(watchedFolders)
 	table.clear(bakedParts)
-	table.clear(pendingPublishes)
-	pendingReadHead = 1
-	table.clear(pendingPublishSet)
+	StructuralDebris.Clear()
 	table.clear(sledgeCooldowns)
 
 	local trove = serviceTrove
