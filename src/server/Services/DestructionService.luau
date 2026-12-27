@@ -323,7 +323,6 @@ end
 
 -- Swap the canonical mesh without yielding before reporting cell removal.
 local function publishChunkBoxes(memberRec: MemberRecord, chunkKey: ChunkKey)
-
 	local member = memberRec.Data
 	local chunk = member.Chunks[chunkKey]
 	if chunk == nil or memberRec.Broken then
@@ -790,7 +789,8 @@ local function broadcastCarveVFX(member: MemberData, removedBoxes: { RemovedBoxS
 		BuildingId = member.BuildingId,
 		MemberId = member.MemberId,
 		RemovedBoxes = if getEffectiveEngineMode() == "VoxBreaker" and StructuralDebris.Emit(removedBoxes, origin)
-			then {} else sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
+			then {}
+			else sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
 		Center = origin,
 		Origin = origin,
 		Color = member.Color,
@@ -958,8 +958,10 @@ local function collapseDisconnectedIsland(building: BuildingRecord, island: Type
 		eventType = "StructureCollapsed",
 		BuildingId = building.BuildingId,
 		MemberIds = affectedMemberIds,
-		RemovedBoxes = if getEffectiveEngineMode() == "VoxBreaker" and StructuralDebris.Emit(removedBoxes, boundsCenter)
-			then {} else sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
+		RemovedBoxes = if getEffectiveEngineMode() == "VoxBreaker"
+				and StructuralDebris.Emit(removedBoxes, boundsCenter)
+			then {}
+			else sampleBoxSnapshots(removedBoxes, MAX_VFX_BOXES),
 		Center = boundsCenter,
 		Origin = boundsCenter,
 		Color = firstColor or Color3.fromRGB(130, 122, 112),
@@ -1118,7 +1120,11 @@ function DestructionService.ApplyAuthoritativeDamage(
 
 	local member = memberRec.Data
 	local localCenter = member.OriginCFrame:PointToObjectSpace(impactPos)
-	local effectiveDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
+	local baseDamage = if toolType == "Sledgehammer" then SLEDGE_DAMAGE_BY_ROLE[member.Role] else damage
+	-- Balanceamento: preserva ImmuneToRam contra abalroamento, mas projétil de tanque rompe pilares de forma satisfatória.
+	local effectiveDamage = if toolType == "TankCannon" and member.Role == "Pillar"
+		then baseDamage * 1.65
+		else baseDamage
 	if toolType == "Sledgehammer" then
 		local normal = impactNormal
 		if not normal then
@@ -1392,6 +1398,44 @@ function DestructionService.Start()
 			handleClientDamageRequest(playerObj :: Player, rawPayload)
 		end
 	end)
+
+	-- Dano superficial progressivo via disparo canônico do CombatService (sem segunda via de dano).
+	local combatMod = script.Parent:FindFirstChild("CombatService")
+	if combatMod ~= nil and combatMod:IsA("ModuleScript") then
+		local ok, combatSvc = pcall(require, combatMod)
+		if ok and type(combatSvc) == "table" then
+			local signal = (combatSvc :: { [string]: unknown }).OnCanonicalShot
+			if type(signal) == "table" and type((signal :: { [string]: unknown }).Connect) == "function" then
+				local conn = (signal :: {
+					Connect: (
+						self: unknown,
+						fn: (Player, Vector3, Vector3, BasePart?, string) -> ()
+					) -> { Disconnect: (self: unknown) -> () },
+				}):Connect(
+					function(attacker: Player, _origin: Vector3, hitPos: Vector3, hitPart: BasePart?, _weaponId: string)
+						if hitPart == nil then
+							return
+						end
+						local memberRec = partToMemberRecord[hitPart]
+						if memberRec == nil or memberRec.Broken or memberRec.Data.IsFoundation then
+							return
+						end
+						local localCenter = memberRec.Data.OriginCFrame:PointToObjectSpace(hitPos)
+						applyCarveToMember(memberRec, {
+							Kind = "Sphere",
+							CenterLocal = localCenter,
+							Radius = 0.9,
+							Damage = 12,
+							MinDamageFactor = 0.5,
+						}, hitPos, attacker, "Bullet")
+					end
+				)
+				trove:Add(function()
+					conn:Disconnect()
+				end)
+			end
+		end
+	end
 
 	trove:Connect(Players.PlayerRemoving, function(playerObj: unknown)
 		local player = playerObj :: Player
