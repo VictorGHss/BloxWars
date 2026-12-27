@@ -514,6 +514,13 @@ local function worldHit(
 end
 
 resetSectorC()
+local resetEvent = game:GetService("ServerStorage"):FindFirstChild("ConquestResetEvent")
+if not resetEvent then
+	resetEvent = Instance.new("BindableEvent")
+	resetEvent.Name = "ConquestResetEvent"
+	resetEvent.Parent = game:GetService("ServerStorage")
+end
+(resetEvent :: BindableEvent).Event:Connect(resetSectorC)
 ReplicatedStorage.FpsSpike:SetAttribute("ArenaMode", true)
 Combat.Start({
 	SpawnFor = function(player: Player)

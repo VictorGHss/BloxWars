@@ -119,7 +119,12 @@ function Combat.Start(map)
 		if resetting then
 			return
 		end
-		if action == "reset" and map.Reset and player.Parent == Players then
+		if
+			action == "reset"
+			and map.Reset
+			and player.Parent == Players
+			and RunService:IsStudio()
+		then
 			resetting = true
 			clearAllGrapples("ArenaReset")
 			local roster = Players:GetPlayers()
@@ -227,7 +232,11 @@ function Combat.Start(map)
 				local model = part:FindFirstAncestorOfClass("Model")
 				local victim = model and model:FindFirstChildOfClass("Humanoid")
 				if victim then
-					if victim.Health > 0 then
+					local victimPlayer = Players:GetPlayerFromCharacter(model)
+					local isTeammate = victimPlayer
+						and player.Team ~= nil
+						and victimPlayer.Team == player.Team
+					if victim.Health > 0 and not isTeammate then
 						local before = victim.Health
 						victim:TakeDamage(worldTools.SledgePlayerDamage)
 						hit = victim.Health < before
@@ -307,7 +316,11 @@ function Combat.Start(map)
 			local model = part:FindFirstAncestorOfClass("Model")
 			local victim = model and model:FindFirstChildOfClass("Humanoid")
 			if victim then
-				if victim.Health > 0 then
+				local victimPlayer = Players:GetPlayerFromCharacter(model)
+				local isTeammate = victimPlayer
+					and player.Team ~= nil
+					and victimPlayer.Team == player.Team
+				if victim.Health > 0 and not isTeammate then
 					local before = victim.Health
 					victim:TakeDamage(rifle.Damage * rifle.Modifiers.Damage)
 					hit = victim.Health < before

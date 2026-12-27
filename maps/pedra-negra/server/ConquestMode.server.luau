@@ -102,6 +102,10 @@ local function resetMatch()
 		obj.Progress = 0
 		obj.Contested = false
 	end
+	local resetEvent = game:GetService("ServerStorage"):FindFirstChild("ConquestResetEvent")
+	if resetEvent and resetEvent:IsA("BindableEvent") then
+		resetEvent:Fire()
+	end
 	publishState()
 	for _, p in Players:GetPlayers() do
 		task.spawn(function()
