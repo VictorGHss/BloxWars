@@ -18,20 +18,23 @@ local function box(parent, position, size, color)
 	return part
 end
 
-local function paint(parent, member, chunk)
+local function paint(parent, member, chunk, finish)
 	for _, spec in GreedyBoxes.MeshChunk(member, chunk) do
-		box(
+		local collider = box(
 			parent,
 			member.OriginCFrame:PointToWorldSpace(spec.LocalCenter),
 			spec.Size,
 			member.Color
 		)
+		if finish then
+			finish(collider, member)
+		end
 	end
 end
 
 local VoxelMember = {}
 
-function VoxelMember.Create(parent, definition, color)
+function VoxelMember.Create(parent, definition, color, finish)
 	local name, position, size, role = table.unpack(definition)
 	local surface = Instance.new("Folder")
 	surface.Name = name
@@ -63,11 +66,11 @@ function VoxelMember.Create(parent, definition, color)
 		folder.Name = name .. "_" .. key
 		folder.Parent = surface
 		visible[key] = folder
-		paint(folder, member, chunk)
+		paint(folder, member, chunk, finish)
 	end
 	local function repaint(key)
 		visible[key]:ClearAllChildren()
-		paint(visible[key], member, member.Chunks[key])
+		paint(visible[key], member, member.Chunks[key], finish)
 	end
 
 	local function apply(point, radius, damage, localized)
@@ -118,7 +121,7 @@ function VoxelMember.Create(parent, definition, color)
 				end
 			end
 			repaint(key)
-			paint(debrisParent, member, mask)
+			paint(debrisParent, member, mask, finish)
 		end
 	end
 

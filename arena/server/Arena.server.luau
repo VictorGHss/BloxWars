@@ -1,11 +1,14 @@
 local Debris = game:GetService("Debris")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
 if not RunService:IsStudio() then
 	return
 end
 
 local Combat = require(script.Parent.Combat)
+local ArchitectureFinish = require(script.Parent.ArchitectureFinish)
+local finishFor = ArchitectureFinish.Create(ServerStorage.ArchAssets.ModularBuildingKit)
 local VoxelMember = require(script.Parent.VoxelMember)
 local SupportGraph = require(script.Parent.VoxelLegacy.SupportGraph)
 local GridCodec = require(script.Parent.VoxelLegacy.GridCodec)
@@ -148,7 +151,8 @@ local function add(definition, materialKind)
 	elseif matKind == "Metal" then
 		color = Color3.fromRGB(132, 146, 158)
 	end
-	local apply, data, detach = VoxelMember.Create(structure, definition, color)
+	local apply, data, detach =
+		VoxelMember.Create(structure, definition, color, finishFor(definition[1]))
 	members[definition[1]] = { apply = apply, data = data, detach = detach, materialKind = matKind }
 	graphMembers[definition[1]] = data
 end
@@ -184,13 +188,13 @@ local function reset()
 	add({ "PillarCenterEast", Vector3.new(8, 5.5, 11), Vector3.new(3, 11, 3), "Pillar" }, "Brick")
 	add({ "PillarEast", Vector3.new(18, 5.5, 4), Vector3.new(4, 11, 4), "Pillar" }, "Concrete")
 
-	add({ "Platform_W", Vector3.new(-18, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
+	add({ "Platform_W", Vector3.new(-18, SLAB_Y, 7), Vector3.new(11, 1, 16), "Slab" }, "Concrete")
 	add({ "Platform_CW", Vector3.new(-6, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
 	add({ "Platform_CE", Vector3.new(6, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
 	add({ "Platform_E", Vector3.new(18, SLAB_Y, 7), Vector3.new(12, 1, 16), "Slab" }, "Concrete")
 
 	-- Cobertura industrial costeira (telhado acessível + parapeitos)
-	local roofY = SLAB_Y + 11.5
+	local roofY = 22.5
 	add(
 		{ "Roof_W", Vector3.new(-12, roofY, 7), Vector3.new(22, 1, 14), "Slab" },
 		"ReinforcedConcrete"
@@ -205,57 +209,8 @@ local function reset()
 		"Brick"
 	)
 
-	-- Marcadores visuais de pontos de gancho (âncoras costeiras industriais)
-	local trimAmber = part(
-		structure,
-		"GrappleTrim_SW",
-		Vector3.new(-21, SLAB_Y + 1, 0),
-		Vector3.new(2, 1.2, 1.2),
-		amber
-	)
-	trimAmber.Material = Enum.Material.Metal
-	local trimEast = part(
-		structure,
-		"GrappleTrim_NE",
-		Vector3.new(21, SLAB_Y + 1, 14),
-		Vector3.new(2, 1.2, 1.2),
-		amber
-	)
-	trimEast.Material = Enum.Material.Metal
-	local trimRoof = part(
-		structure,
-		"GrappleTrim_Roof",
-		Vector3.new(0, roofY + 3.2, 0),
-		Vector3.new(3, 1.0, 1.0),
-		amber
-	)
-	trimRoof.Material = Enum.Material.Metal
-
 	pane("Glass", 3.65)
 	pane("UpperGlass", 15.65)
-
-	-- Camada arquitetônica cosmética real (PrefabBuilding_C sem colisores invisíveis)
-	local archAssets = game:GetService("ServerStorage"):FindFirstChild("ArchAssets")
-	local prefabC = archAssets and archAssets:FindFirstChild("PrefabBuilding_C")
-	if prefabC and prefabC:IsA("Model") then
-		local cosmeticRef = prefabC:Clone()
-		cosmeticRef.Name = "CoastalRef_PrefabBuilding_C"
-		for _, desc in cosmeticRef:GetDescendants() do
-			if desc:IsA("BasePart") then
-				desc.Anchored = true
-				desc.CanCollide = false
-				desc.CanQuery = false
-				desc.CanTouch = false
-			end
-		end
-		local _, refSize = cosmeticRef:GetBoundingBox()
-		local targetHeight = 26
-		if refSize.Y > 0.1 then
-			cosmeticRef:ScaleTo(cosmeticRef:GetScale() * (targetHeight / refSize.Y))
-		end
-		cosmeticRef:PivotTo(CFrame.new(-36, targetHeight * 0.5, -34))
-		cosmeticRef.Parent = structure
-	end
 
 	-- Bancada experimental de materiais (lado oeste da arena)
 	for _, b in BENCH_DEFS do
@@ -263,7 +218,7 @@ local function reset()
 	end
 	pane("BenchGlass", 3.65, -38, 30, "Glass")
 
-	local foundation = table.clone(graphMembers.Platform)
+	local foundation = table.clone(graphMembers.Platform_W)
 	foundation.MemberId, foundation.Role, foundation.IsFoundation = "Ground", "Foundation", true
 	foundation.OriginCFrame, foundation.Extents, foundation.CellPitch =
 		floor.CFrame, floor.Size, floor.Size
@@ -271,13 +226,28 @@ local function reset()
 	foundation.Chunks = GridCodec.CreateMemberChunks(1, 1, 1)
 	graphMembers.Ground = foundation
 	ports = SupportGraph.BuildContactPorts(graphMembers)
-	arena:SetAttribute("SupportCount", 2)
+	-- The roof rests on the upper walls. Keep the arena-wide rule that facade walls
+	-- do not carry the elevated floor bays while allowing these authored roof contacts.
+	local roofContacts = { Roof_W = graphMembers.Roof_W, Roof_E = graphMembers.Roof_E }
+	for _, definition in definitions do
+		local name = "Upper" .. definition[1]
+		roofContacts[name] = graphMembers[name]
+	end
+	for _, port in SupportGraph.BuildContactPorts(roofContacts) do
+		if
+			string.sub(port.FromMemberId, 1, 5) == "Upper"
+			and string.sub(port.ToMemberId, 1, 5) == "Roof_"
+		then
+			table.insert(ports, port)
+		end
+	end
+	arena:SetAttribute("SupportCount", 4)
 	publish()
 end
 
 local function updateSupports()
 	local count = 0
-	for _, name in { "PillarWest", "PillarEast" } do
+	for _, name in { "PillarWest", "PillarCenterWest", "PillarCenterEast", "PillarEast" } do
 		for _, component in SupportGraph.AnalyzeMember(members[name].data).Components do
 			if component.TouchesBottom and component.TouchesTop then
 				count += 1
@@ -327,7 +297,7 @@ local function collapse()
 		release(model)
 	end
 	local upstairs = structure:FindFirstChild("UpperGlass")
-	if upstairs and SupportGraph.AnalyzeMember(graphMembers.Platform).TotalSolidCells == 0 then
+	if upstairs and SupportGraph.AnalyzeMember(graphMembers.Platform_CE).TotalSolidCells == 0 then
 		local model = Instance.new("Model")
 		model.Name = "DetachedGlass"
 		glass[upstairs] = nil
