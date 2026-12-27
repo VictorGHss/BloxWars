@@ -23,6 +23,18 @@ local WorldTools = {
 	GrappleAirAccel = 32,
 	GrappleGravityScale = 0.55,
 	GrappleReleaseGroundGrace = 0.12,
+
+	-- Granada experimental (ALPHA-03)
+	GrenadeCount = 2,
+	GrenadeFuse = 2.0,
+	GrenadeThrowSpeed = 68,
+	GrenadeUpBoost = 16,
+	GrenadeCooldown = 1.0,
+	GrenadeBlastRadius = 18,
+	GrenadePlayerDamage = 95,
+	GrenadeStructuralDamage = 90,
+	GrenadeStructuralRadius = 6.5,
+	GrenadeExplosionAudio = "rbxassetid://139210252225248",
 }
 
 -- Radial tension and tangential steering adapted from the BloxWars legacy

@@ -11,13 +11,36 @@ function Combat.Start(map)
 	remote.Name = "Combat"
 	local states = {}
 	local activeGrapples = {}
+	local activeGrenades = {}
 	local resetting = false
+
+	local function isFriendly(shooter: Player, targetModel: Model?): boolean
+		if not targetModel or not shooter.Team then
+			return false
+		end
+		local victimPlayer = Players:GetPlayerFromCharacter(targetModel)
+		if victimPlayer and victimPlayer.Team then
+			return victimPlayer.Team == shooter.Team
+		end
+		local botTeam = targetModel:GetAttribute("TeamName")
+		return typeof(botTeam) == "string" and botTeam == shooter.Team.Name
+	end
+
+	local function clearAllGrenades()
+		for _, g in activeGrenades do
+			if g.Parent then
+				g:Destroy()
+			end
+		end
+		table.clear(activeGrenades)
+	end
 
 	local function publish(player, state)
 		player:SetAttribute("Magazine", state.ammo)
 		player:SetAttribute("Reserve", state.reserve)
 		player:SetAttribute("Reloading", state.reloading)
 		player:SetAttribute("Shots", state.shots)
+		player:SetAttribute("Grenades", state.grenades)
 	end
 
 	local function clearGrapple(player, reason)
@@ -50,9 +73,11 @@ function Combat.Start(map)
 				character = character,
 				ammo = rifle.Magazine,
 				reserve = rifle.Reserve,
+				grenades = worldTools.GrenadeCount,
 				nextShot = 0,
 				nextSledge = 0,
 				nextGrapple = 0,
+				nextGrenade = 0,
 				reloading = false,
 				shots = 0,
 			}
@@ -127,6 +152,7 @@ function Combat.Start(map)
 		then
 			resetting = true
 			clearAllGrapples("ArenaReset")
+			clearAllGrenades()
 			local roster = Players:GetPlayers()
 			table.clear(states)
 			map.Reset()
@@ -209,6 +235,112 @@ function Combat.Start(map)
 			return
 		end
 
+		if action == "grenade" then
+			if
+				state.grenades <= 0
+				or now < state.nextGrenade
+				or typeof(direction) ~= "Vector3"
+				or not (math.abs(direction.Magnitude - 1) < 0.05)
+			then
+				return
+			end
+			state.grenades -= 1
+			state.nextGrenade = now + worldTools.GrenadeCooldown
+			publish(player, state)
+
+			local nade = Instance.new("Part")
+			nade.Name = "LiveGrenade"
+			nade.Shape = Enum.PartType.Ball
+			nade.Size = Vector3.new(0.75, 0.75, 0.75)
+			nade.Color = Color3.fromRGB(48, 62, 52)
+			nade.Material = Enum.Material.Metal
+			nade.CFrame = CFrame.new(head.Position + direction.Unit * 2)
+			nade.AssemblyLinearVelocity = direction.Unit * worldTools.GrenadeThrowSpeed
+				+ Vector3.new(0, worldTools.GrenadeUpBoost, 0)
+			nade.Parent = workspace
+			activeGrenades[nade] = nade
+
+			task.delay(worldTools.GrenadeFuse, function()
+				if not activeGrenades[nade] then
+					return
+				end
+				activeGrenades[nade] = nil
+				local blastPos = if nade.Parent then nade.Position else head.Position
+				if nade.Parent then
+					nade:Destroy()
+				end
+
+				-- Dano em área com redução linear por distância (jogadores + bots, sem friendly fire)
+				local blastRadius = worldTools.GrenadeBlastRadius
+				local function damageModel(model: Model)
+					if isFriendly(player, model) then
+						return
+					end
+					local hum = model:FindFirstChildOfClass("Humanoid")
+					local hrp = model:FindFirstChild("HumanoidRootPart")
+					if not hum or not hrp or not hrp:IsA("BasePart") or hum.Health <= 0 then
+						return
+					end
+					local dist = (hrp.Position - blastPos).Magnitude
+					if dist <= blastRadius then
+						local falloff = math.clamp(1 - dist / blastRadius, 0.15, 1)
+						hum:TakeDamage(worldTools.GrenadePlayerDamage * falloff)
+					end
+				end
+
+				for _, targetPlayer in Players:GetPlayers() do
+					if targetPlayer.Character then
+						damageModel(targetPlayer.Character)
+					end
+				end
+				local mapFolder = workspace:FindFirstChild("IlhaDePedraNegra")
+				local botsFolder = mapFolder and mapFolder:FindFirstChild("Bots")
+				if botsFolder then
+					for _, bot in botsFolder:GetChildren() do
+						if bot:IsA("Model") then
+							damageModel(bot)
+						end
+					end
+				end
+
+				-- Dano estrutural agrupado via autoridade única existente
+				if map.WorldHit then
+					local overlap = OverlapParams.new()
+					overlap.FilterType = Enum.RaycastFilterType.Exclude
+					overlap.FilterDescendantsInstances = {}
+					local hitParts = workspace:GetPartBoundsInRadius(
+						blastPos,
+						worldTools.GrenadeStructuralRadius,
+						overlap
+					)
+					local hitModels: { [Instance]: boolean } = {}
+					for _, hp in hitParts do
+						local key = hp.Parent or hp
+						if not hitModels[key] then
+							hitModels[key] = true
+							local delta = hp.Position - blastPos
+							local normal = if delta.Magnitude > 0.01
+								then -delta.Unit
+								else Vector3.yAxis
+							map.WorldHit(
+								{
+									Instance = hp,
+									Position = hp.Position,
+									Normal = normal,
+								},
+								worldTools.GrenadeStructuralDamage,
+								worldTools.GrenadeStructuralRadius,
+								"Grenade"
+							)
+						end
+					end
+				end
+
+				remote:FireAllClients(player, "explode", blastPos, blastRadius)
+			end)
+			return
+		end
+
 		if action == "sledge" then
 			if
 				now < state.nextSledge
@@ -232,11 +364,7 @@ function Combat.Start(map)
 				local model = part:FindFirstAncestorOfClass("Model")
 				local victim = model and model:FindFirstChildOfClass("Humanoid")
 				if victim then
-					local victimPlayer = Players:GetPlayerFromCharacter(model)
-					local isTeammate = victimPlayer
-						and player.Team ~= nil
-						and victimPlayer.Team == player.Team
-					if victim.Health > 0 and not isTeammate then
+					if victim.Health > 0 and not isFriendly(player, model) then
 						local before = victim.Health
 						victim:TakeDamage(worldTools.SledgePlayerDamage)
 						hit = victim.Health < before
@@ -316,11 +444,7 @@ function Combat.Start(map)
 			local model = part:FindFirstAncestorOfClass("Model")
 			local victim = model and model:FindFirstChildOfClass("Humanoid")
 			if victim then
-				local victimPlayer = Players:GetPlayerFromCharacter(model)
-				local isTeammate = victimPlayer
-					and player.Team ~= nil
-					and victimPlayer.Team == player.Team
-				if victim.Health > 0 and not isTeammate then
+				if victim.Health > 0 and not isFriendly(player, model) then
 					local before = victim.Health
 					victim:TakeDamage(rifle.Damage * rifle.Modifiers.Damage)
 					hit = victim.Health < before

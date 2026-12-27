@@ -98,6 +98,7 @@ local equipRifle = action("EquipRifle", { keys.One })
 local equipSledge = action("EquipSledge", { keys.Two, keys.E })
 local grappleAction = action("Grapple", { keys.Q, keys.ButtonL1 })
 local diveAction = action("Dive", { keys.LeftAlt, keys.X, keys.ButtonR3 })
+local grenadeAction = action("Grenade", { keys.G, keys.ButtonR1 })
 local sprintModeToggle = action("SprintMode", { keys.V })
 if shared:GetAttribute("ArenaMode") then
 	local reset = action("ResetArena", { keys.T })
@@ -572,6 +573,16 @@ grappleAction.Pressed:Connect(function()
 	end
 end)
 
+grenadeAction.Pressed:Connect(function()
+	if not active() then
+		return
+	end
+	local camera = workspace.CurrentCamera
+	if camera then
+		remote:FireServer("grenade", camera.CFrame.LookVector)
+	end
+end)
+
 sprint.Pressed:Connect(function()
 	if not active() then
 		return
@@ -815,6 +826,15 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 		removeCable(actor)
 		if actor == player then
 			releaseGrapple()
+		end
+		return
+	elseif kind == "explode" then
+		local pos = arg1
+		local radius = if type(arg2) == "number" then arg2 else 16
+		if typeof(pos) == "Vector3" then
+			spawnImpactBurst(pos, Color3.fromRGB(255, 168, 64), math.min(radius * 0.65, 10))
+			spawnLocalDebris(pos, Color3.fromRGB(120, 118, 112), 14, 0.7)
+			playSound(worldTools.GrenadeExplosionAudio, 0.85, 0.06)
 		end
 		return
 	elseif kind == "sledge" then
@@ -1238,11 +1258,13 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		then "Marreta"
 		elseif reloading then "Recarregando"
 		else "Rifle"
+	local grenades = (player:GetAttribute("Grenades") :: number?) or 0
 	status.Text = string.format(
-		"%s    %02d / %03d    %s",
+		"%s    %02d / %03d    G:%d    %s",
 		currentState,
 		ammo,
 		player:GetAttribute("Reserve") or 0,
+		grenades,
 		toolLabel
 	)
 end)
