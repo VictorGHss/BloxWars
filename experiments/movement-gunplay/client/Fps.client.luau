@@ -237,11 +237,7 @@ local diveDirection = Vector3.zero
 local grappleNeedsLaunch = false
 local movement = Vector3.zero
 local speed = 0
-local recoil = 0
-local recoilPitch = 0
-local recoilPitchVel = 0
-local recoilYaw = 0
-local recoilYawVel = 0
+local cameraOffset = Vector2.zero
 local vmKick = 0
 local vmKickVel = 0
 local aimAlpha = 0
@@ -261,7 +257,9 @@ local function attach(character)
 	humanoid.UseJumpPower = true
 	humanoid.JumpPower = tuning.JumpSpeed
 	stance, prone, sprintToggled = false, false, false
-	slideEnd, slideCooldownUntil, speed, recoil, aimAlpha = 0, 0, 0, 0, 0
+	slideEnd, slideCooldownUntil, speed, aimAlpha = 0, 0, 0, 0
+	cameraOffset = Vector2.zero
+	vmKick, vmKickVel = 0, 0
 	diveActive, diveStartedAt, diveCooldownUntil, diveRecoveryUntil = false, 0, 0, 0
 	movement = Vector3.zero
 	grappleAnchor = nil
@@ -727,10 +725,10 @@ RunService.PreSimulation:Connect(function(dt)
 end)
 
 local unmodifiedCamera
-local presentedCamera
+local lastCamera
 RunService:BindToRenderStep("FpsRestoreCamera", Enum.RenderPriority.Camera.Value - 1, function()
 	local camera = workspace.CurrentCamera
-	if presentedCamera and camera.CFrame == presentedCamera then
+	if camera == lastCamera and unmodifiedCamera then
 		camera.CFrame = unmodifiedCamera
 	end
 end)
@@ -742,56 +740,49 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 	local ammo = player:GetAttribute("Magazine") or 0
 	local reloading = player:GetAttribute("Reloading")
 
+	-- Compose the visible aim before sampling the center ray. A shot kicks the next frame.
+	cameraOffset *= math.exp(-dt * rifle.RecoilRecoveryRate)
+	unmodifiedCamera = camera.CFrame
+	lastCamera = camera
+	camera.CFrame = unmodifiedCamera * CFrame.Angles(cameraOffset.X, cameraOffset.Y, 0)
+	local crosshairCenter = camera.ViewportSize * 0.5
+	local aimRay = camera:ViewportPointToRay(crosshairCenter.X, crosshairCenter.Y)
+
 	if playing and fire:GetState() then
 		if equippedTool == "Sledge" then
 			if now >= nextSledge then
 				nextSledge = now + worldTools.SledgeCooldown
 				sledgeSwingAt = now
-				remote:FireServer("sledge", camera.CFrame.LookVector)
+				remote:FireServer("sledge", aimRay.Direction)
 			end
 		elseif now >= nextShot and ammo > 0 and not reloading then
 			nextShot = now + rifle.Interval + 0.005
 			shotAt = now
-			remote:FireServer("fire", camera.CFrame.LookVector)
+			remote:FireServer("fire", aimRay.Direction, aimRay.Origin)
 			local adsMult = 1 - aimAlpha * (1 - rifle.RecoilADSMultiplier)
 			local pitchKick = rifle.RecoilPitchPerShot * rifle.Modifiers.RecoilVertical * adsMult
 			local yawKick = (math.random() * 2 - 1)
 				* rifle.RecoilYawRange
 				* rifle.Modifiers.RecoilHorizontal
 				* adsMult
-			recoil = math.min(recoil + pitchKick, rifle.RecoilAccumulationCap)
-			recoilPitchVel += pitchKick * rifle.RecoilSpringStiffness * 0.22
-			recoilYawVel += yawKick * rifle.RecoilSpringStiffness * 0.22
-			vmKickVel += 1.0 * rifle.ViewmodelSpringStiffness * 0.14
+			cameraOffset = Vector2.new(
+				math.min(cameraOffset.X + pitchKick, rifle.RecoilAccumulationCap),
+				math.clamp(cameraOffset.Y + yawKick, -0.02, 0.02)
+			)
+			vmKickVel += rifle.ViewmodelSpringStiffness * 0.14
 		end
 	end
-
-	-- Recuperação suave do recoil acumulado após parar de disparar
-	if now - shotAt > rifle.Interval * 1.35 then
-		recoil *= 1 - inputFrame.ExpSmoothAlpha(dt, 1 / rifle.RecoilRecoveryRate)
-	end
-
-	-- Spring amortecida para câmera (altera efetivamente a direção da mira)
-	local k = rifle.RecoilSpringStiffness
-	local d = rifle.RecoilSpringDamping
-	recoilPitchVel += ((recoil - recoilPitch) * k - recoilPitchVel * d) * dt
-	recoilPitch = math.clamp(recoilPitch + recoilPitchVel * dt, -0.05, rifle.RecoilAccumulationCap)
-	recoilYawVel += ((0 - recoilYaw) * k - recoilYawVel * d) * dt
-	recoilYaw = math.clamp(recoilYaw + recoilYawVel * dt, -0.08, 0.08)
-
 	-- Spring independente para o viewmodel
 	local vk = rifle.ViewmodelSpringStiffness
 	local vd = rifle.ViewmodelSpringDamping
-	vmKickVel += ((0 - vmKick) * vk - vmKickVel * vd) * dt
-	vmKick = math.clamp(vmKick + vmKickVel * dt, -0.25, 1.5)
+	local visualDt = math.min(dt, 1 / 30)
+	vmKickVel += ((0 - vmKick) * vk - vmKickVel * vd) * visualDt
+	vmKick = math.clamp(vmKick + vmKickVel * visualDt, -0.25, 1.5)
 
 	aimAlpha += ((aiming and 1 or 0) - aimAlpha) * inputFrame.ExpSmoothAlpha(
 		dt,
 		(rifle.AimDuration * rifle.Modifiers.AimDuration) / 3
 	)
-	unmodifiedCamera = camera.CFrame
-	camera.CFrame *= CFrame.Angles(recoilPitch, recoilYaw, 0)
-	presentedCamera = camera.CFrame
 	camera.FieldOfView = rifle.HipFOV
 		+ (rifle.AimFOV - rifle.HipFOV) * aimAlpha
 		+ (currentState == "Sprint" and rifle.SprintFOVBoost or 0)

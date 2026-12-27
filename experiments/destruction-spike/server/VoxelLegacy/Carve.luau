@@ -139,7 +139,7 @@ function Carve.ApplyShape(member: MemberData, shape: CarveShape): CarveResult
 				for gx = minGX, maxGX do
 					local cellCenter = GridCodec.GetCellLocalBounds(member, gx, gy, gz)
 					local dist = (cellCenter - shape.CenterLocal).Magnitude
-					if dist <= r + cellHalfMag * 0.35 then
+					if dist <= (if shape.StrictRadius then r else r + cellHalfMag * 0.35) then
 						local norm = math.clamp(dist / r, 0, 1)
 						local factor = 1 - norm * (1 - minFactor)
 						applyToCell(gx, gy, gz, shape.Damage * factor)

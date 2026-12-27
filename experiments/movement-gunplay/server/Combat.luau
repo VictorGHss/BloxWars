@@ -113,7 +113,7 @@ function Combat.Start(map)
 		end
 	end)
 
-	remote.OnServerEvent:Connect(function(player, action, direction)
+	remote.OnServerEvent:Connect(function(player, action, direction, eye)
 		if resetting then
 			return
 		end
@@ -268,14 +268,27 @@ function Combat.Start(map)
 		then
 			return
 		end
+		local params = RaycastParams.new()
+		params.FilterDescendantsInstances = { character }
+		local origin = head.Position
+		if eye ~= nil then
+			if typeof(eye) ~= "Vector3" then
+				return
+			end
+			local offset = eye - origin
+			if not (offset.Magnitude <= 2.5) then
+				return
+			end
+			if offset.Magnitude > 0.02 and workspace:Raycast(origin, offset, params) then
+				return
+			end
+			origin = eye
+		end
 		state.nextShot = now + rifle.Interval - 0.005
 		state.ammo -= 1
 		state.shots += 1
 		publish(player, state)
 
-		local params = RaycastParams.new()
-		params.FilterDescendantsInstances = { character }
-		local origin = head.Position
 		local result = workspace:Raycast(origin, direction.Unit * rifle.Range, params)
 		local endpoint = result and result.Position or origin + direction.Unit * rifle.Range
 		local hit = false

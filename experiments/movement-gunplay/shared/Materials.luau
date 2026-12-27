@@ -33,7 +33,7 @@ local Materials: { [string]: MaterialStats } = {
 	Concrete = {
 		DisplayName = "Concreto",
 		RifleMultiplier = 1.0, -- 5 dmg por tiro (~5.6x menor que 28)
-		SledgeMultiplier = 1.0, -- Marreta preservada forte (48 dmg)
+		SledgeMultiplier = 1.0,
 		RadiusMultiplier = 1.0,
 		ImpactColor = Color3.fromRGB(162, 174, 182),
 	},

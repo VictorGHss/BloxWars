@@ -21,13 +21,11 @@ local Rifle = {
 	SprintFOVBoost = 3,
 
 	-- Recoil de câmera (altera efetivamente a direção da mira)
-	RecoilPitchPerShot = 0.024, -- radianos por disparo (~1.38° vertical)
-	RecoilYawRange = 0.008, -- variação horizontal controlada (~±0.46°)
-	RecoilAccumulationCap = 0.24, -- limite máximo de acumulação em fogo automático
+	RecoilPitchPerShot = 0.013,
+	RecoilYawRange = 0.004,
+	RecoilAccumulationCap = 0.075,
 	RecoilADSMultiplier = 0.72, -- mais controlável em ADS
-	RecoilSpringStiffness = 140,
-	RecoilSpringDamping = 20,
-	RecoilRecoveryRate = 7.5, -- recuperação suave ao parar de disparar
+	RecoilRecoveryRate = 9.5,
 
 	-- Recoil visual independente no viewmodel
 	ViewmodelKickBack = 0.14,

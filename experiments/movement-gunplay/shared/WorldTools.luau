@@ -5,8 +5,8 @@ local WorldTools = {
 	SledgeRange = 8.5,
 	SledgeCooldown = 0.65,
 	SledgeSwingDuration = 0.44,
-	SledgeDamage = 48,
-	SledgeRadius = 3.8,
+	SledgeDamage = 34,
+	SledgeRadius = 1.85,
 	SledgePlayerDamage = 45,
 
 	-- Gancho vertical (mobilidade alternativa para 2º pavimento)

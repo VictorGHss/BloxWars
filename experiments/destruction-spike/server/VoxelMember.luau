@@ -1,7 +1,7 @@
 local Carve = require(script.Parent.VoxelLegacy.Carve)
 local GridCodec = require(script.Parent.VoxelLegacy.GridCodec)
 local GreedyBoxes = require(script.Parent.VoxelLegacy.GreedyBoxes)
-local SupportGraph = require(script.Parent.VoxelLegacy.SupportGraph)
+local CHUNK_SIZE = GridCodec.CHUNK_SIZE
 local MATERIAL = Enum.Material.Concrete
 
 local function box(parent, position, size, color)
@@ -27,48 +27,6 @@ local function paint(parent, member, chunk)
 			member.Color
 		)
 	end
-end
-
-local function detachUnsupportedIslands(member)
-	if member.Role ~= "Wall" and member.Role ~= "Pillar" then
-		return 0, {}
-	end
-	local analysis = SupportGraph.AnalyzeMember(member)
-	if analysis.ComponentCount <= 1 then
-		local single = analysis.Components[1]
-		if not single or single.TouchesBottom then
-			return 0, {}
-		end
-	end
-	local dirty = {}
-	local detachedCount = 0
-	for _, comp in analysis.Components do
-		if not comp.TouchesBottom then
-			for _, cellId in comp.CellIds do
-				local gx, gy, gz = GridCodec.UnpackCellId(cellId)
-				local cx, cy, cz = GridCodec.CellToChunkCoords(gx, gy, gz)
-				local key = GridCodec.ChunkKey(cx, cy, cz)
-				local chunk = member.Chunks[key]
-				if chunk then
-					local lx, ly, lz = GridCodec.CellToLocalCoords(gx, gy, gz)
-					local idx = GridCodec.LocalIndex(lx, ly, lz)
-					local curHP = GridCodec.GetCellHP(chunk, idx)
-					if curHP > 0 then
-						GridCodec.SetCellHP(chunk, idx, 0)
-						chunk.SolidCount -= 1
-						chunk.Revision += 1
-						dirty[key] = true
-						detachedCount += 1
-					end
-				end
-			end
-		end
-	end
-	local dirtyList = {}
-	for key in dirty do
-		table.insert(dirtyList, key)
-	end
-	return detachedCount, dirtyList
 end
 
 local VoxelMember = {}
@@ -107,34 +65,64 @@ function VoxelMember.Create(parent, definition, color)
 		visible[key] = folder
 		paint(folder, member, chunk)
 	end
-	return function(point, radius, damage)
+	local function repaint(key)
+		visible[key]:ClearAllChildren()
+		paint(visible[key], member, member.Chunks[key])
+	end
+
+	local function apply(point, radius, damage, localized)
 		local result = Carve.ApplyShape(member, {
 			Kind = "Sphere",
 			CenterLocal = member.OriginCFrame:PointToObjectSpace(point),
 			Radius = radius,
 			Damage = damage,
-			MinDamageFactor = 0.65,
+			MinDamageFactor = if localized then 0.24 else 0.65,
+			StrictRadius = localized,
 		})
-		local dirtySet = {}
 		for _, key in result.DirtyChunks do
-			dirtySet[key] = true
+			repaint(key)
 		end
-		local detached = 0
-		if result.RemovedCells > 0 then
-			local extraDetached, extraDirty = detachUnsupportedIslands(member)
-			detached = extraDetached
-			for _, key in extraDirty do
-				dirtySet[key] = true
+		return result
+	end
+
+	local function detach(cellIds, debrisParent)
+		-- Mesh exactly the removed voxels, independently of the old static collider boxes.
+		local selectedByChunk = {}
+		for _, cellId in cellIds do
+			local x, y, z = GridCodec.UnpackCellId(member, cellId)
+			local key = GridCodec.MakeChunkKey(x // CHUNK_SIZE, y // CHUNK_SIZE, z // CHUNK_SIZE)
+			local lx, ly, lz = x % CHUNK_SIZE, y % CHUNK_SIZE, z % CHUNK_SIZE
+			local chunk = member.Chunks[key]
+			if GridCodec.ForceClearCell(chunk, lx, ly, lz, member.MaxCellHP) then
+				local selected = selectedByChunk[key]
+				if not selected then
+					selected = {}
+					selectedByChunk[key] = selected
+				end
+				selected[GridCodec.LocalCellIndex(lx, ly, lz)] = true
 			end
 		end
-		for key in dirtySet do
-			visible[key]:ClearAllChildren()
-			paint(visible[key], member, member.Chunks[key])
+		for key, selected in selectedByChunk do
+			local live = member.Chunks[key]
+			local mask = table.clone(live)
+			mask.State = "Intact"
+			mask.Occupancy, mask.Health = nil, nil
+			mask.SolidCount = mask.SizeX * mask.SizeY * mask.SizeZ
+			for z = 0, mask.SizeZ - 1 do
+				for y = 0, mask.SizeY - 1 do
+					for x = 0, mask.SizeX - 1 do
+						if not selected[GridCodec.LocalCellIndex(x, y, z)] then
+							GridCodec.ForceClearCell(mask, x, y, z, member.MaxCellHP)
+						end
+					end
+				end
+			end
+			repaint(key)
+			paint(debrisParent, member, mask)
 		end
-		result.DetachedCells = detached
-		return result
-	end,
-		member
+	end
+
+	return apply, member, detach
 end
 
 return VoxelMember

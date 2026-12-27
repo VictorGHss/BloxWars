@@ -1,3 +1,4 @@
+local Debris = game:GetService("Debris")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 if not RunService:IsStudio() then
@@ -7,6 +8,7 @@ end
 local Combat = require(script.Parent.Combat)
 local VoxelMember = require(script.Parent.VoxelMember)
 local SupportGraph = require(script.Parent.VoxelLegacy.SupportGraph)
+local GridCodec = require(script.Parent.VoxelLegacy.GridCodec)
 local Materials = require(ReplicatedStorage:WaitForChild("FpsSpike"):WaitForChild("Materials"))
 
 local GLASS_HEALTH = 36
@@ -26,6 +28,14 @@ local structure = Instance.new("Folder")
 structure.Name = "Structure"
 structure.Parent = arena
 
+local falling = Instance.new("Folder")
+falling.Name = "Falling"
+falling.Parent = arena
+
+local marks = Instance.new("Folder")
+marks.Name = "DamageMarks"
+marks.Parent = arena
+
 local function part(parent, name, position, size, color, spawn)
 	local block = if spawn then Instance.new("SpawnLocation") else Instance.new("Part")
 	block.Name = name
@@ -41,7 +51,7 @@ local function part(parent, name, position, size, color, spawn)
 end
 
 local ground = Color3.fromRGB(57, 68, 72)
-part(fixed, "Floor", Vector3.new(0, -1, 5), Vector3.new(100, 2, 90), ground)
+local floor = part(fixed, "Floor", Vector3.new(0, -1, 5), Vector3.new(100, 2, 90), ground)
 local north =
 	part(fixed, "NorthSpawn", Vector3.new(-6, 0.3, 30), Vector3.new(6, 0.6, 6), teal, true)
 local south =
@@ -84,6 +94,9 @@ local definitions = {
 local members = {}
 local glass = {}
 local revision = 0
+local graphMembers = {}
+local ports
+local detachedCells = 0
 
 local function pane(name, y, posX, posZ, matName)
 	local block = part(
@@ -110,7 +123,11 @@ local function publish()
 	revision += 1
 	arena:SetAttribute("Colliders", alive)
 	arena:SetAttribute("GlassIntact", structure:FindFirstChild("Glass") ~= nil)
-	arena:SetAttribute("UpperStanding", members.Platform ~= nil)
+	arena:SetAttribute(
+		"UpperStanding",
+		SupportGraph.AnalyzeMember(graphMembers.Platform).TotalSolidCells > 0
+	)
+	arena:SetAttribute("DetachedCells", detachedCells)
 	arena:SetAttribute("Revision", revision)
 end
 
@@ -126,8 +143,9 @@ local function add(definition, materialKind)
 	elseif matKind == "Metal" then
 		color = Color3.fromRGB(132, 146, 158)
 	end
-	local apply, data = VoxelMember.Create(structure, definition, color)
-	members[definition[1]] = { apply = apply, data = data, materialKind = matKind }
+	local apply, data, detach = VoxelMember.Create(structure, definition, color)
+	members[definition[1]] = { apply = apply, data = data, detach = detach, materialKind = matKind }
+	graphMembers[definition[1]] = data
 end
 
 local BENCH_DEFS = {
@@ -140,6 +158,10 @@ local BENCH_DEFS = {
 
 local function reset()
 	structure:ClearAllChildren()
+	falling:ClearAllChildren()
+	marks:ClearAllChildren()
+	table.clear(graphMembers)
+	detachedCells = 0
 	table.clear(members)
 	table.clear(glass)
 	for _, definition in definitions do
@@ -163,6 +185,14 @@ local function reset()
 	end
 	pane("BenchGlass", 3.65, -38, 30, "Glass")
 
+	local foundation = table.clone(graphMembers.Platform)
+	foundation.MemberId, foundation.Role, foundation.IsFoundation = "Ground", "Foundation", true
+	foundation.OriginCFrame, foundation.Extents, foundation.CellPitch =
+		floor.CFrame, floor.Size, floor.Size
+	foundation.GridX, foundation.GridY, foundation.GridZ = 1, 1, 1
+	foundation.Chunks = GridCodec.CreateMemberChunks(1, 1, 1)
+	graphMembers.Ground = foundation
+	ports = SupportGraph.BuildContactPorts(graphMembers)
 	arena:SetAttribute("SupportCount", 2)
 	publish()
 end
@@ -178,17 +208,98 @@ local function updateSupports()
 		end
 	end
 	arena:SetAttribute("SupportCount", count)
-	if count == 0 and members.Platform then
-		for _, child in structure:GetChildren() do
-			if child.Name == "Platform" or string.sub(child.Name, 1, 5) == "Upper" then
-				members[child.Name] = nil
-				glass[child] = nil
-				child:Destroy()
-			end
+end
+
+local function release(model)
+	local primary
+	for _, fragment in model:GetChildren() do
+		fragment.CanCollide = false
+		fragment.CanQuery = false
+		fragment.CanTouch = false
+		if primary then
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0, weld.Part1 = primary, fragment
+			weld.Parent = primary
+		else
+			primary = fragment
+		end
+	end
+	if not primary then
+		model:Destroy()
+		return
+	end
+	for _, fragment in model:GetChildren() do
+		fragment.Anchored = false
+	end
+	model.Parent = falling
+	primary:SetNetworkOwner(nil)
+	primary.AssemblyAngularVelocity = Vector3.new(0.7, 0.18, 0.32)
+	Debris:AddItem(model, 1.6)
+end
+
+local function collapse()
+	local evaluation = SupportGraph.EvaluateBuilding(graphMembers, ports, {}, {}, 0)
+	for _, island in evaluation.DisconnectedIslands do
+		local model = Instance.new("Model")
+		model.Name = "Detached"
+		for name, cells in island.CellsByMember do
+			members[name].detach(cells, model)
+		end
+		detachedCells += island.TotalSolidCells
+		release(model)
+	end
+	local upstairs = structure:FindFirstChild("UpperGlass")
+	if upstairs and SupportGraph.AnalyzeMember(graphMembers.Platform).TotalSolidCells == 0 then
+		local model = Instance.new("Model")
+		model.Name = "DetachedGlass"
+		glass[upstairs] = nil
+		upstairs.Parent = model
+		release(model)
+	end
+	updateSupports()
+end
+
+local function refreshMarks()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = { structure }
+	for _, mark in marks:GetChildren() do
+		local normal = mark.CFrame.RightVector
+		if not workspace:Raycast(mark.Position + normal * 0.08, -normal * 0.16, params) then
+			mark:Destroy()
 		end
 	end
 end
 
+local function markImpact(folder, impact, damage)
+	local p, n = impact.Position, impact.Normal
+	local mark
+	for _, existing in marks:GetChildren() do
+		if
+			existing:GetAttribute("Member") == folder.Name
+			and existing.CFrame.RightVector:Dot(n) > 0.99
+			and (existing.Position - p).Magnitude < 0.6
+		then
+			mark = existing
+			break
+		end
+	end
+	local damageSoFar = (mark and mark:GetAttribute("SurfaceDamage") or 0) + damage
+	if not mark then
+		local up = if math.abs(n.Y) > 0.9 then Vector3.xAxis else Vector3.yAxis
+		local tangent = (up - n * up:Dot(n)).Unit
+		mark =
+			part(marks, "SledgeScar", p, Vector3.new(0.02, 0.6, 0.47), Color3.fromRGB(42, 39, 36))
+		mark.Shape = Enum.PartType.Cylinder
+		mark.CFrame = CFrame.fromMatrix(p + n * 0.012, n, tangent)
+		mark.CanCollide, mark.CanQuery, mark.CanTouch = false, false, false
+		mark:SetAttribute("Member", folder.Name)
+	end
+	local wear = math.clamp(damageSoFar / 100, 0, 1)
+	mark:SetAttribute("SurfaceDamage", damageSoFar)
+	mark.Transparency = 0.64 - 0.47 * wear
+	mark.Size = Vector3.new(0.02, 0.4 + wear * 0.76, 0.3 + wear * 0.58)
+end
 local function worldHit(impact, baseDamage, baseRadius, sourceKind)
 	local collider = impact.Instance
 	if glass[collider] then
@@ -231,12 +342,16 @@ local function worldHit(impact, baseDamage, baseRadius, sourceKind)
 		+ math.abs(normal.Y) * size.Y
 		+ math.abs(normal.Z) * size.Z
 	) * 0.5
+	local localized = sourceKind == "Sledge"
+	local inset = if localized then math.min(depth, 0.52) else math.min(depth, 1.75)
 	local result =
-		member.apply(impact.Position - normal * math.min(depth, 1.75), finalRadius, finalDamage)
+		member.apply(impact.Position - normal * inset, finalRadius, finalDamage, localized)
+	if localized and result.DamagedCells > 0 then
+		markImpact(folder, impact, finalDamage)
+	end
 	if result.RemovedCells > 0 then
-		if member.data.Role == "Pillar" then
-			updateSupports()
-		end
+		collapse()
+		refreshMarks()
 		publish()
 	end
 	return result.DamagedCells > 0, matKind

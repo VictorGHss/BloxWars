@@ -75,6 +75,7 @@ export type SphereCarveShape = {
 	Radius: number,
 	Damage: number,
 	MinDamageFactor: number?,
+	StrictRadius: boolean?,
 }
 
 export type OrientedBoxCarveShape = {
