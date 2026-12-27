@@ -14,15 +14,13 @@ Este documento registra bibliotecas open-source avaliadas e integradas para dest
   - `src/shared/ThirdParty/VoxBreaker/Table.luau` (de `PartCacheTable.lua`)
   - `src/shared/ThirdParty/VoxBreaker/LICENSE`
 - **Motivo da escolha:** licen├ºa MIT expl├¡cita, zero depend├¬ncias externas, `PartCache` embutido para pooling de fragmentos, integra├º├úo direta com Rojo e API simples de hitbox voxel (`CreateHitbox` / `VoxelizePart`).
-- **Altera├º├Áes locais:** nenhuma altera├º├úo funcional nos arquivos vendorizados; apenas renomea├º├úo para conven├º├úo Rojo (`.luau`, `init.luau`, `Table.luau`). O m├│dulo ├® acionado via adaptador altern├ível em `src/server/Services/DestructionService.luau` (`SetEngineMode("VoxBreaker" | "Legacy")`).
-
-## Avaliados e N├úo Integrados
+- **Alterações locais:** `PartCache.luau` resolve `Table` via `script.Parent` porque o Rojo mapeia os módulos como irmãos. `CreateHitbox` aceita um contêiner opcional para manter os fragmentos na arena e preservar suas dimensões nesse modo.
 
 ### Vex-2.0 (`qrisquinn/Vex-2.0`)
-- **Reposit├│rio:** https://github.com/qrisquinn/Vex-2.0
-- **Commit upstream:** `7d3d25d7b1502ce0e843b64fcb06fc6265eea3d4` (2025-10-19)
-- **Licen├ºa:** MIT
-- **Motivo:** alternativa vi├ível e bem documentada, mantida como segunda op├º├úo caso `VoxBreaker` apresente gargalo em stress test 32 jogadores.
+- Upstream: https://github.com/qrisquinn/Vex-2.0/tree/7d3d25d7b1502ce0e843b64fcb06fc6265eea3d4
+- Licença MIT, Copyright (c) 2025 qrisquinn. Aviso integral em `src/shared/ThirdParty/Vex/LICENSE`. Cinco módulos upstream mapeados com os nomes Rojo. Seleção localizada de painéis pela demo.
+
+## Avaliados e Não Integrados
 
 ### Shatterbox (`azavier-a/Shatterbox`)
 - **Reposit├│rio:** https://github.com/azavier-a/Shatterbox

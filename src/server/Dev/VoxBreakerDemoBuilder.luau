@@ -9,7 +9,7 @@ local Workspace = game:GetService("Workspace")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local ThirdParty = Shared:WaitForChild("ThirdParty")
-local VoxBreaker = require(ThirdParty:WaitForChild("VoxBreaker")) :: { [string]: unknown }
+local VoxBreaker = require(ThirdParty:WaitForChild("VoxBreaker")) :: any
 
 export type ImpactSize = "Small" | "Medium" | "Large"
 
@@ -44,19 +44,13 @@ local function makePart(
 	return part
 end
 
-function VoxBreakerDemoBuilder.Clear()
-	local existing = Workspace:FindFirstChild(DEMO_FOLDER_NAME)
-	if existing ~= nil then
-		existing:Destroy()
+function VoxBreakerDemoBuilder.Build(origin: Vector3?, folderName: string?): Folder
+	if folderName == nil then
+		VoxBreakerDemoBuilder.Clear()
 	end
-end
-
-function VoxBreakerDemoBuilder.Build(origin: Vector3?): Folder
-	VoxBreakerDemoBuilder.Clear()
-
 	local base = origin or Vector3.new(160, 1, 0)
 	local root = Instance.new("Folder")
-	root.Name = DEMO_FOLDER_NAME
+	root.Name = folderName or DEMO_FOLDER_NAME
 	root.Parent = Workspace
 
 	-- 1. Parede simples
@@ -176,50 +170,76 @@ function VoxBreakerDemoBuilder.Build(origin: Vector3?): Folder
 		bModel
 	)
 
-	print(string.format("[VoxBreakerDemo] Built isolated arena at (%.1f, %.1f, %.1f)", base.X, base.Y, base.Z))
+	print(string.format("[%s] Built isolated arena at (%.1f, %.1f, %.1f)", root.Name, base.X, base.Y, base.Z))
 	return root
 end
 
-function VoxBreakerDemoBuilder.Impact(position: Vector3, sizeKey: ImpactSize): number
-	local createHitbox = VoxBreaker.CreateHitbox :: ((
-		self: { [string]: unknown },
-		size: Vector3,
-		cframe: CFrame,
-		shape: Enum.PartType?,
-		voxelSize: number?,
-		resetTime: number?
-	) -> { BasePart })?
-	if type(createHitbox) ~= "function" then
-		warn("[VoxBreakerDemo] VoxBreaker.CreateHitbox indisponível.")
-		return 0
-	end
+local debris = Instance.new("Folder")
+debris.Name = "VoxBreakerDemoDebris"
 
-	local hitboxSize = IMPACT_SIZES[sizeKey] or IMPACT_SIZES.Medium
-	local voxels = createHitbox(VoxBreaker, hitboxSize, CFrame.new(position), Enum.PartType.Ball, 2, -1)
-	local count = 0
-	if type(voxels) == "table" then
-		for _, voxel in ipairs(voxels) do
-			if typeof(voxel) == "Instance" and voxel:IsA("BasePart") then
-				count += 1
-				local pooled = voxel
-				pooled.Anchored = false
-				pooled.CanCollide = false
-				pooled.AssemblyLinearVelocity =
-					Vector3.new((math.random() - 0.5) * 20, math.random() * 12 + 4, (math.random() - 0.5) * 20)
-				task.delay(1.8, function()
-					if pooled.Parent ~= nil then
-						pooled.Anchored = true
-						pooled.Transparency = 1
-						pooled.CanQuery = false
-						pooled.CFrame = CFrame.new(0, -10000, 0)
-					end
-				end)
+local leases: { [BasePart]: {} } = {}
+
+local function release(voxel: BasePart)
+	leases[voxel] = nil
+	voxel.CanCollide = false
+	voxel.CanTouch = false
+	voxel.CanQuery = false
+	voxel.AssemblyLinearVelocity = Vector3.zero
+	voxel.AssemblyAngularVelocity = Vector3.zero
+	voxel:ClearAllChildren()
+	for name in voxel:GetAttributes() do
+		voxel:SetAttribute(name, nil)
+	end
+	if VoxBreaker:ReturnPart(voxel) then
+		-- Detach the returned part before the old arena can be destroyed.
+		voxel.Parent = nil
+	end
+end
+
+function VoxBreakerDemoBuilder.Clear()
+	for _, part in debris:GetChildren() do
+		release(part :: BasePart)
+	end
+	local root = Workspace:FindFirstChild(DEMO_FOLDER_NAME)
+	if root then
+		for _, part in root:GetDescendants() do
+			if part:IsA("BasePart") then
+				release(part)
 			end
 		end
+		root:Destroy()
 	end
+end
 
-	print(string.format("[VoxBreakerDemo] Engine=VoxBreaker Size=%s Voxels=%d", sizeKey, count))
-	return count
+VoxBreakerDemoBuilder.ImpactSizes = IMPACT_SIZES
+
+function VoxBreakerDemoBuilder.Impact(position: Vector3, sizeKey: ImpactSize): number
+	local root = Workspace:FindFirstChild(DEMO_FOLDER_NAME)
+	if not root then
+		return 0
+	end
+	local filter = OverlapParams.new()
+	filter.FilterType = Enum.RaycastFilterType.Include
+	filter.FilterDescendantsInstances = { root }
+	local voxels = VoxBreaker:CreateHitbox(IMPACT_SIZES[sizeKey], CFrame.new(position), Enum.PartType.Ball, 2, -1, filter, root)
+	for _, voxel in voxels do
+		local lease = {}
+		leases[voxel] = lease
+		debris.Parent = Workspace
+		voxel.Parent = debris
+		voxel.CanCollide = false
+		voxel.CanTouch = false
+		voxel.CanQuery = false
+		voxel.Anchored = false
+		voxel:SetNetworkOwner(nil)
+		voxel.AssemblyLinearVelocity = Vector3.new(math.random(-8, 8), 14, 15)
+		task.delay(0.8, function()
+			if leases[voxel] == lease then
+				release(voxel)
+			end
+		end)
+	end
+	return #voxels
 end
 
 return table.freeze(VoxBreakerDemoBuilder)

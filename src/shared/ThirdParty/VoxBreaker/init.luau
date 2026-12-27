@@ -343,7 +343,7 @@ local function getLargestAxis(part : Part)  --Returns Largest Axis of Part size
 	return math.max(part.Size.X, part.Size.Y, part.Size.Z)
 end
 
-local function CutPartinHalf(block : Part, TimeToReset : number) --Cuts part into two evenly shaped pieces.
+local function CutPartinHalf(block : Part, TimeToReset : number, holderParent: Instance?) --Cuts part into two evenly shaped pieces.
 	local partTable:{Part} = {} --Table of parts to be returned
 	local bipolarVectorSet = {} --Offset on where to place halves
 
@@ -385,7 +385,7 @@ local function CutPartinHalf(block : Part, TimeToReset : number) --Cuts part int
 	else
 		model = Instance.new("Model")
 		model.Name = "VoxelHolder"
-		model.Parent = voxelFolder
+		model.Parent = holderParent or voxelFolder
 		model:SetAttribute("VoxelHolder",true)
 	end
 
@@ -526,7 +526,7 @@ local function GetTableMode(Table:{Part})
 end
 
 
-local function DivideBlock(block : Part, MinimumVoxelSize : number, Parent : Instance, TimeToReset : number) --Divides part into evenly shaped cubes.
+local function DivideBlock(block : Part, MinimumVoxelSize : number, Parent : Instance, TimeToReset : number, holderParent: Instance?) --Divides part into evenly shaped cubes.
 	--MinimumvVoxelSize Parameter is used to describe the minimum possible size that the parts can be divided. To avoid confusion, this is not the size that the parts will be divided into, but rather the minimum allowed
 	--You CANNOT change the size of the resulting parts. They are dependent on the size of the original part.
 
@@ -536,7 +536,7 @@ local function DivideBlock(block : Part, MinimumVoxelSize : number, Parent : Ins
 
 	if block.Size.X > minimum or block.Size.Y > minimum or block.Size.Z > minimum then
 		if partCanSubdivide(block) then --If part is rectangular then it is cut in half, otherwise it is divided into cubes.
-			partTable = CutPartinHalf(block,TimeToReset)
+			partTable = CutPartinHalf(block,TimeToReset,holderParent)
 
 		else
 			local model 
@@ -545,7 +545,7 @@ local function DivideBlock(block : Part, MinimumVoxelSize : number, Parent : Ins
 			else
 				model = Instance.new("Model")
 				model.Name = "VoxelHolder"
-				model.Parent = voxelFolder
+				model.Parent = holderParent or voxelFolder
 				model:SetAttribute("VoxelHolder",true)
 			end
 
@@ -994,7 +994,7 @@ function VoxBreaker:VoxelizePart(Part : Part, MinimumVoxelSize : number, TimeToR
 	return parts
 end
 
-function VoxBreaker:CreateHitbox(Size : Vector3 | string, Cframe : CFrame , Shape : Enum.PartType|MeshPart , MinimumVoxelSize : number , TimeToReset : number, Params : OverlapParams) --Creates one hitbox which divides any applicable parts that are touching it. 
+function VoxBreaker:CreateHitbox(Size : Vector3 | string, Cframe : CFrame , Shape : Enum.PartType|MeshPart , MinimumVoxelSize : number , TimeToReset : number, Params : OverlapParams, holderParent: Instance?) --Creates one hitbox which divides any applicable parts that are touching it.
 	--If the TimeToReset parameter is less than 0, then the parts will not reset.
 
 
@@ -1068,7 +1068,7 @@ function VoxBreaker:CreateHitbox(Size : Vector3 | string, Cframe : CFrame , Shap
 			for i, v in pairs(partTable) do
 				if v:IsA("Part") and v:GetAttribute(TagName) then
 
-					DivideBlock( v , minimum , nil , timetoreset)
+					DivideBlock( v , minimum , nil , timetoreset, holderParent)
 
 				end
 			end
@@ -1077,7 +1077,7 @@ function VoxBreaker:CreateHitbox(Size : Vector3 | string, Cframe : CFrame , Shap
 	until check == true
 
 
-	if PartCacheEnabled then
+	if PartCacheEnabled and not holderParent then
 		local mode = GetTableMode(partTable)
 		for i,v in pairs(partTable) do
 			v.Size = mode
@@ -1395,7 +1395,8 @@ end
 
 function VoxBreaker:ReturnPart(Part:Part) --Returns Part to PartCache
 	if cache and table.find(cache.InUse,Part) then
-		cache:ReturnPart(Part)	
+		cache:ReturnPart(Part)
+		return true
 	else
 		Part:Destroy()		
 	end	
