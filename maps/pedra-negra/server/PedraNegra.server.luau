@@ -4,11 +4,6 @@
 -- Separado da arena de regressão; reutiliza Combat, VoxelMember, SupportGraph e Materials existentes.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
-if not RunService:IsStudio() then
-	return
-end
-
 local Combat = require(script.Parent.Combat)
 local VoxelMember = require(script.Parent.VoxelMember)
 local StructuralCapacity = require(script.Parent.StructuralCapacity)

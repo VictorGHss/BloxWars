@@ -6,10 +6,6 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-if not RunService:IsStudio() then
-	return
-end
-
 local player = Players.LocalPlayer
 local state = ReplicatedStorage:WaitForChild("ConquestState", 15)
 if not state then

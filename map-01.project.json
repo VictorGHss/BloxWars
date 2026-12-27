@@ -1,11 +1,12 @@
 {
-  "name": "BloxWars-MODE-01",
+  "name": "BloxWars-ALPHA-DEPLOY",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
     "ReplicatedStorage": {
       "ConquestShared": { "$path": "maps/pedra-negra/shared" },
       "FpsSpike": {
+        "$attributes": { "PublishedFps": true },
         "$path": "experiments/movement-gunplay/shared",
         "AK12_Viewmodel": { "$path": "experiments/movement-gunplay/assets/AK12_Viewmodel.rbxm" }
       }

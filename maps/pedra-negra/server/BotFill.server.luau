@@ -7,13 +7,8 @@
 local PathfindingService = game:GetService("PathfindingService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
 local ServerStorage = game:GetService("ServerStorage")
 local Teams = game:GetService("Teams")
-
-if not RunService:IsStudio() then
-	return
-end
 
 local Config =
 	require(ReplicatedStorage:WaitForChild("ConquestShared"):WaitForChild("ConquestConfig"))

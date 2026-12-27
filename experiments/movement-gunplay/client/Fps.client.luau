@@ -5,13 +5,13 @@ local UserInputService = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 local Debris = game:GetService("Debris")
 
-if not RunService:IsStudio() then
+local shared = ReplicatedStorage:WaitForChild("FpsSpike")
+if not RunService:IsStudio() and shared:GetAttribute("PublishedFps") ~= true then
 	return
 end
 
 local player = Players.LocalPlayer
 player.CameraMode = Enum.CameraMode.LockFirstPerson
-local shared = ReplicatedStorage:WaitForChild("FpsSpike")
 local tuning = require(shared.Tuning)
 local inputFrame = require(shared.InputFrame)
 local rifle = require(shared.Rifle)
@@ -100,7 +100,7 @@ local grappleAction = action("Grapple", { keys.Q, keys.ButtonL1 })
 local diveAction = action("Dive", { keys.LeftAlt, keys.X, keys.ButtonR3 })
 local grenadeAction = action("Grenade", { keys.G, keys.ButtonR1 })
 local sprintModeToggle = action("SprintMode", { keys.V })
-if shared:GetAttribute("ArenaMode") then
+if RunService:IsStudio() and shared:GetAttribute("ArenaMode") then
 	local reset = action("ResetArena", { keys.T })
 	reset.Pressed:Connect(function()
 		remote:FireServer("reset")
@@ -114,7 +114,7 @@ local hint = label(
 	UDim2.new(0.5, 0, 0, 44),
 	UDim2.fromOffset(820, 46),
 	Enum.Font.Gotham,
-	"WASD/LS 360°  ·  Shift/L3 Sprint (V: Toggle/Hold)  ·  C/B Slide/Agachar  ·  Alt/X/R3 ou segurar B em sprint: Dive  ·  Espaço/A Salto\n1 Rifle  ·  2/E Marreta  ·  Q/LB Gancho  ·  M1 Disparar/Golpear  ·  M2 Mira  ·  R Recarga  ·  T Reset"
+	"WASD/LS 360°  ·  Shift/L3 Sprint (V: Toggle/Hold)  ·  C/B Slide/Agachar  ·  Alt/X/R3 ou segurar B em sprint: Dive  ·  Espaço/A Salto\n1 Rifle  ·  2/E Marreta  ·  Q/LB Gancho  ·  M1 Disparar/Golpear  ·  M2 Mira  ·  R Recarga"
 )
 hint.TextSize = 14
 local crosshair = label(
