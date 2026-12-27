@@ -1,0 +1,22 @@
+{
+  "name": "BloxWars-MAP-01",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ReplicatedStorage": {
+      "FpsSpike": {
+        "$path": "experiments/movement-gunplay/shared",
+        "AK12_Viewmodel": { "$path": "experiments/movement-gunplay/assets/AK12_Viewmodel.rbxm" }
+      }
+    },
+    "ServerScriptService": {
+      "Map01": {
+        "$path": "maps/pedra-negra/server",
+        "Combat": { "$path": "experiments/movement-gunplay/server/Combat.luau" },
+        "VoxelMember": { "$path": "experiments/destruction-spike/server/VoxelMember.luau" },
+        "VoxelLegacy": { "$path": "experiments/destruction-spike/server/VoxelLegacy" }
+      }
+    },
+    "StarterPlayer": { "StarterPlayerScripts": { "FpsSpike": { "$path": "experiments/movement-gunplay/client" } } }
+  }
+}
