@@ -41,14 +41,15 @@ local keyboard = Instance.new("InputBinding")
 keyboard.Up, keyboard.Down, keyboard.Left, keyboard.Right = keys.W, keys.S, keys.A, keys.D
 keyboard.Parent = move
 local sprint = action("Sprint", { keys.LeftShift, keys.ButtonL3 })
-local crouch = action("Crouch", { keys.LeftControl, keys.C, keys.ButtonB })
+local crouch = action("Crouch", { keys.LeftControl, keys.C })
+local gamepadPosture = action("GamepadPosture", { keys.ButtonB })
 local jump = action("Jump", { keys.Space, keys.ButtonA })
 local aim = action("Aim", { keys.MouseRightButton, keys.ButtonL2 })
 local fire = action("Fire", { keys.MouseLeftButton, keys.ButtonR2 })
 local reload = action("Reload", { keys.R, keys.ButtonX })
 local equipRifle = action("EquipRifle", { keys.One })
 local equipSledge = action("EquipSledge", { keys.Two, keys.E })
-local grappleAction = action("Grapple", { keys.Q, keys.ButtonY })
+local grappleAction = action("Grapple", { keys.Q, keys.ButtonL1 })
 local diveAction = action("Dive", { keys.LeftAlt, keys.X, keys.ButtonR3 })
 local sprintModeToggle = action("SprintMode", { keys.V })
 if shared:GetAttribute("ArenaMode") then
@@ -90,7 +91,7 @@ local hint = label(
 	UDim2.new(0.5, 0, 0, 44),
 	UDim2.fromOffset(820, 46),
 	Enum.Font.Gotham,
-	"WASD/LS 360°  ·  Shift/L3 Sprint (V: Toggle/Hold)  ·  C/B Slide/Agachar  ·  Alt/X/R3 Dive  ·  Espaço/A Salto\n1 Rifle  ·  2/E Marreta  ·  Q/Y Gancho  ·  M1 Disparar/Golpear  ·  M2 Mira  ·  R Recarga  ·  T Reset"
+	"WASD/LS 360°  ·  Shift/L3 Sprint (V: Toggle/Hold)  ·  C/B Slide/Agachar  ·  Alt/X/R3 ou segurar B em sprint: Dive  ·  Espaço/A Salto\n1 Rifle  ·  2/E Marreta  ·  Q/LB Gancho  ·  M1 Disparar/Golpear  ·  M2 Mira  ·  R Recarga  ·  T Reset"
 )
 hint.TextSize = 14
 local crosshair = label(
@@ -223,7 +224,8 @@ local stance = false
 local prone = false
 local sprintMode = tuning.SprintModeDefault
 local sprintToggled = false
-local sprintHadMove = false
+local sprintLastMove: number? = nil
+local gamepadDiveAt: number? = nil
 local slideEnd = 0
 local slideCooldownUntil = 0
 local slideDirection = Vector3.zero
@@ -235,6 +237,10 @@ local diveCooldownUntil = 0
 local diveRecoveryUntil = 0
 local diveDirection = Vector3.zero
 local grappleNeedsLaunch = false
+local grappleLength = 0
+local grappleReleasedAt: number? = nil
+local grappleFloor = RaycastParams.new()
+grappleFloor.RespectCanCollide = true
 local movement = Vector3.zero
 local speed = 0
 local cameraOffset = Vector2.zero
@@ -253,10 +259,15 @@ local currentState = "Normal"
 local function attach(character)
 	humanoid = character:WaitForChild("Humanoid")
 	root = character:WaitForChild("HumanoidRootPart")
+	grappleFloor.FilterDescendantsInstances = { character }
 	baseHip = humanoid.HipHeight
 	humanoid.UseJumpPower = true
 	humanoid.JumpPower = tuning.JumpSpeed
 	stance, prone, sprintToggled = false, false, false
+	sprintLastMove, gamepadDiveAt = nil, nil
+	grappleLength, grappleNeedsLaunch, grappleReleasedAt = 0, false, nil
+	diveNeedsLaunch = false
+	currentState = "Normal"
 	slideEnd, slideCooldownUntil, speed, aimAlpha = 0, 0, 0, 0
 	cameraOffset = Vector2.zero
 	vmKick, vmKickVel = 0, 0
@@ -275,6 +286,8 @@ end
 
 local function active()
 	return humanoid
+		and root
+		and root.Parent == player.Character
 		and humanoid.Health > 0
 		and not GuiService.MenuIsOpen
 		and not UserInputService:GetFocusedTextBox()
@@ -292,12 +305,19 @@ equipSledge.Pressed:Connect(function()
 	end
 end)
 
+local function releaseGrapple()
+	if grappleAnchor then
+		grappleReleasedAt = os.clock()
+	end
+	grappleAnchor = nil
+	grappleNeedsLaunch = false
+end
 grappleAction.Pressed:Connect(function()
 	if not active() then
 		return
 	end
 	if grappleAnchor then
-		grappleAnchor = nil
+		releaseGrapple()
 		remote:FireServer("grappleCancel")
 	else
 		local camera = workspace.CurrentCamera
@@ -320,13 +340,13 @@ sprint.Pressed:Connect(function()
 		prone = false
 		if sprintMode == "Toggle" then
 			sprintToggled = true
-			sprintHadMove = false
+			sprintLastMove = nil
 		end
 		return
 	end
 	if sprintMode == "Toggle" then
 		sprintToggled = not sprintToggled
-		sprintHadMove = false
+		sprintLastMove = nil
 	end
 end)
 
@@ -339,7 +359,7 @@ sprintModeToggle.Pressed:Connect(function()
 	player:SetAttribute("SprintMode", sprintMode)
 end)
 
-diveAction.Pressed:Connect(function()
+local function startDive()
 	if not active() or not root or grappleAnchor or diveActive then
 		return
 	end
@@ -360,17 +380,18 @@ diveAction.Pressed:Connect(function()
 	diveCooldownUntil = now + tuning.DiveCooldown
 	diveDirection = dir.Unit
 	slideEnd, stance, prone, sprintToggled = 0, false, false, false
-	humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-	root.AssemblyLinearVelocity = diveDirection * tuning.DiveHorizontalSpeed
-		+ Vector3.new(0, tuning.DiveUpwardSpeed, 0)
-end)
+	sprintLastMove = nil
+	grappleReleasedAt = nil
+end
 
-crouch.Pressed:Connect(function()
+diveAction.Pressed:Connect(startDive)
+
+local function changePosture()
 	if not active() then
 		return
 	end
 	if grappleAnchor then
-		grappleAnchor = nil
+		releaseGrapple()
 		remote:FireServer("grappleCancel")
 		return
 	end
@@ -409,6 +430,31 @@ crouch.Pressed:Connect(function()
 		stance = not stance
 		slideEnd = 0
 	end
+end
+
+crouch.Pressed:Connect(changePosture)
+
+gamepadPosture.Pressed:Connect(function()
+	if not active() then
+		return
+	end
+	if currentState == "Sprint" and not grappleAnchor then
+		gamepadDiveAt = os.clock() + tuning.GamepadDiveHold
+	else
+		changePosture()
+	end
+end)
+
+gamepadPosture.Released:Connect(function()
+	local deadline = gamepadDiveAt
+	gamepadDiveAt = nil
+	if deadline then
+		if os.clock() >= deadline then
+			startDive()
+		else
+			changePosture()
+		end
+	end
 end)
 
 jump.Pressed:Connect(function()
@@ -416,14 +462,8 @@ jump.Pressed:Connect(function()
 		return
 	end
 	if grappleAnchor and root then
-		grappleAnchor = nil
+		releaseGrapple()
 		remote:FireServer("grappleCancel")
-		local vel = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = Vector3.new(
-			vel.X * 0.65,
-			math.max(vel.Y, worldTools.GrappleReleaseJumpBoost),
-			vel.Z * 0.65
-		)
 		return
 	end
 	if diveActive then
@@ -507,9 +547,15 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 	if kind == "grappleStart" then
 		if typeof(arg1) == "Vector3" then
 			createCable(actor, arg1)
-			if actor == player then
+			if actor == player and root then
 				grappleAnchor = arg1
 				grappleNeedsLaunch = true
+				grappleReleasedAt = nil
+				gamepadDiveAt = nil
+				grappleLength = math.max(
+					worldTools.GrappleMinDistance,
+					(arg1 - root.Position).Magnitude - worldTools.GrapplePreload
+				)
 				stance, slideEnd, diveActive, prone = false, 0, false, false
 			end
 		end
@@ -517,7 +563,7 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 	elseif kind == "grappleEnd" then
 		removeCable(actor)
 		if actor == player then
-			grappleAnchor = nil
+			releaseGrapple()
 		end
 		return
 	elseif kind == "sledge" then
@@ -582,6 +628,7 @@ Players.PlayerRemoving:Connect(removeCable)
 
 RunService.PreSimulation:Connect(function(dt)
 	if not active() then
+		gamepadDiveAt = nil
 		if humanoid then
 			humanoid:Move(Vector3.zero)
 		end
@@ -592,40 +639,66 @@ RunService.PreSimulation:Connect(function(dt)
 	local analog = inputFrame.ApplyDeadzone(move:GetState())
 	local desired = inputFrame.ComputeWorldMoveDir(analog, forward, right) * analog.Magnitude
 
-	-- Controlador único: quando o gancho está ativo, substitui o deslocamento normal sem concorrência
+	local now = os.clock()
+	local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+	if gamepadDiveAt and now >= gamepadDiveAt then
+		gamepadDiveAt = nil
+		if gamepadPosture:GetState() then
+			startDive()
+		end
+	end
+
 	if grappleAnchor then
 		diveActive, diveNeedsLaunch, prone = false, false, false
+		local velocity = root.AssemblyLinearVelocity
 		if grappleNeedsLaunch then
 			grappleNeedsLaunch = false
-			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+			humanoid:Move(Vector3.zero)
+			-- The same movement script integrates velocity here; suspend Humanoid air braking.
+			humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+			if grounded and grappleAnchor.Y > root.Position.Y + 1 then
+				velocity = Vector3.new(velocity.X, math.max(velocity.Y, 17), velocity.Z)
+			end
 		end
-		local newVel, reached = worldTools.ComputeGrappleVelocity(
+		velocity, grappleLength = worldTools.StepGrapple(
 			root.Position,
 			grappleAnchor,
+			grappleLength,
 			desired,
-			root.AssemblyLinearVelocity,
+			velocity,
+			workspace.Gravity,
 			dt
 		)
-		-- Garante descolamento do solo no início da tração vertical
-		if
-			humanoid.FloorMaterial ~= Enum.Material.Air
-			and grappleAnchor.Y > root.Position.Y + 1
-		then
-			newVel = Vector3.new(newVel.X, math.max(newVel.Y, 18), newVel.Z)
-		end
-		root.AssemblyLinearVelocity = newVel
-		if reached then
-			grappleAnchor = nil
-			remote:FireServer("grappleCancel")
-		end
+		root.AssemblyLinearVelocity = velocity
 		currentState = "Gancho"
 		gui:SetAttribute("Movement", currentState)
 		return
 	end
 
-	local now = os.clock()
-	local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
-
+	if grappleReleasedAt then
+		local reach = humanoid.HipHeight + root.Size.Y * 0.5 + 0.16
+		local landed = root.AssemblyLinearVelocity.Y <= 0
+			and workspace:Raycast(root.Position, -Vector3.yAxis * reach, grappleFloor)
+		if landed and now - grappleReleasedAt >= worldTools.GrappleReleaseGroundGrace then
+			grappleReleasedAt = nil
+			humanoid:ChangeState(Enum.HumanoidStateType.Running)
+		else
+			if desired.Magnitude > 0.01 then
+				local velocity = root.AssemblyLinearVelocity
+				local direction = desired.Unit
+				local room = math.max(0, worldTools.GrappleTangentSpeed - velocity:Dot(direction))
+				root.AssemblyLinearVelocity = velocity
+					+ direction
+						* math.min(
+							room,
+							worldTools.GrappleAirAccel * desired.Magnitude * math.min(dt, 1 / 30)
+						)
+			end
+			currentState = "Ar"
+			gui:SetAttribute("Movement", currentState)
+			return
+		end
+	end
 	-- Dolphin Dive multidirecional (mantém impulso balístico real até o pouso)
 	if diveActive then
 		local elapsed = now - diveStartedAt
@@ -660,11 +733,13 @@ RunService.PreSimulation:Connect(function(dt)
 	end
 
 	local hasMoveInput = analog.Magnitude >= tuning.SprintMinAnalog
-	if hasMoveInput then
-		sprintHadMove = true
-	elseif sprintHadMove then
-		sprintToggled = false
-		sprintHadMove = false
+	if sprintToggled then
+		if hasMoveInput then
+			sprintLastMove = now
+		elseif sprintLastMove and now - sprintLastMove >= tuning.SprintStopGrace then
+			sprintToggled = false
+			sprintLastMove = nil
+		end
 	end
 	local sprintInput = if sprintMode == "Toggle" then sprintToggled else sprint:GetState()
 	local sliding = grounded and now < slideEnd
@@ -672,7 +747,7 @@ RunService.PreSimulation:Connect(function(dt)
 		and not prone
 		and sprintInput
 		and not (aim:GetState() and equippedTool == "Rifle")
-		and hasMoveInput
+		and (hasMoveInput or (sprintToggled and sprintLastMove ~= nil))
 
 	local target = tuning.WalkSpeed
 	if sliding then

@@ -27,9 +27,6 @@ function Combat.Start(map)
 			return
 		end
 		activeGrapples[player] = nil
-		if grapple.conn then
-			grapple.conn:Disconnect()
-		end
 		player:SetAttribute("GrappleActive", false)
 		remote:FireAllClients(player, "grappleEnd", reason or "Cancelled")
 	end
@@ -79,31 +76,37 @@ function Combat.Start(map)
 		register(player)
 	end
 
-	-- Monitora integridade da região ancorada (resiste a substituição de BasePart por greedy meshing)
-	local function isAnchorRegionSolid(position: Vector3, excludeChar: Model?): boolean
-		local params = OverlapParams.new()
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		if excludeChar then
-			params.FilterDescendantsInstances = { excludeChar }
+	-- A member survives remeshing, but its specific anchor still needs a solid face.
+	local function anchorContainer(part)
+		local chunk = part.Parent
+		local member = chunk and chunk.Parent
+		if
+			part.Name == "Surface"
+			and member
+			and member.Parent
+			and member.Parent.Name == "Structure"
+		then
+			return member
 		end
-		local parts = workspace:GetPartBoundsInRadius(position, 2.0, params)
-		for _, part in parts do
-			if part.CanCollide then
-				local model = part:FindFirstAncestorOfClass("Model")
-				if not (model and model:FindFirstChildOfClass("Humanoid")) then
-					return true
-				end
-			end
-		end
-		return false
+		return part
 	end
 
+	local function isAnchorSolid(grapple)
+		local container = grapple.container
+		if not container:IsDescendantOf(workspace) then
+			return false
+		end
+		local normal = grapple.normal
+		local result =
+			workspace:Raycast(grapple.position + normal * 0.12, -normal * 0.27, grapple.params)
+		return result ~= nil and result.Instance.Anchored
+	end
 	RunService.Heartbeat:Connect(function()
 		local now = os.clock()
 		for player, grapple in activeGrapples do
 			local character = player.Character
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			if not isAnchorRegionSolid(grapple.position, character) then
+			if not isAnchorSolid(grapple) then
 				clearGrapple(player, "AnchorDestroyed")
 			elseif not humanoid or humanoid.Health <= 0 then
 				clearGrapple(player, "Dead")
@@ -176,7 +179,7 @@ function Combat.Start(map)
 			params.FilterDescendantsInstances = { character }
 			local result =
 				workspace:Raycast(head.Position, direction.Unit * worldTools.GrappleRange, params)
-			if not result or not result.Instance or not result.Instance.CanCollide then
+			if not result or not result.Instance.CanCollide or not result.Instance.Anchored then
 				return
 			end
 			-- Não ancorar em outro jogador
@@ -185,8 +188,15 @@ function Combat.Start(map)
 				return
 			end
 			state.nextGrapple = now + worldTools.GrappleCooldown
+			local container = anchorContainer(result.Instance)
+			local anchorParams = RaycastParams.new()
+			anchorParams.FilterType = Enum.RaycastFilterType.Include
+			anchorParams.FilterDescendantsInstances = { container }
+			anchorParams.RespectCanCollide = true
 			activeGrapples[player] = {
-				part = result.Instance,
+				container = container,
+				params = anchorParams,
+				normal = result.Normal,
 				position = result.Position,
 				startedAt = now,
 			}

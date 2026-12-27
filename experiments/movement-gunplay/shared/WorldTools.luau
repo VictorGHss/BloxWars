@@ -12,44 +12,64 @@ local WorldTools = {
 	-- Gancho vertical (mobilidade alternativa para 2º pavimento)
 	GrappleRange = 55,
 	GrappleCooldown = 0.45,
-	GrappleMinDistance = 3.4,
+	GrappleMinDistance = 4.5,
 	GrappleMaxDuration = 3.8,
-	GrapplePullSpeed = 48,
-	GrappleLateralSpeed = 14,
-	GrappleReleaseJumpBoost = 18,
+	GrappleReelSpeed = 18,
+	GrapplePreload = 2,
+	GrappleMaxApproachSpeed = 55,
+	GrappleMaxPullAccel = 210,
+	GrappleTangentAccel = 72,
+	GrappleTangentSpeed = 62,
+	GrappleAirAccel = 32,
+	GrappleGravityScale = 0.55,
+	GrappleReleaseGroundGrace = 0.12,
 }
 
-function WorldTools.ComputeGrappleVelocity(
+-- Radial tension and tangential steering adapted from the BloxWars legacy
+-- GrapplePhysics and OSSGrapplePendulum (61c5ea7). Gravity stays in the engine.
+function WorldTools.StepGrapple(
 	position: Vector3,
-	anchorPosition: Vector3,
-	moveDir: Vector3,
-	currentVelocity: Vector3,
+	anchor: Vector3,
+	length: number,
+	moveDirection: Vector3,
+	velocity: Vector3,
+	gravity: number,
 	dt: number
-): (Vector3, boolean)
-	local toAnchor = anchorPosition - position
-	local dist = toAnchor.Magnitude
-	if dist <= WorldTools.GrappleMinDistance or dist < 1e-4 then
-		return Vector3.new(
-			currentVelocity.X * 0.4,
-			WorldTools.GrappleReleaseJumpBoost,
-			currentVelocity.Z * 0.4
-		),
-			true
+): (Vector3, number)
+	dt = math.min(dt, 1 / 30)
+	local separation = anchor - position
+	local distance = separation.Magnitude
+	if distance < 0.001 then
+		return velocity, length
 	end
 
-	local dir = toAnchor / dist
-	local pull = dir * WorldTools.GrapplePullSpeed
+	local inward = separation / distance
+	local newLength =
+		math.max(WorldTools.GrappleMinDistance, length - WorldTools.GrappleReelSpeed * dt)
+	local radialSpeed = velocity:Dot(inward)
+	local tangent = velocity - inward * radialSpeed
+	local stretch = distance - newLength
+	local pull = 0
+	if stretch >= -0.08 then
+		local reelSpeed = if dt > 0 then (length - newLength) / dt else 0
+		local approach = math.clamp(reelSpeed + 10 * stretch, 0, WorldTools.GrappleMaxApproachSpeed)
+		local centripetal = tangent:Dot(tangent) / math.max(distance, WorldTools.GrappleMinDistance)
+		pull = math.clamp(
+			12 * (approach - radialSpeed) + centripetal,
+			0,
+			WorldTools.GrappleMaxPullAccel
+		)
+	end
 
-	-- Controle lateral perpendicular ao cabo (adaptado de GrapplePhysics)
+	local steer = moveDirection - inward * moveDirection:Dot(inward)
 	local lateral = Vector3.zero
-	local perp = moveDir - dir * moveDir:Dot(dir)
-	if perp.Magnitude > 0.05 then
-		lateral = perp.Unit * WorldTools.GrappleLateralSpeed
+	if steer.Magnitude > 0.01 then
+		local direction = steer.Unit
+		local room = math.max(0, WorldTools.GrappleTangentSpeed - tangent:Dot(direction))
+		lateral = direction * math.min(room, WorldTools.GrappleTangentAccel * steer.Magnitude * dt)
 	end
-
-	local targetVel = pull + lateral
-	local alpha = 1 - math.exp(-dt * 12)
-	return currentVelocity:Lerp(targetVel, alpha), false
+	local lift = Vector3.yAxis * gravity * (1 - WorldTools.GrappleGravityScale)
+	return velocity + (inward * pull + lift) * dt + lateral, newLength
 end
 
 return table.freeze(WorldTools)

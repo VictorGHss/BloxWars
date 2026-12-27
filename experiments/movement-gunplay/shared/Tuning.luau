@@ -2,6 +2,8 @@ return table.freeze({
 	-- Input e câmera
 	AnalogDeadzone = 0.12,
 	SprintMinAnalog = 0.15,
+	SprintStopGrace = 0.24,
+	GamepadDiveHold = 0.22,
 	SprintModeDefault = "Toggle", -- "Toggle" | "Hold"
 	TacSprintConeDeg = 30,
 
