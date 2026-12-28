@@ -152,7 +152,13 @@ local function makeAttachment(parent: BasePart, name: string, offset: Vector3): 
 end
 
 -- Helper de áudio local com variação leve de pitch
-local function playSound(soundId: string, volume: number, pitchJitter: number?, parent: Instance?)
+local function playSound(
+	soundId: string,
+	volume: number,
+	pitchJitter: number?,
+	parent: Instance?,
+	pitch: number?
+)
 	if not soundId or soundId == "" then
 		return
 	end
@@ -160,10 +166,47 @@ local function playSound(soundId: string, volume: number, pitchJitter: number?, 
 	s.SoundId = soundId
 	s.Volume = volume
 	local jitter = pitchJitter or 0.04
-	s.PlaybackSpeed = 1 + (math.random() * 2 - 1) * jitter
+	s.RollOffMinDistance, s.RollOffMaxDistance = 8, 115
+	s.PlaybackSpeed = (pitch or 1) + (math.random() * 2 - 1) * jitter
 	s.Parent = parent or workspace.CurrentCamera
 	s:Play()
 	Debris:AddItem(s, 2.5)
+end
+
+local sounds = require(shared.SoundBank)
+local function spatial(category, position, volume, pitch)
+	local asset = sounds[category]
+	if not asset then
+		return
+	end
+	local emitter = Instance.new("Attachment")
+	emitter.Parent = workspace.Terrain
+	emitter.WorldPosition = position
+	playSound(asset, volume, 0.065, emitter, pitch)
+	Debris:AddItem(emitter, 3)
+end
+
+local function impact(category, point, volume)
+	local pitch = if category == "ReinforcedConcrete"
+		then 0.75
+		elseif category == "Brick" then 1.18
+		else 1
+	spatial(if sounds[category] then category else "Concrete", point, volume, pitch)
+end
+
+local island = workspace:FindFirstChild("IlhaDePedraNegra")
+if island then
+	local falling = island:FindFirstChild("Falling")
+	local lastCollapse = 0
+	if falling then
+		falling.ChildAdded:Connect(function(fragment)
+			local part = fragment:FindFirstChildWhichIsA("BasePart")
+			if part and os.clock() - lastCollapse > 0.2 then
+				lastCollapse = os.clock()
+				spatial("Collapse", part.Position, 0.68, 0.74)
+			end
+		end)
+	end
 end
 
 -- Viewmodel do Rifle (usa AK12_Viewmodel importado em ReplicatedStorage.FpsSpike se disponível;
@@ -802,7 +845,8 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 		if typeof(pos) == "Vector3" then
 			spawnImpactBurst(pos, Color3.fromRGB(255, 168, 64), math.min(radius * 0.65, 10))
 			spawnLocalDebris(pos, Color3.fromRGB(120, 118, 112), 14, 0.7)
-			playSound(worldTools.GrenadeExplosionAudio, 0.85, 0.06)
+			spatial("Grenade", pos, 0.85, 1)
+			spatial("Fragment", pos, 0.36, 1.2)
 		end
 		return
 	elseif kind == "sledge" then
@@ -819,11 +863,8 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 			spawnImpactBurst(endpoint, color, 0.85)
 			if matName ~= "Player" then
 				spawnLocalDebris(endpoint, color, 6, 0.55)
-				local impactSfx = if matName == "Metal"
-					then rifle.Audio.ImpactMetal
-					else rifle.Audio.ImpactConcrete
-				playSound(impactSfx, 0.65, 0.06)
 			end
+			impact(matName, endpoint, 0.65)
 		end
 		return
 	end
@@ -843,11 +884,8 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 		spawnImpactBurst(endpoint, color, 0.38)
 		if matName ~= "Player" then
 			spawnLocalDebris(endpoint, color, 2, 0.28)
-			local impactSfx = if matName == "Metal"
-				then rifle.Audio.ImpactMetal
-				else rifle.Audio.ImpactConcrete
-			playSound(impactSfx, 0.42, 0.08)
 		end
+		impact(matName, endpoint, 0.42)
 	end
 	if typeof(origin) ~= "Vector3" or typeof(endpoint) ~= "Vector3" then
 		return
@@ -1171,6 +1209,46 @@ RunService.PreSimulation:Connect(function(dt)
 	gui:SetAttribute("Movement", currentState)
 end)
 
+local footDistance = 0
+local previousState = "Normal"
+local function footwork(dt)
+	local velocity = root.AssemblyLinearVelocity
+	local floor = humanoid.FloorMaterial
+	local onGround = floor ~= Enum.Material.Air
+	if currentState == "Slide" and previousState ~= "Slide" then
+		spatial("Slide", root.Position, 0.55, 0.73)
+	elseif
+		onGround
+		and (previousState == "Ar" or previousState == "Dive")
+		and currentState ~= previousState
+	then
+		spatial("Landing", root.Position, 0.45, 0.83)
+	elseif onGround and currentState ~= "Slide" and currentState ~= "Dive" then
+		footDistance += (velocity * Vector3.new(1, 0, 1)).Magnitude * dt
+		local running = currentState == "Sprint"
+		if footDistance > (if running then 10 else 7) then
+			footDistance = 0
+			local kind = if floor == Enum.Material.Wood
+					or floor == Enum.Material.WoodPlanks
+				then "StepWood"
+				elseif
+					floor == Enum.Material.Grass
+					or floor == Enum.Material.Ground
+					or floor == Enum.Material.Sand
+				then "StepDirt"
+				elseif floor == Enum.Material.Metal then "Metal"
+				else "StepConcrete"
+			spatial(
+				kind,
+				root.Position,
+				if running then 0.25 else 0.16,
+				if running then 1.08 else 0.94
+			)
+		end
+	end
+	previousState = currentState
+end
+
 local unmodifiedCamera
 local lastCamera
 RunService:BindToRenderStep("FpsRestoreCamera", Enum.RenderPriority.Camera.Value - 1, function()
@@ -1182,6 +1260,9 @@ end)
 RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value + 1, function(dt)
 	local camera = workspace.CurrentCamera
 	local playing = active()
+	if playing then
+		footwork(dt)
+	end
 	local now = os.clock()
 	local aiming = playing and equippedTool == "Rifle" and aim:GetState()
 	local ammo = player:GetAttribute("Magazine") or 0

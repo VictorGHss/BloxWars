@@ -19,3 +19,7 @@ Overhaul-D1.rbxlx · bloxwars-destruction, physics. Rojo/StyLua/Selene. G em Pla
 ## E · 2736cb1
 
 Overhaul-E.rbxlx · camera, animation-vfx, game-feel. Rojo/StyLua/Selene. UAL1/2 CC0, curvas in-place de quadris e joelhos, tronco e braços procedurais. Conferir ADS e poses em I. D em Play, marreta abriu parede e pilar NW, último impacto 8,96 ms, T restaurou munição e equipamento. Segue F.
+
+## F · dc78e1a
+
+Overhaul-F.rbxlx · npc-ai, characters. Rojo/StyLua/Selene e Play solo. Sete bots com mãos R15 e AK, 3 Alpha + 4 Bravo, deslocamento observado. Pendente combate prolongado. Segue G.
