@@ -23,3 +23,7 @@ Overhaul-E.rbxlx · camera, animation-vfx, game-feel. Rojo/StyLua/Selene. UAL1/2
 ## F · dc78e1a
 
 Overhaul-F.rbxlx · npc-ai, characters. Rojo/StyLua/Selene e Play solo. Sete bots com mãos R15 e AK, 3 Alpha + 4 Bravo, deslocamento observado. Pendente combate prolongado. Segue G.
+
+## G · 9be6d15
+
+Overhaul-G.rbxlx · audio, game-feel. Rojo/StyLua/Selene. Kenney Impact Sounds CC0, 130 OGG, 10 selecionados em .build/Kenney. Upload autorizado, bloqueado por Local file access. Integrar IDs e medir reprodução. Segue H.

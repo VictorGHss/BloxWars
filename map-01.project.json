@@ -1,8 +1,11 @@
 {
-  "name": "BloxWars-ALPHA-DEPLOY",
+  "name": "BloxWars-CLOSED-ALPHA-02",
   "tree": {
     "$className": "DataModel",
     "Workspace": { "$properties": { "StreamingEnabled": false } },
+    "ServerStorage": {
+      "ModularBuildingKit": { "$path": "arena/assets/ModularBuildingKit.rbxm" }
+    },
     "ReplicatedStorage": {
       "ConquestShared": { "$path": "maps/pedra-negra/shared" },
       "FpsSpike": {
@@ -14,6 +17,7 @@
     "ServerScriptService": {
       "Map01": {
         "$path": "maps/pedra-negra/server",
+        "ArchitectureFinish": { "$path": "arena/server/ArchitectureFinish.luau" },
         "Combat": { "$path": "experiments/movement-gunplay/server/Combat.luau" },
         "VoxelMember": { "$path": "experiments/destruction-spike/server/VoxelMember.luau" },
         "StructuralCapacity": { "$path": "experiments/destruction-spike/server/StructuralCapacity.luau" },

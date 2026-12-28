@@ -26,7 +26,7 @@ blockoutFolder.Name = "StaticBlockout"
 blockoutFolder.Parent = mapFolder
 
 local destructibleFolder = Instance.new("Folder")
-destructibleFolder.Name = "Destructible_SectorC"
+destructibleFolder.Name = "Destructible"
 destructibleFolder.Parent = mapFolder
 
 local COL_OCEAN = Color3.fromRGB(22, 48, 68)
@@ -106,23 +106,23 @@ makePart(
 makePart(
 	terrainFolder,
 	"Island_L0_WestLobe",
-	Vector3.new(-680, -2.15, 90),
-	Vector3.new(260, 4, 520),
+	Vector3.new(-780, -2, 90),
+	Vector3.new(60, 4, 520),
 	COL_ROCK_LOW,
 	Enum.Material.Slate
 )
 makePart(
 	terrainFolder,
 	"Island_L0_EastLobe",
-	Vector3.new(680, -2.15, -90),
-	Vector3.new(260, 4, 520),
+	Vector3.new(780, -2, -90),
+	Vector3.new(60, 4, 520),
 	COL_ROCK_LOW,
 	Enum.Material.Slate
 )
 makePart(
 	terrainFolder,
 	"Island_L0_DockA",
-	Vector3.new(-460, -1, 380),
+	Vector3.new(-460, -0.76, 380),
 	Vector3.new(240, 2, 160),
 	COL_DOCK,
 	Enum.Material.WoodPlanks
@@ -132,8 +132,26 @@ makePart(
 makePart(
 	terrainFolder,
 	"Island_L1_Main",
-	Vector3.new(0, 8, -20),
-	Vector3.new(980, 20, 560),
+	Vector3.new(0, 8, -50),
+	Vector3.new(980, 20, 500),
+	COL_ROCK_MID,
+	Enum.Material.Slate
+)
+
+-- The quay stays on the coast, outside the elevated terrace.
+makePart(
+	terrainFolder,
+	"TerraceSouth",
+	Vector3.new(75, 8, 230),
+	Vector3.new(830, 20, 60),
+	COL_ROCK_MID,
+	Enum.Material.Slate
+)
+makePart(
+	terrainFolder,
+	"TerraceBunker",
+	Vector3.new(510, 8, -190),
+	Vector3.new(40, 20, 112),
 	COL_ROCK_MID,
 	Enum.Material.Slate
 )
@@ -168,8 +186,8 @@ makeRamp(
 makeRamp(
 	terrainFolder,
 	"Ramp_A_To_L1",
-	Vector3.new(-360, 0, 260),
-	Vector3.new(-260, 18, 180),
+	Vector3.new(-430, 0, 260),
+	Vector3.new(-334, 18, 226),
 	24,
 	COL_ROAD
 )
@@ -291,7 +309,7 @@ makePart(
 makePart(
 	blockoutFolder,
 	"A_Container_2",
-	Vector3.new(-420, 6, 280),
+	Vector3.new(-420, 6, 288),
 	Vector3.new(34, 12, 14),
 	COL_WALL,
 	Enum.Material.Metal
@@ -299,7 +317,7 @@ makePart(
 makePart(
 	blockoutFolder,
 	"A_CraneBase",
-	Vector3.new(-480, 18, 340),
+	Vector3.new(-480, 18.24, 340),
 	Vector3.new(12, 36, 12),
 	COL_AMBER,
 	Enum.Material.Metal
@@ -307,13 +325,6 @@ makePart(
 
 -- Setor B — Usina Térmica (Nível 1)
 addObjective("B", "Usina Térmica", Vector3.new(-260, 18, -190), COL_TEAL)
-makePart(
-	blockoutFolder,
-	"B_TurbineHall",
-	Vector3.new(-260, 32, -230),
-	Vector3.new(90, 28, 46),
-	COL_WALL
-)
 makePart(
 	blockoutFolder,
 	"B_Chimney_1",
@@ -336,13 +347,6 @@ addObjective("C", "Bloco Prisional", Vector3.new(0, 38, 0), COL_AMBER)
 addObjective("D", "Alojamentos", Vector3.new(280, 18, 190), COL_AMBER)
 makePart(
 	blockoutFolder,
-	"D_Barracks_1",
-	Vector3.new(250, 28, 225),
-	Vector3.new(64, 20, 28),
-	COL_WALL
-)
-makePart(
-	blockoutFolder,
 	"D_Barracks_2",
 	Vector3.new(330, 28, 165),
 	Vector3.new(28, 20, 58),
@@ -353,22 +357,15 @@ makePart(
 addObjective("E", "Casamata e Farol", Vector3.new(500, 18, -190), COL_AMBER)
 makePart(
 	blockoutFolder,
-	"E_Bunker",
-	Vector3.new(470, 26, -180),
-	Vector3.new(48, 16, 36),
-	COL_ROCK_HIGH
-)
-makePart(
-	blockoutFolder,
 	"E_LighthouseTower",
-	Vector3.new(540, 58, -220),
+	Vector3.new(540, 40, -220),
 	Vector3.new(16, 80, 16),
 	COL_WALL
 )
 local lightCap = makePart(
 	blockoutFolder,
 	"E_LighthouseBeacon",
-	Vector3.new(540, 102, -220),
+	Vector3.new(540, 84, -220),
 	Vector3.new(10, 8, 10),
 	COL_AMBER,
 	Enum.Material.Neon
@@ -442,7 +439,13 @@ local function foundation(id, center, size)
 	local ports = {}
 	for _, port in SupportGraph.BuildContactPorts(graph) do
 		-- Each slab bay needs its own support. A neighbouring bay is not a cantilever.
-		if not (port.IsHorizontal and graph[port.FromMemberId].Role == "Slab") then
+		if
+			not (
+				port.IsHorizontal
+				and graph[port.FromMemberId].Role == "Slab"
+				and graph[port.ToMemberId].Role == "Slab"
+			)
+		then
 			table.insert(ports, port)
 		end
 	end
@@ -451,9 +454,28 @@ end
 local glass = {}
 local GLASS_HEALTH = 36
 
+local kit = game:GetService("ServerStorage"):FindFirstChild("ModularBuildingKit")
+local trim = require(script.Parent.ArchitectureFinish).Create(kit)
 local function addVoxel(def: { any }, matKind: string)
 	local color = if matKind == "Brick" then COL_BRICK else COL_WALL
-	local apply, data, detach = VoxelMember.Create(destructibleFolder, def, color)
+	local finish = trim(
+		if def[4] == "Pillar" then "PillarWest" elseif def[4] == "Slab" then "Platform_W" else "Wall"
+	)
+	local function surface(part, member)
+		if finish and member.Extents.X > member.Extents.Z * 0.5 then
+			finish(part, member)
+		end
+		part.Material = if matKind == "Wood"
+			then Enum.Material.WoodPlanks
+			elseif matKind == "Metal" then Enum.Material.Metal
+			elseif matKind == "Brick" then Enum.Material.Brick
+			else Enum.Material.Concrete
+		part.Color = if matKind == "Wood"
+			then COL_DOCK
+			elseif matKind == "ReinforcedConcrete" then COL_ROCK_HIGH
+			else color
+	end
+	local apply, data, detach = VoxelMember.Create(destructibleFolder, def, color, surface)
 	local id = string.split(def[1], "_")[1]
 	local building = buildings[id] or { id = id, graph = {}, ports = {}, timers = {} }
 	buildings[id] = building
@@ -476,7 +498,70 @@ local function addPane(name: string, pos: Vector3, size: Vector3)
 	glass[pane] = true
 end
 
-local function resetSectorC()
+-- Each sector owns independent contacts, overload timers and a local foundation.
+local function shelter(id, origin, width, depth, height, material)
+	local function add(name, x, y, z, sx, sy, sz, role, kind)
+		addVoxel(
+			{ id .. "_" .. name, origin + Vector3.new(x, y, z), Vector3.new(sx, sy, sz), role },
+			kind
+		)
+	end
+	local halfX, halfZ = width / 2, depth / 2
+	local jamb = (width - 10) / 2
+	add("Rear", 0, height / 2, -halfZ + 1, width, height, 2, "Wall", material)
+	for _, side in { -1, 1 } do
+		local suffix = if side < 0 then "W" else "E"
+		add(
+			"Facade" .. suffix,
+			side * (5 + jamb / 2),
+			height / 2,
+			halfZ - 1,
+			jamb,
+			height,
+			2,
+			"Wall",
+			material
+		)
+		add(
+			"Side" .. suffix,
+			side * (halfX - 1),
+			height / 2,
+			0,
+			2,
+			height,
+			depth - 4,
+			"Wall",
+			material
+		)
+		for _, z in { -1, 1 } do
+			add(
+				"Post" .. suffix .. tostring(z),
+				side * (halfX - 4),
+				height / 2,
+				z * (halfZ - 4),
+				4,
+				height,
+				4,
+				"Pillar",
+				"Concrete"
+			)
+		end
+		add(
+			"Roof" .. suffix,
+			side * width / 4,
+			height + 0.5,
+			0,
+			width / 2,
+			1,
+			depth,
+			"Slab",
+			"Concrete"
+		)
+	end
+	foundation(id, origin - Vector3.yAxis * 0.5, Vector3.new(width, 1, depth))
+end
+
+local function resetStructures()
 	destructibleFolder:ClearAllChildren()
 	falling:ClearAllChildren()
 	table.clear(buildings)
@@ -486,6 +571,10 @@ local function resetSectorC()
 	table.clear(members)
 	table.clear(glass)
 
+	shelter("A", Vector3.new(-460, 0, 210), 38, 26, 12, "Wood")
+	shelter("B", Vector3.new(-260, 18, -230), 56, 36, 18, "Metal")
+	shelter("D", Vector3.new(250, 18, 225), 46, 28, 14, "Brick")
+	shelter("E", Vector3.new(463, 18, -180), 40, 32, 10, "ReinforcedConcrete")
 	local baseY = 38
 	-- Paredes principais destrutíveis do Bloco Prisional
 	addVoxel(
@@ -525,18 +614,10 @@ local function resetSectorC()
 		{ "C_Slab_E", Vector3.new(11, baseY + 12.5, 0), Vector3.new(22, 1, 44), "Slab" },
 		"Concrete"
 	)
+	addVoxel({ "C_Anchor", Vector3.new(20, baseY + 14, 0), Vector3.new(3, 2, 3), "Wall" }, "Metal")
 	foundation("C", Vector3.new(0, baseY - 0.5, 0), Vector3.new(50, 1, 54))
 	-- Janelas quebráveis
 	addPane("C_Glass_S", Vector3.new(2, baseY + 6, 24), Vector3.new(8, 7, 0.3))
-	-- Ponto de gancho metálico
-	makePart(
-		destructibleFolder,
-		"C_GrappleAnchor",
-		Vector3.new(22, baseY + 13.5, 0),
-		Vector3.new(2.5, 1.5, 2.5),
-		COL_AMBER,
-		Enum.Material.Metal
-	)
 end
 
 local function worldHit(
@@ -606,19 +687,19 @@ local function worldHit(
 	return result.DamagedCells > 0, matKind
 end
 
-resetSectorC()
+resetStructures()
 local resetEvent = game:GetService("ServerStorage"):FindFirstChild("ConquestResetEvent")
 if not resetEvent then
 	resetEvent = Instance.new("BindableEvent")
 	resetEvent.Name = "ConquestResetEvent"
 	resetEvent.Parent = game:GetService("ServerStorage")
 end
-(resetEvent :: BindableEvent).Event:Connect(resetSectorC)
+(resetEvent :: BindableEvent).Event:Connect(resetStructures)
 ReplicatedStorage.FpsSpike:SetAttribute("ArenaMode", true)
 Combat.Start({
 	SpawnFor = function(player: Player)
-		return if player.UserId % 2 == 0 then hqWest else hqEast
+		return if player.Team and player.Team.Name == "Bravo" then hqEast else hqWest
 	end,
-	Reset = resetSectorC,
+	Reset = resetStructures,
 	WorldHit = worldHit,
 })
