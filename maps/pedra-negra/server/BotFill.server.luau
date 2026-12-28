@@ -38,6 +38,8 @@ type BotEntry = {
 	Ammo: number,
 	Reloading: boolean,
 	NextFire: number,
+	Target: BasePart?,
+	Burst: number,
 	NextRepath: number,
 	TargetSector: string,
 	LastPos: Vector3,
@@ -61,11 +63,45 @@ local function getTeamSpawn(teamName: string): Vector3
 	return if teamName == "Alpha" then Vector3.new(-710, 4, 90) else Vector3.new(710, 4, -90)
 end
 
+local equip = require(ReplicatedStorage.FpsSpike.Equipment)
+local casualty = ServerStorage:WaitForChild("BotCasualty") :: BindableEvent
+local loaded, template = pcall(function()
+	return Players:CreateHumanoidModelFromDescriptionAsync(
+		Instance.new("HumanoidDescription"),
+		Enum.HumanoidRigType.R15
+	)
+end)
+if not loaded then
+	warn("R15 unavailable", template)
+end
+
 local function createBotRig(
 	name: string,
 	teamName: string,
 	spawnPos: Vector3
 ): (Model, Humanoid, BasePart, BasePart)
+	if loaded then
+		local soldier = template:Clone()
+		soldier.Name = name
+		soldier:SetAttribute("TeamName", teamName)
+		soldier:SetAttribute("IsBot", true)
+		local root = soldier.HumanoidRootPart
+		local humanoid = soldier.Humanoid
+		humanoid.DisplayName = name
+		humanoid.WalkSpeed = 18
+		for _, part in soldier:GetChildren() do
+			if part:IsA("BasePart") and part.Name ~= "Head" then
+				part.Color = if string.find(part.Name, "Torso")
+					then TEAM_COLORS[teamName]
+					else Color3.fromRGB(61, 69, 64)
+			end
+		end
+		soldier:PivotTo(CFrame.new(spawnPos))
+		equip(soldier, "Rifle")
+		soldier.Parent = botsFolder
+		root:SetNetworkOwner(nil)
+		return soldier, humanoid, root, soldier.Head
+	end
 	local model = Instance.new("Model")
 	model.Name = name
 	model:SetAttribute("IsBot", true)
@@ -212,6 +248,7 @@ local function spawnBot(teamName: string)
 		Ammo = Rifle.Magazine,
 		Reloading = false,
 		NextFire = 0,
+		Burst = 0,
 		NextRepath = 0,
 		TargetSector = "",
 		LastPos = pos,
@@ -223,33 +260,28 @@ local function spawnBot(teamName: string)
 	}
 	table.insert(bots, entry)
 
-	hum.Died:Connect(function()
-		entry.Alive = false
-		if ConquestState:GetAttribute("Phase") == "Active" then
-			local attr = if teamName == "Alpha" then "AlphaTickets" else "BravoTickets"
-			local cur = (ConquestState:GetAttribute(attr) :: number?) or 0
-			ConquestState:SetAttribute(attr, math.max(0, cur - Config.TicketLossPerKill))
+	local function died()
+		if entry.Destroyed or not entry.Alive then
+			return
 		end
+		entry.Alive = false
+		casualty:Fire(teamName)
 		task.delay(Config.RespawnDelay, function()
 			if entry.Destroyed then
 				return
 			end
-			if entry.Model.Parent then
-				entry.Model:Destroy()
-			end
-			local newPos = getTeamSpawn(teamName)
-			local nm, nh, nr, nhead = createBotRig(name, teamName, newPos)
-			entry.Model = nm
-			entry.Humanoid = nh
-			entry.Root = nr
-			entry.Head = nhead
-			entry.Ammo = Rifle.Magazine
-			entry.Reloading = false
-			entry.Waypoints = {}
-			entry.WaypointIndex = 1
+			entry.Model:Destroy()
+			local origin = getTeamSpawn(teamName)
+			entry.Model, entry.Humanoid, entry.Root, entry.Head =
+				createBotRig(name, teamName, origin)
+			entry.Humanoid.Died:Once(died)
+			entry.Target, entry.StuckTime, entry.LastPos = nil, 0, origin
+			entry.Ammo, entry.Reloading, entry.Burst = Rifle.Magazine, false, 0
+			entry.Waypoints, entry.WaypointIndex, entry.NextRepath = {}, 1, 0
 			entry.Alive = true
 		end)
-	end)
+	end
+	hum.Died:Once(died)
 end
 
 local function rebalanceBots()
@@ -369,18 +401,34 @@ local function stepBot(bot: BotEntry, now: number)
 		return
 	end
 	local enemyPart, enemyHum = findVisibleEnemy(bot)
+	if bot.Target ~= enemyPart then
+		bot.Target = enemyPart
+		bot.Burst = 0
+		bot.NextFire =
+			math.max(bot.NextFire, now + Config.BotReaction * (0.85 + 0.3 * math.random()))
+	end
 	if enemyPart and enemyHum and not bot.Reloading and now >= bot.NextFire then
 		if bot.Ammo <= 0 then
 			bot.Reloading = true
+			local current = bot.Model
+			current:SetAttribute("Reloading", true)
 			task.delay(Rifle.Reload, function()
-				if not bot.Destroyed then
+				if not bot.Destroyed and bot.Model == current then
+					current:SetAttribute("Reloading", false)
 					bot.Ammo = Rifle.Magazine
 					bot.Reloading = false
 				end
 			end)
 		else
 			bot.Ammo -= 1
-			bot.NextFire = now + Config.BotFireInterval
+			bot.Model:SetAttribute("ShotAt", workspace:GetServerTimeNow())
+			bot.Burst += 1
+			if bot.Burst >= Config.BotBurstSize then
+				bot.Burst = 0
+				bot.NextFire = now + Config.BotPause
+			else
+				bot.NextFire = now + Config.BotFireInterval
+			end
 			local toEnemy = (enemyPart.Position - bot.Head.Position).Unit
 			local spread = Vector3.new(
 				(math.random() - 0.5) * Config.BotSpread,
@@ -424,13 +472,29 @@ local function stepBot(bot: BotEntry, now: number)
 
 	-- Navegação por objetivo com recálculo limitado
 	if now >= bot.NextRepath then
-		bot.NextRepath = now + Config.BotRepathInterval
+		bot.NextRepath = now + Config.BotRepathInterval + math.random() * 0.65
 		local targetPos = pickObjectiveTarget(bot)
+		if enemyPart and (bot.Reloading or bot.Humanoid.Health < 45) then
+			local side = (enemyPart.Position - bot.Root.Position).Unit:Cross(Vector3.yAxis)
+			local params = RaycastParams.new()
+			params.FilterDescendantsInstances = { bot.Model, enemyPart.Parent }
+			for _, sign in { -1, 1 } do
+				local candidate = bot.Root.Position + side * sign * 12
+				local hit = workspace:Raycast(candidate, enemyPart.Position - candidate, params)
+				if hit and hit.Instance.Anchored and hit.Distance < 10 then
+					targetPos = candidate
+					break
+				end
+			end
+		end
 		if targetPos then
 			local path = PathfindingService:CreatePath({ AgentCanJump = true })
 			local ok = pcall(function()
 				path:ComputeAsync(bot.Root.Position, targetPos)
 			end)
+			if bot.Destroyed or not bot.Alive then
+				return
+			end
 			if ok and path.Status == Enum.PathStatus.Success then
 				bot.Waypoints = path:GetWaypoints()
 				bot.WaypointIndex = 2
@@ -468,7 +532,10 @@ if resetEvent and resetEvent:IsA("BindableEvent") then
 	end)
 end
 
-Players.PlayerAdded:Connect(function()
+Players.PlayerAdded:Connect(function(player)
+	player:GetPropertyChangedSignal("Team"):Connect(function()
+		task.defer(rebalanceBots)
+	end)
 	task.defer(rebalanceBots)
 end)
 Players.PlayerRemoving:Connect(function()

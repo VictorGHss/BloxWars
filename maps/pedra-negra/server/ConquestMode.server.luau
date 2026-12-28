@@ -86,6 +86,16 @@ local function publishState()
 	end
 end
 
+local casualty = Instance.new("BindableEvent")
+casualty.Name = "BotCasualty"
+casualty.Event:Connect(function(team)
+	if phase == "Active" and (team == "Alpha" or team == "Bravo") then
+		tickets[team] = math.max(0, tickets[team] - Config.TicketLossPerKill)
+		publishState()
+	end
+end)
+casualty.Parent = game:GetService("ServerStorage")
+
 local function resetMatch()
 	tickets.Alpha = Config.StartingTickets
 	tickets.Bravo = Config.StartingTickets

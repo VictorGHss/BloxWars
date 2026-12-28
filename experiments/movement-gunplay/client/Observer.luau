@@ -45,7 +45,7 @@ end
 local function pose(character, owner, joints, dt)
 	joints.clock = (joints.clock or 0)
 		+ dt * (if owner:GetAttribute("MovementState") == "Sprint" then 1.45 else 1)
-	local state = owner:GetAttribute("MovementState")
+	local state = owner:GetAttribute("MovementState") or "Normal"
 	local flat = state == "Dive" or state == "Deitado"
 	local sliding = state == "Slide"
 	local crouch = state == "Agachado"
@@ -105,10 +105,28 @@ end
 
 local function start(localPlayer)
 	local cache = {}
+	local botJoints = setmetatable({}, { __mode = "k" })
 	Players.PlayerRemoving:Connect(function(owner)
 		cache[owner] = nil
 	end)
 	RunService.PreSimulation:Connect(function(dt)
+		local map = workspace:FindFirstChild("IlhaDePedraNegra")
+		local bots = map and map:FindFirstChild("Bots")
+		if bots then
+			for _, bot in bots:GetChildren() do
+				local root = bot.PrimaryPart
+				if
+					root
+					and (root.Position - workspace.CurrentCamera.CFrame.Position).Magnitude
+						< 260
+				then
+					if not botJoints[bot] then
+						botJoints[bot] = { lean = 0, raise = 0 }
+					end
+					pose(bot, bot, botJoints[bot], dt)
+				end
+			end
+		end
 		for _, owner in Players:GetPlayers() do
 			local character = owner.Character
 			if not character then

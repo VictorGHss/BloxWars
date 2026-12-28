@@ -15,9 +15,12 @@ local ConquestConfig = {
 	BotThinkInterval = 0.35, -- atualização escalonada de IA
 	BotRepathInterval = 3.5, -- recálculo de rota limitado
 	BotDetectionRange = 140,
-	BotFireInterval = 0.45,
-	BotDamage = 18,
-	BotSpread = 0.08,
+	BotReaction = 0.72,
+	BotBurstSize = 3,
+	BotPause = 1.15,
+	BotFireInterval = 0.32,
+	BotDamage = 13,
+	BotSpread = 0.125,
 	SectorOrder = table.freeze({ "A", "B", "C", "D", "E" }),
 }
 

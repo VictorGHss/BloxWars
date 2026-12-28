@@ -15,3 +15,7 @@ Overhaul-C.rbxlx · physics, bloxwars-movement. Rojo/StyLua/Selene e Play solo. 
 ## D · ab275fa
 
 Overhaul-D1.rbxlx · bloxwars-destruction, physics. Rojo/StyLua/Selene. G em Play D, 84,5 studs/s, detonação e limpeza. Verificar colapso com dano na Ilha em H. Segue E.
+
+## E · 2736cb1
+
+Overhaul-E.rbxlx · camera, animation-vfx, game-feel. Rojo/StyLua/Selene. UAL1/2 CC0, curvas in-place de quadris e joelhos, tronco e braços procedurais. Conferir ADS e poses em I. D em Play, marreta abriu parede e pilar NW, último impacto 8,96 ms, T restaurou munição e equipamento. Segue F.
