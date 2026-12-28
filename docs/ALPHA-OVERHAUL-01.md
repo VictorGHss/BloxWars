@@ -2,7 +2,7 @@
 
 ## A · d5660b9
 
-Overhaul-A.rbxlx · networking, characters, animation-vfx, studio-mcp. Rojo/StyLua/Selene e Play solo. Rifle e marreta na RightHand, 6 tiros, recarga 30/144. Falta observador remoto e entrada tardia. Segue B.
+Overhaul-A.rbxlx · networking, characters, animation-vfx, studio-mcp. Rojo/StyLua/Selene e Play solo. Rifle e marreta na RightHand, 6 tiros, recarga 30/144. Observador e entrada tardia em I. Segue B.
 
 ## B · 0a34b31
 
@@ -24,6 +24,16 @@ Overhaul-E.rbxlx · camera, animation-vfx, game-feel. Rojo/StyLua/Selene. UAL1/2
 
 Overhaul-F.rbxlx · npc-ai, characters. Rojo/StyLua/Selene e Play solo. Sete bots com mãos R15 e AK, 3 Alpha + 4 Bravo, deslocamento observado. Pendente combate prolongado. Segue G.
 
-## G · 9be6d15
+## G · 9be6d15 + b3ebf5e
 
-Overhaul-G.rbxlx · audio, game-feel. Rojo/StyLua/Selene. Kenney Impact Sounds CC0, 130 OGG, 10 selecionados em .build/Kenney. Upload autorizado, bloqueado por Local file access. Integrar IDs e medir reprodução. Segue H.
+Overhaul-G.rbxlx · audio, game-feel. Rojo/StyLua/Selene. Kenney Impact Sounds CC0 1.0, 130 OGG. Upload privado via Creator Dashboard, conta 2277065958. Em I, 10/10 aprovados e reproduzidos nos dois clientes (tempo e volume). IDs e fontes em `experiments/movement-gunplay/shared/SoundBank.luau`. Roblox rejeitou BW_Glass 91125658549780 e BW_Slide 89418050245771. Substituídos por BW_GlassLight e BW_SlideSnow, sem reenvio dos rejeitados. Segue H.
+
+## H · 215f49c
+
+Overhaul-H.rbxlx · building, bloxwars-destruction. Rojo/StyLua/Selene e Play solo. Colisores A–E 21/44/24/23/21, reset T restaurou 133. Latência simulada 50+50 ms, ping 103 ms. Granada rolou além do alvo. Segue I com ajuste e reteste.
+
+## I · 87221c9
+
+Overhaul-I2.rbxlx · studio-mcp, debugging, networking, animation-vfx, audio, bloxwars-movement, bloxwars-destruction. Rojo/StyLua/Selene. Server & Clients, 2 jogadores + 6 bots. Preparação de posições no servidor, ações por input. Entrada tardia confirmou marreta, pilar NW perdido e 132 colisores nos dois clientes. Ambos registraram sprint, slide, dive, prone, gancho e recarga. Bindings temporários simularam L3/B/LB/RB. ADS deitado com 6 disparos. Em 8 tracers por cliente, erro máximo nas extremidades < 0,000006 stud. Eliminação 100 → 0, ticket debitado e respawn com 1 rifle. Bot aliado manteve HP.
+
+Granada, vidro e marreta em C. Gancho sobreviveu à remalhagem e soltou com AnchorDestroyed ao perder a face. Marreta abriu A/B/D/E. Na integração anterior, queda parcial da laje oeste preservou a leste. Vídeos e testes externos não realizados. Queda intermitente contra a fachada A em alta velocidade motivou I3.

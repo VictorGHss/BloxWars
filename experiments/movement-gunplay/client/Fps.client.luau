@@ -453,6 +453,8 @@ local diveDirection = Vector3.zero
 local grappleNeedsLaunch = false
 local grappleLength = 0
 local grappleReleasedAt: number? = nil
+local grappleBalance: AlignOrientation? = nil
+local balanceUntil = 0
 local grappleFloor = RaycastParams.new()
 grappleFloor.RespectCanCollide = true
 local movement = Vector3.zero
@@ -484,6 +486,21 @@ local function attach(character)
 	end
 	humanoid, root = nextHumanoid, nextRoot
 	grappleFloor.FilterDescendantsInstances = { character }
+	-- Physics mode has no Humanoid balance. Resist wall-induced roll without locking yaw.
+	local axis = Instance.new("Attachment")
+	axis.Name = "GrappleUp"
+	axis.CFrame = CFrame.Angles(0, 0, math.pi / 2)
+	axis.Parent = root
+	local balance = Instance.new("AlignOrientation")
+	balance.Name = "GrappleBalance"
+	balance.Enabled = false
+	balance.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	balance.AlignType = Enum.AlignType.PrimaryAxisParallel
+	balance.CFrame = axis.CFrame
+	balance.Attachment0 = axis
+	balance.RigidityEnabled = true
+	balance.Parent = root
+	grappleBalance, balanceUntil = balance, 0
 	baseHip = humanoid.HipHeight
 	humanoid.UseJumpPower = true
 	humanoid.JumpPower = tuning.JumpSpeed
@@ -983,6 +1000,11 @@ local function sweep(velocity, dt)
 end
 
 RunService.PreSimulation:Connect(function(dt)
+	local now = os.clock()
+	if grappleBalance and grappleBalance.Parent then
+		local airborne = grappleAnchor ~= nil or grappleReleasedAt ~= nil
+		grappleBalance.Enabled = humanoid.Health > 0 and (airborne or now < balanceUntil)
+	end
 	if
 		not active()
 		and not (
@@ -1003,7 +1025,6 @@ RunService.PreSimulation:Connect(function(dt)
 	local analog = inputFrame.ApplyDeadzone(move:GetState())
 	local desired = inputFrame.ComputeWorldMoveDir(analog, forward, right) * analog.Magnitude
 
-	local now = os.clock()
 	local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
 	if gamepadDiveAt and now >= gamepadDiveAt then
 		gamepadDiveAt = nil
@@ -1065,6 +1086,8 @@ RunService.PreSimulation:Connect(function(dt)
 			and workspace:Raycast(root.Position, -Vector3.yAxis * reach, grappleFloor)
 		if landed and now - grappleReleasedAt >= worldTools.GrappleReleaseGroundGrace then
 			grappleReleasedAt = nil
+			balanceUntil = now + worldTools.GrappleReleaseGroundGrace
+			root.AssemblyLinearVelocity = sweep(root.AssemblyLinearVelocity, dt)
 			humanoid:ChangeState(Enum.HumanoidStateType.Running)
 		else
 			if desired.Magnitude > 0.01 then
