@@ -93,7 +93,7 @@ function Rig.Pose(rig, dt, state, pace, aim)
 end
 
 local function placeArm(armParts, camera, weapon, target, side)
-	local shoulder = camera:PointToWorldSpace(Vector3.new(side * 0.57, -0.59, 0.16))
+	local shoulder = camera:PointToWorldSpace(Vector3.new(side * 0.51, -0.52, 0.10))
 	local reach = target - shoulder
 	if reach.Magnitude < 0.001 then
 		return
@@ -113,7 +113,9 @@ local function placeArm(armParts, camera, weapon, target, side)
 	link(armParts.upper, shoulder, elbow)
 	link(armParts.lower, elbow, cuffPosition)
 	armParts.wrist.CFrame = armParts.lower.CFrame + (cuffPosition - armParts.lower.Position)
-	armParts.hand.CFrame = (weapon - weapon.Position) + target
+	armParts.hand.CFrame = CFrame.new(target)
+		* (weapon - weapon.Position)
+		* CFrame.Angles(if side == 1 then -0.1 else 0.2, 0, if side == 1 then -0.1 else -1.15)
 	armParts.fingers.CFrame = armParts.hand.CFrame * CFrame.new(-side * 0.08, -0.057, -0.025)
 end
 
@@ -168,20 +170,23 @@ function Rig.Render(
 		local knee = flat:PointToWorldSpace(
 			Vector3.new(
 				side * 0.35,
-				floor * 0.49 + slide * 0.19,
+				floor * 0.49 + slide * 0.19 + math.max(step, 0) * 0.32,
 				-0.44 - slide * 0.72 + prone * 1.04 + step * 0.36
 			)
 		)
 		local ankle = flat:PointToWorldSpace(
 			Vector3.new(
 				side * 0.36,
-				floor + 0.23 + math.max(step, 0) * 0.11,
+				floor + 0.23 + math.max(step, 0) * 0.3,
 				-0.72 - slide * 1.35 + prone * 1.92 + step * 0.53
 			)
 		)
 		link(leg.upper, hip, knee)
 		link(leg.lower, knee, ankle)
-		leg.boot.CFrame = (flat - flat.Position) + ankle - flat.LookVector * -0.13
+		local toe = math.max(step, 0) * 0.39 + slide * 0.68 - prone * 0.65
+		leg.boot.CFrame = CFrame.new(ankle + flat.LookVector * 0.13)
+			* (flat - flat.Position)
+			* CFrame.Angles(toe, -side * 0.1, 0)
 		leg.upper.Transparency, leg.lower.Transparency, leg.boot.Transparency =
 			1 - visibility, 1 - visibility, 1 - visibility
 	end

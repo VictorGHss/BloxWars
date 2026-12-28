@@ -1193,8 +1193,12 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 	lastCamera = camera
 	camera.CFrame = unmodifiedCamera * CFrame.Angles(cameraOffset.X, cameraOffset.Y, 0)
 	local crosshairCenter = camera.ViewportSize * 0.5
-	local aimRay = camera:ViewportPointToRay(crosshairCenter.X, crosshairCenter.Y)
+	local aimRay = camera:ViewportPointToRay(crosshairCenter.X, crosshairCenter.Y, 0)
 
+	if playing and equippedTool ~= lastSentTool then
+		lastSentTool = equippedTool
+		remote:FireServer("tool", equippedTool)
+	end
 	if playing and fire:GetState() then
 		if equippedTool == "Sledge" then
 			if now >= nextSledge then
@@ -1217,7 +1221,7 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 				math.min(cameraOffset.X + pitchKick, rifle.RecoilAccumulationCap),
 				math.clamp(cameraOffset.Y + yawKick, -0.045, 0.045)
 			)
-			vmKickVel += rifle.ViewmodelSpringStiffness * 0.07
+			vmKickVel += rifle.ViewmodelSpringStiffness * 0.048 * adsMult
 		end
 	end
 	-- Spring independente para o viewmodel
@@ -1252,6 +1256,11 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		then math.clamp((now - reloadStartedAt) / rifle.Reload, 0, 1)
 		else 0
 	local reloadReach = math.sin(reloadPhase * math.pi) ^ 2
+	local throwAt = player.Character and player.Character:GetAttribute("ThrowAt")
+	local throw = if throwAt
+		then math.sin(math.pi * math.clamp((workspace:GetServerTimeNow() - throwAt) / 0.48, 0, 1))
+		else 0
+	stancePose *= CFrame.new(0, -throw * 0.38, 0.12 * throw) * CFrame.Angles(-throw * 0.27, 0, 0)
 	local equippedTransform
 	local rightGrip
 	local leftGrip
@@ -1289,7 +1298,7 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		if viewmodel.Parent ~= camera then
 			viewmodel.Parent = camera
 		end
-		local hip = CFrame.new(0.48, -0.46, if imported then -0.94 else -0.6)
+		local hip = CFrame.new(0.43, -0.43, if imported then -1.02 else -0.6)
 			* stancePose
 			* CFrame.new(0, -0.14 * reloadReach, vmKick * rifle.ViewmodelKickBack)
 			* CFrame.Angles(
@@ -1299,9 +1308,9 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 			)
 		-- Pivot the ADS pose around the optic. Cosmetic recoil moves in depth only
 		-- at full ADS, so the optic and center ray agree while the camera recoils.
-		local ads = CFrame.new(0, 0, -0.85 + vmKick * rifle.ViewmodelKickBack * 0.4)
+		local ads = CFrame.new(0, 0, -1.08 + vmKick * rifle.ViewmodelKickBack * 0.4)
 			* CFrame.new(-aimPointLocal)
-		local adsWeight = aimAlpha * (1 - reloadReach)
+		local adsWeight = aimAlpha * (1 - reloadReach) * (1 - throw)
 		viewmodel:PivotTo(camera.CFrame * hip:Lerp(ads, adsWeight))
 		flash.CFrame = muzzleAtt.WorldCFrame
 		equippedTransform = viewmodel:GetPivot()
@@ -1348,10 +1357,6 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		then "Marreta"
 		elseif reloading then "Recarregando"
 		else "Rifle"
-	if equippedTool ~= lastSentTool then
-		lastSentTool = equippedTool
-		remote:FireServer("tool", equippedTool)
-	end
 	if currentState ~= lastSentState then
 		lastSentState = currentState
 		remote:FireServer("state", currentState)
