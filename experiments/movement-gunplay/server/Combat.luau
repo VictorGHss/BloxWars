@@ -289,10 +289,37 @@ function Combat.Start(map)
 			nade.Size = Vector3.new(0.75, 0.75, 0.75)
 			nade.Color = Color3.fromRGB(48, 62, 52)
 			nade.Material = Enum.Material.Metal
-			nade.CFrame = CFrame.new(head.Position + direction.Unit * 2)
-			nade.AssemblyLinearVelocity = direction.Unit * worldTools.GrenadeThrowSpeed
-				+ Vector3.new(0, worldTools.GrenadeUpBoost, 0)
+			local params = RaycastParams.new()
+			params.FilterDescendantsInstances = { character }
+			params.RespectCanCollide = true
+			local obstruction =
+				workspace:Spherecast(head.Position, 0.4, direction.Unit * 2.5, params)
+			local launchDistance = if obstruction
+				then math.max(0, obstruction.Distance - 0.1)
+				else 2.5
+			nade.Position = head.Position + direction.Unit * launchDistance
+			nade.CustomPhysicalProperties = PhysicalProperties.new(1, 0.75, 0.22)
 			nade.Parent = workspace
+			nade:SetNetworkOwner(nil)
+			nade.AssemblyLinearVelocity = direction.Unit * worldTools.GrenadeThrowSpeed
+				+ Vector3.yAxis * worldTools.GrenadeUpBoost
+				+ head.AssemblyLinearVelocity * 0.45
+			nade.AssemblyAngularVelocity = Vector3.new(8, 3, 5)
+			character:SetAttribute("ThrowAt", workspace:GetServerTimeNow())
+			local trail = Instance.new("Trail")
+			for i, side in { -1, 1 } do
+				local pin = Instance.new("Attachment")
+				pin.Position = Vector3.new(0.1 * side, 0, 0)
+				pin.Parent = nade
+				if i == 1 then
+					trail.Attachment0 = pin
+				else
+					trail.Attachment1 = pin
+				end
+			end
+			trail.Lifetime = 0.16
+			trail.Transparency = NumberSequence.new(0.35, 1)
+			trail.Parent = nade
 			activeGrenades[nade] = nade
 
 			task.delay(worldTools.GrenadeFuse, function()
@@ -300,7 +327,10 @@ function Combat.Start(map)
 					return
 				end
 				activeGrenades[nade] = nil
-				local blastPos = if nade.Parent then nade.Position else head.Position
+				if not nade.Parent then
+					return
+				end
+				local blastPos = nade.Position
 				if nade.Parent then
 					nade:Destroy()
 				end
@@ -318,7 +348,13 @@ function Combat.Start(map)
 					end
 					local dist = (hrp.Position - blastPos).Magnitude
 					if dist <= blastRadius then
-						local falloff = math.clamp(1 - dist / blastRadius, 0.15, 1)
+						local cover = RaycastParams.new()
+						cover.RespectCanCollide = true
+						cover.FilterDescendantsInstances = { model }
+						if workspace:Raycast(blastPos, hrp.Position - blastPos, cover) then
+							return
+						end
+						local falloff = math.clamp(1 - dist / blastRadius, 0, 1)
 						hum:TakeDamage(worldTools.GrenadePlayerDamage * falloff)
 					end
 				end
@@ -340,31 +376,36 @@ function Combat.Start(map)
 
 				-- Dano estrutural agrupado via autoridade única existente
 				if map.WorldHit then
-					local overlap = OverlapParams.new()
-					overlap.FilterType = Enum.RaycastFilterType.Exclude
-					overlap.FilterDescendantsInstances = {}
-					local hitParts = workspace:GetPartBoundsInRadius(
-						blastPos,
-						worldTools.GrenadeStructuralRadius,
-						overlap
-					)
-					local hitModels: { [Instance]: boolean } = {}
-					for _, hp in hitParts do
-						local key = hp.Parent or hp
-						if not hitModels[key] then
-							hitModels[key] = true
-							local delta = hp.Position - blastPos
-							local normal = if delta.Magnitude > 0.01
-								then -delta.Unit
-								else Vector3.yAxis
+					-- Select one nearest contact per voxel member before any remesh.
+					local contacts = {}
+					local radius = worldTools.GrenadeStructuralRadius
+					for _, part in workspace:GetPartBoundsInRadius(blastPos, radius) do
+						local key = if part.Name == "Surface" then part.Parent.Parent else part
+						if not part.Anchored or not part.CanQuery then
+							continue
+						end
+						local point = part:GetClosestPointOnSurface(blastPos)
+						local delta = blastPos - point
+						local distance = delta.Magnitude
+						if
+							distance <= radius
+							and (not contacts[key] or distance < contacts[key].distance)
+						then
+							contacts[key] = {
+								Instance = part,
+								Position = point,
+								Normal = if distance > 0.001 then delta.Unit else Vector3.yAxis,
+								distance = distance,
+							}
+						end
+					end
+					for _, contact in contacts do
+						if contact.Instance:IsDescendantOf(workspace) then
+							local factor = 1 - contact.distance / radius
 							map.WorldHit(
-								{
-									Instance = hp,
-									Position = hp.Position,
-									Normal = normal,
-								},
-								worldTools.GrenadeStructuralDamage,
-								worldTools.GrenadeStructuralRadius,
+								contact,
+								worldTools.GrenadeStructuralDamage * factor,
+								math.max(1, radius * factor),
 								"Grenade"
 							)
 						end
@@ -502,6 +543,13 @@ function Combat.Start(map)
 		end
 		remote:FireAllClients(player, "fire", origin, endpoint, hit, hitMaterial)
 	end)
+	local resetEvent = game:GetService("ServerStorage"):FindFirstChild("ConquestResetEvent")
+	if resetEvent then
+		resetEvent.Event:Connect(function()
+			clearAllGrenades()
+			clearAllGrapples("MatchReset")
+		end)
+	end
 	remote.Parent = shared
 end
 

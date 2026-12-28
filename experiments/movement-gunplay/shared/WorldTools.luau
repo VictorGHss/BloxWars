@@ -30,12 +30,12 @@ local WorldTools = {
 	-- Granada experimental (ALPHA-03)
 	GrenadeCount = 2,
 	GrenadeFuse = 2.0,
-	GrenadeThrowSpeed = 68,
-	GrenadeUpBoost = 16,
+	GrenadeThrowSpeed = 98,
+	GrenadeUpBoost = 30,
 	GrenadeCooldown = 1.0,
 	GrenadeBlastRadius = 18,
 	GrenadePlayerDamage = 95,
-	GrenadeStructuralDamage = 90,
+	GrenadeStructuralDamage = 190,
 	GrenadeStructuralRadius = 6.5,
 	GrenadeExplosionAudio = "rbxassetid://139210252225248",
 }

@@ -376,14 +376,96 @@ local lightCap = makePart(
 lightCap.CanQuery = false
 
 -- Sistema destrutível representativo no Setor C (reutiliza VoxelMember + SupportGraph + Materials)
+local SupportGraph = require(script.Parent.VoxelLegacy.SupportGraph)
+local GridCodec = require(script.Parent.VoxelLegacy.GridCodec)
 local members = {}
+local buildings = {}
+local falling = Instance.new("Folder")
+falling.Name = "Falling"
+falling.Parent = mapFolder
+local function release(island)
+	local model = Instance.new("Model")
+	model.Name = "Detached"
+	for name, cells in island.CellsByMember do
+		members[name].detach(cells, model)
+	end
+	local primary
+	for _, part in model:GetChildren() do
+		part.CanCollide, part.CanQuery, part.CanTouch = false, false, false
+		if primary then
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0, weld.Part1, weld.Parent = primary, part, primary
+		else
+			primary = part
+		end
+		part.Anchored = false
+	end
+	if primary then
+		model.Parent = falling
+		primary:SetNetworkOwner(nil)
+		primary.AssemblyAngularVelocity = Vector3.new(0.4, 0.2, 0.65)
+		game:GetService("Debris"):AddItem(model, 1.8)
+	else
+		model:Destroy()
+	end
+end
+
+local function settle(building, elapsed)
+	local result =
+		SupportGraph.EvaluateBuilding(building.graph, building.ports, {}, building.timers, elapsed)
+	for _, island in result.DisconnectedIslands do
+		release(island)
+	end
+	for _, island in result.FailedOverloadIslands do
+		release(island)
+	end
+	if #result.OverloadedIds > 0 and not building.pending then
+		building.pending = true
+		task.delay(0.16, function()
+			if buildings[building.id] ~= building then
+				return
+			end
+			building.pending = false
+			settle(building, 0.16)
+		end)
+	end
+end
+
+local function foundation(id, center, size)
+	local graph = buildings[id].graph
+	local ground = table.clone(select(2, next(graph)))
+	ground.MemberId, ground.Role, ground.IsFoundation = "Ground", "Foundation", true
+	ground.OriginCFrame, ground.Extents, ground.CellPitch = CFrame.new(center), size, size
+	ground.GridX, ground.GridY, ground.GridZ = 1, 1, 1
+	ground.Chunks = GridCodec.CreateMemberChunks(1, 1, 1)
+	graph.Ground = ground
+	local ports = {}
+	for _, port in SupportGraph.BuildContactPorts(graph) do
+		-- Each slab bay needs its own support. A neighbouring bay is not a cantilever.
+		if not (port.IsHorizontal and graph[port.FromMemberId].Role == "Slab") then
+			table.insert(ports, port)
+		end
+	end
+	buildings[id].ports = ports
+end
 local glass = {}
 local GLASS_HEALTH = 36
 
 local function addVoxel(def: { any }, matKind: string)
 	local color = if matKind == "Brick" then COL_BRICK else COL_WALL
-	local apply, data = VoxelMember.Create(destructibleFolder, def, color)
-	members[def[1]] = { apply = apply, data = data, materialKind = matKind }
+	local apply, data, detach = VoxelMember.Create(destructibleFolder, def, color)
+	local id = string.split(def[1], "_")[1]
+	local building = buildings[id] or { id = id, graph = {}, ports = {}, timers = {} }
+	buildings[id] = building
+	data.BuildingId = id
+	data.SelfWeight = data.GridX * data.GridY * data.GridZ * 0.1
+	local threshold = StructuralCapacity.GetThresholds(matKind)
+	data.IntactCapacity = if data.Role == "Pillar"
+		then data.GridX * data.GridZ * 2.8 / threshold.MinCrossSectionRatio
+		else 10000
+	building.graph[def[1]] = data
+	members[def[1]] =
+		{ apply = apply, data = data, detach = detach, materialKind = matKind, building = building }
 end
 
 local function addPane(name: string, pos: Vector3, size: Vector3)
@@ -396,6 +478,11 @@ end
 
 local function resetSectorC()
 	destructibleFolder:ClearAllChildren()
+	falling:ClearAllChildren()
+	table.clear(buildings)
+	for key in destructibleFolder:GetAttributes() do
+		destructibleFolder:SetAttribute(key, nil)
+	end
 	table.clear(members)
 	table.clear(glass)
 
@@ -438,6 +525,7 @@ local function resetSectorC()
 		{ "C_Slab_E", Vector3.new(11, baseY + 12.5, 0), Vector3.new(22, 1, 44), "Slab" },
 		"Concrete"
 	)
+	foundation("C", Vector3.new(0, baseY - 0.5, 0), Vector3.new(50, 1, 54))
 	-- Janelas quebráveis
 	addPane("C_Glass_S", Vector3.new(2, baseY + 6, 24), Vector3.new(8, 7, 0.3))
 	-- Ponto de gancho metálico
@@ -485,15 +573,18 @@ local function worldHit(
 	local matKind = member.materialKind or "Concrete"
 	local mat = Materials.Get(matKind)
 	local mult = if sourceKind == "Sledge" then mat.SledgeMultiplier else mat.RifleMultiplier
+	local started = os.clock()
 	local result = member.apply(
 		impact.Position - impact.Normal * 1.25,
 		(baseRadius or 1.65) * mat.RadiusMultiplier,
-		(baseDamage or 5) * mult
+		(baseDamage or 5) * mult,
+		sourceKind == "Sledge"
 	)
 	if result.RemovedCells > 0 and member.data.Role == "Pillar" then
 		local isCapable, minCross, solidRatio =
 			StructuralCapacity.EvaluateSupport(member.data, matKind)
 		if not isCapable then
+			member.data.IntactCapacity = 0
 			destructibleFolder:SetAttribute("PillarLost_" .. folder.Name, true)
 			destructibleFolder:SetAttribute(
 				"PillarCross_" .. folder.Name,
@@ -505,6 +596,13 @@ local function worldHit(
 			)
 		end
 	end
+	if result.RemovedCells > 0 then
+		settle(member.building, 0)
+	end
+	destructibleFolder:SetAttribute(
+		"LastImpactMs",
+		math.round((os.clock() - started) * 100000) / 100
+	)
 	return result.DamagedCells > 0, matKind
 end
 
