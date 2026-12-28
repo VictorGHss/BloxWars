@@ -518,6 +518,19 @@ grenadeAction.Pressed:Connect(function()
 	end
 end)
 
+local function hasClearance()
+	local distance = math.max(0, baseHip - humanoid.HipHeight)
+	if distance < 0.05 then
+		return true
+	end
+	return not workspace:Blockcast(
+		CFrame.new(root.Position + Vector3.yAxis * 1.3),
+		Vector3.new(1.6, 0.5, 1.1),
+		Vector3.yAxis * (distance + 1),
+		grappleFloor
+	)
+end
+
 sprint.Pressed:Connect(function()
 	if not active() then
 		return
@@ -525,6 +538,9 @@ sprint.Pressed:Connect(function()
 	local now = os.clock()
 	local wasSliding = now < slideEnd
 	if wasSliding or stance or prone then
+		if not hasClearance() then
+			return
+		end
 		-- Slide-cancel direto: Sprint -> Slide -> Sprint (sem exigir segundo toque em slide)
 		slideEnd = 0
 		stance = false
@@ -555,7 +571,12 @@ local function startDive()
 		return
 	end
 	local now = os.clock()
-	if now < diveCooldownUntil or now < diveRecoveryUntil then
+	if
+		humanoid.FloorMaterial == Enum.Material.Air
+		or not hasClearance()
+		or now < diveCooldownUntil
+		or now < diveRecoveryUntil
+	then
 		return
 	end
 	local camera = workspace.CurrentCamera
@@ -591,8 +612,14 @@ local function changePosture()
 	end
 	local now = os.clock()
 	if prone then
+		if not hasClearance() then
+			return
+		end
 		prone = false
 		stance = true
+		return
+	end
+	if stance and not hasClearance() then
 		return
 	end
 	if now < slideEnd then
@@ -613,7 +640,8 @@ local function changePosture()
 		slideDirection = movement.Unit
 		slideSpeed = math.min(
 			tuning.SlideMaxEntrySpeed,
-			math.max(speed, tuning.SprintSpeed) * tuning.SlideEntryMultiplier
+			math.max(root.AssemblyLinearVelocity:Dot(slideDirection), speed)
+				* tuning.SlideEntryMultiplier
 		)
 		stance = true
 		sprintToggled = false
@@ -658,6 +686,9 @@ jump.Pressed:Connect(function()
 		return
 	end
 	if diveActive then
+		return
+	end
+	if not hasClearance() then
 		return
 	end
 	if prone then
@@ -954,15 +985,23 @@ RunService.PreSimulation:Connect(function(dt)
 		if diveNeedsLaunch then
 			diveNeedsLaunch = false
 			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-			root.AssemblyLinearVelocity = diveDirection * tuning.DiveHorizontalSpeed
-				+ Vector3.new(0, tuning.DiveUpwardSpeed, 0)
+			local velocity = root.AssemblyLinearVelocity
+			local launch = diveDirection
+					* math.max(tuning.DiveHorizontalSpeed, velocity:Dot(diveDirection))
+				+ Vector3.yAxis * tuning.DiveUpwardSpeed
+			root:ApplyImpulse((launch - velocity) * root.AssemblyMass)
+			humanoid:Move(Vector3.zero)
 		else
-			local currentVel = root.AssemblyLinearVelocity
-			local horiz = diveDirection * tuning.DiveHorizontalSpeed
-			root.AssemblyLinearVelocity = Vector3.new(horiz.X, currentVel.Y, horiz.Z)
+			local velocity = root.AssemblyLinearVelocity
+			local steering = desired - diveDirection * desired:Dot(diveDirection)
+			if velocity.Y > 0 or not grounded then
+				root:ApplyImpulse(steering * tuning.AirSteer * dt * root.AssemblyMass)
+			end
 		end
-		local landed = grounded and elapsed >= tuning.DiveMinDuration
-		if landed or elapsed >= tuning.DiveMaxDuration then
+		local landed = grounded
+			and root.AssemblyLinearVelocity.Y <= 1
+			and elapsed >= tuning.DiveMinDuration
+		if landed or (elapsed >= tuning.DiveMaxDuration and grounded) then
 			diveActive = false
 			prone = true
 			stance = false
@@ -991,7 +1030,16 @@ RunService.PreSimulation:Connect(function(dt)
 		end
 	end
 	local sprintInput = if sprintMode == "Toggle" then sprintToggled else sprint:GetState()
-	local sliding = grounded and now < slideEnd
+	local sliding = now < slideEnd
+		and (
+			grounded
+			or workspace:Raycast(
+					root.Position,
+					-Vector3.yAxis * (humanoid.HipHeight + root.Size.Y / 2 + 0.45),
+					grappleFloor
+				)
+				~= nil
+		)
 	local sprinting = not stance
 		and not prone
 		and sprintInput
@@ -1001,7 +1049,15 @@ RunService.PreSimulation:Connect(function(dt)
 	local target = tuning.WalkSpeed
 	if sliding then
 		local t = math.clamp((slideEnd - now) / tuning.SlideDuration, 0, 1)
-		target = tuning.SlideEndSpeed + (slideSpeed - tuning.SlideEndSpeed) * (t * t)
+		local blend = slideDirection:Lerp(desired, math.min(tuning.SlideSteer * dt, 0.1))
+		if blend.Magnitude > 0.01 then
+			slideDirection = blend.Unit
+		end
+		local carry = root.AssemblyLinearVelocity:Dot(slideDirection)
+		target = math.max(
+			tuning.SlideEndSpeed + (slideSpeed - tuning.SlideEndSpeed) * t,
+			math.min(tuning.SlideMaxEntrySpeed, carry) * math.exp(-dt * 1.5)
+		)
 		desired = slideDirection
 	elseif now < diveRecoveryUntil then
 		target = tuning.ProneSpeed * 0.4
@@ -1014,7 +1070,7 @@ RunService.PreSimulation:Connect(function(dt)
 	elseif sprinting then
 		target = inputFrame.ComputeOmnisprintSpeed(desired, forward)
 	end
-	if not grounded then
+	if not sliding then
 		slideEnd = 0
 	end
 	movement = movement:Lerp(
@@ -1024,7 +1080,13 @@ RunService.PreSimulation:Connect(function(dt)
 			if grounded then tuning.MoveSmoothGround else tuning.MoveSmoothAir
 		)
 	)
-	speed += (target - speed) * inputFrame.ExpSmoothAlpha(dt, tuning.SpeedSmooth)
+	speed += (target - speed) * inputFrame.ExpSmoothAlpha(
+		dt,
+		if sliding
+			then tuning.MoveSmoothGround
+			elseif speed > target then tuning.BrakeSmooth
+			else tuning.SpeedSmooth
+	)
 	humanoid.WalkSpeed = speed
 	local hipOffset = if prone
 		then tuning.ProneHipOffset
