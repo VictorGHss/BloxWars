@@ -106,6 +106,13 @@ local function gripRifle(character, joints, angle, reloading, kick)
 			end
 			joints[name] = joint
 		end
+		-- Attachments can replicate after the constraint or disappear first on death.
+		local joint = joints[name]
+		if
+			joint:IsA("AnimationConstraint") and (not joint.Attachment0 or not joint.Attachment1)
+		then
+			return
+		end
 	end
 	local aim = pitch(angle)
 	local palm = aim * Vector3.new(0.31, 0.34, -0.86 + 0.08 * kick)
@@ -131,6 +138,10 @@ local function gripRifle(character, joints, angle, reloading, kick)
 end
 
 local function pose(character, owner, joints, dt)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
 	joints.clock = (joints.clock or 0)
 		+ dt * (if owner:GetAttribute("MovementState") == "Sprint" then 1.45 else 1)
 	local state = owner:GetAttribute("MovementState") or "Normal"
