@@ -416,6 +416,10 @@ local function settle(building, elapsed)
 	for _, island in result.FailedOverloadIslands do
 		release(island)
 	end
+	if #result.FailedOverloadIslands > 0 then
+		settle(building, 0)
+		return
+	end
 	if #result.OverloadedIds > 0 and not building.pending then
 		building.pending = true
 		task.delay(0.16, function()
@@ -483,7 +487,7 @@ local function addVoxel(def: { any }, matKind: string)
 	data.SelfWeight = data.GridX * data.GridY * data.GridZ * 0.1
 	local threshold = StructuralCapacity.GetThresholds(matKind)
 	data.IntactCapacity = if data.Role == "Pillar"
-		then data.GridX * data.GridZ * 2.8 / threshold.MinCrossSectionRatio
+		then data.GridX * data.GridZ * 3.1 / threshold.MinCrossSectionRatio
 		else 10000
 	building.graph[def[1]] = data
 	members[def[1]] =
@@ -620,6 +624,18 @@ local function resetStructures()
 	addPane("C_Glass_S", Vector3.new(2, baseY + 6, 24), Vector3.new(8, 7, 0.3))
 end
 
+local surfaceSounds = {
+	[Enum.Material.WoodPlanks] = "Wood",
+	[Enum.Material.Wood] = "Wood",
+	[Enum.Material.Metal] = "Metal",
+	[Enum.Material.Brick] = "Brick",
+	[Enum.Material.Glass] = "Glass",
+	[Enum.Material.Ground] = "Dirt",
+	[Enum.Material.Grass] = "Dirt",
+	[Enum.Material.Sand] = "Dirt",
+	[Enum.Material.Slate] = "Dirt", -- Island blockout
+}
+
 local function worldHit(
 	impact: RaycastResult,
 	baseDamage: number?,
@@ -641,7 +657,7 @@ local function worldHit(
 		return true, "Glass"
 	end
 	if not collider:IsDescendantOf(destructibleFolder) then
-		return false, "Concrete"
+		return false, surfaceSounds[impact.Material] or "Concrete"
 	end
 	local folder: Instance = collider
 	while folder.Parent and folder.Parent ~= destructibleFolder do

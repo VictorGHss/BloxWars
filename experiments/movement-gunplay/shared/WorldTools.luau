@@ -29,6 +29,7 @@ local WorldTools = {
 
 	-- Granada experimental (ALPHA-03)
 	GrenadeCount = 2,
+	GrenadeRollDrag = 5.5,
 	GrenadeFuse = 2.0,
 	GrenadeThrowSpeed = 98,
 	GrenadeUpBoost = 30,

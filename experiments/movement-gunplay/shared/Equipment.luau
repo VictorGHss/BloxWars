@@ -21,6 +21,10 @@ return function(character, tool)
 	local weapon
 	if tool == "Rifle" then
 		weapon = rifleModel.prepare(script.Parent:FindFirstChild("AK12_Viewmodel"))
+		if weapon then
+			-- Match the full R15 rig without changing the camera-space viewmodel.
+			weapon:ScaleTo(weapon:GetScale() * 1.4)
+		end
 	end
 	if not weapon then
 		weapon = Instance.new("Model")

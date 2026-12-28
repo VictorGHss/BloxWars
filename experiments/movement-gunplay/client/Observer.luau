@@ -42,6 +42,94 @@ local function playLegs(character, joints, state, now, apply)
 	end
 end
 
+-- Solve in the torso frame. Both joint classes expose Transform but use
+-- different bind frames. Keep the authored attachments and joint offsets.
+local function bind(joint)
+	if joint:IsA("Motor6D") then
+		return joint.C0, joint.C1
+	end
+	return joint.Attachment0.CFrame, joint.Attachment1.CFrame
+end
+
+local function align(from, to)
+	local axis = from:Cross(to)
+	if axis.Magnitude < 0.0001 then
+		return CFrame.identity
+	end
+	return CFrame.fromAxisAngle(axis.Unit, from:Angle(to))
+end
+
+local function reach(joints, side, target, orientation)
+	local shoulder, elbow, wrist =
+		joints[side .. "Shoulder"], joints[side .. "Elbow"], joints[side .. "Wrist"]
+	local s0, s1 = bind(shoulder)
+	local e0, e1 = bind(elbow)
+	local w0, w1 = bind(wrist)
+	local upper = e0.Position - s1.Position
+	local lower = w0.Position - e1.Position
+	local a, b = upper.Magnitude, lower.Magnitude
+	local offset = target - s0.Position
+	if offset.Magnitude < 0.001 or a < 0.01 or b < 0.01 then
+		return
+	end
+	local dir = offset.Unit
+	local length = math.clamp(offset.Magnitude, math.abs(a - b) + 0.001, a + b - 0.001)
+	local axis = Vector3.new(if side == "Right" then 0.65 else -0.65, -1, 0.15)
+	local pole = axis - dir * axis:Dot(dir)
+	if pole.Magnitude < 0.001 then
+		return
+	end
+	local projection = (length * length + a * a - b * b) / (2 * length)
+	local bend = dir * projection
+		+ pole.Unit * math.sqrt(math.max(0, a * a - projection * projection))
+	local upperRotation = align(upper, bend)
+	local lowerRotation = align(lower, dir * length - bend)
+	shoulder.Transform = s0.Rotation:Inverse() * upperRotation * s1.Rotation
+	elbow.Transform = (upperRotation * e0.Rotation):Inverse() * lowerRotation * e1.Rotation
+	wrist.Transform = (lowerRotation * w0.Rotation):Inverse() * orientation * w1.Rotation
+end
+
+local function gripRifle(character, joints, angle, reloading, kick)
+	local hand = character:FindFirstChild("RightHand")
+	local left = character:FindFirstChild("LeftHand")
+	local socket = hand and hand:FindFirstChild("RightGripAttachment")
+	if not socket or not left then
+		return
+	end
+	for _, name in
+		{ "RightShoulder", "LeftShoulder", "RightElbow", "LeftElbow", "RightWrist", "LeftWrist" }
+	do
+		if not joints[name] or not joints[name].Parent then
+			local joint = character:FindFirstChild(name, true)
+			if not joint or not (joint:IsA("Motor6D") or joint:IsA("AnimationConstraint")) then
+				return
+			end
+			joints[name] = joint
+		end
+	end
+	local aim = pitch(angle)
+	local palm = aim * Vector3.new(0.31, 0.34, -0.86 + 0.08 * kick)
+	local handRotation = aim * pitch(90)
+	local _, rightWrist = bind(joints.RightWrist)
+	reach(
+		joints,
+		"Right",
+		palm + handRotation * (rightWrist.Position - socket.Position),
+		handRotation
+	)
+	local _, leftWrist = bind(joints.LeftWrist)
+	local support = if reloading
+		then Vector3.new(-0.12, -0.28, -0.27)
+		else Vector3.new(-0.18, 0.04, -1.04)
+	local supportRotation = handRotation * CFrame.Angles(0, 0, -0.65)
+	reach(
+		joints,
+		"Left",
+		palm + aim * support + supportRotation * leftWrist.Position,
+		supportRotation
+	)
+end
+
 local function pose(character, owner, joints, dt)
 	joints.clock = (joints.clock or 0)
 		+ dt * (if owner:GetAttribute("MovementState") == "Sprint" then 1.45 else 1)
@@ -62,11 +150,10 @@ local function pose(character, owner, joints, dt)
 		elseif crouch then -18
 		elseif state == "Sprint" then -12
 		else 0
-	local throwing = math.sin(
-		math.pi * math.clamp((now - (character:GetAttribute("ThrowAt") or 0)) / 0.48, 0, 1)
-	)
-	local raise = if throwing > 0
-		then 85 + 68 * throwing
+	local throwPhase = (now - (character:GetAttribute("ThrowAt") or 0)) / 0.48
+	local throwing = throwPhase >= 0 and throwPhase < 1
+	local raise = if throwing
+		then 85 + 68 * math.sin(math.pi * throwPhase)
 		elseif hammer then 68 - 58 * swing
 		elseif reload then 66
 		elseif state == "Sprint" then 58
@@ -93,6 +180,15 @@ local function pose(character, owner, joints, dt)
 		pitch((if state == "Gancho" then 132 elseif reload then 55 else 86) - joints.lean)
 			* CFrame.Angles(0, -0.48, 0)
 	)
+	if not hammer and state ~= "Gancho" and not throwing then
+		local aim = owner:GetAttribute("AimPitch") or 0
+		gripRifle(character, joints, joints.raise - 85 - joints.lean + aim, reload, kick)
+	else
+		apply("RightElbow", CFrame.identity)
+		apply("LeftElbow", CFrame.identity)
+		apply("RightWrist", CFrame.identity)
+		apply("LeftWrist", CFrame.identity)
+	end
 	if flat then
 		apply("LeftHip", pitch(0))
 		apply("RightHip", pitch(0))

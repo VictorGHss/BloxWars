@@ -470,11 +470,13 @@ local sledgeSwingAt = -math.huge
 local equippedTool = "Rifle"
 local lastSentTool = "Rifle"
 local lastSentState = "Normal"
+local sentPitch, nextAim = 0, 0
 local grappleAnchor: Vector3? = nil
 local currentState = "Normal"
 
 local function attach(character)
 	lastSentState, lastSentTool = "Normal", "Rifle"
+	sentPitch, nextAim = 0, 0
 	local nextHumanoid = character:WaitForChild("Humanoid", 10)
 	local nextRoot = character:WaitForChild("HumanoidRootPart", 10)
 	if not nextRoot or not nextHumanoid or player.Character ~= character then
@@ -864,7 +866,9 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 			if matName ~= "Player" then
 				spawnLocalDebris(endpoint, color, 6, 0.55)
 			end
-			impact(matName, endpoint, 0.65)
+		end
+		if matName and typeof(endpoint) == "Vector3" then
+			impact(matName, endpoint, if hit then 0.65 else 0.35)
 		end
 		return
 	end
@@ -885,7 +889,9 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 		if matName ~= "Player" then
 			spawnLocalDebris(endpoint, color, 2, 0.28)
 		end
-		impact(matName, endpoint, 0.42)
+	end
+	if matName and typeof(endpoint) == "Vector3" then
+		impact(matName, endpoint, if hit then 0.42 else 0.22)
 	end
 	if typeof(origin) ~= "Vector3" or typeof(endpoint) ~= "Vector3" then
 		return
@@ -1234,6 +1240,7 @@ local function footwork(dt)
 				elseif
 					floor == Enum.Material.Grass
 					or floor == Enum.Material.Ground
+					or floor == Enum.Material.Slate
 					or floor == Enum.Material.Sand
 				then "StepDirt"
 				elseif floor == Enum.Material.Metal then "Metal"
@@ -1438,6 +1445,13 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 		then "Marreta"
 		elseif reloading then "Recarregando"
 		else "Rifle"
+	if playing and now >= nextAim then
+		local angle = math.round(math.deg(math.asin(math.clamp(camera.CFrame.LookVector.Y, -1, 1))))
+		if math.abs(angle - sentPitch) >= 2 then
+			sentPitch, nextAim = angle, now + 0.1
+			remote:FireServer("aim", angle)
+		end
+	end
 	if currentState ~= lastSentState then
 		lastSentState = currentState
 		remote:FireServer("state", currentState)

@@ -84,6 +84,7 @@ function Combat.Start(map)
 			clearGrapple(player, "Respawn")
 			player:SetAttribute("EquippedTool", "Rifle")
 			player:SetAttribute("MovementState", "Normal")
+			player:SetAttribute("AimPitch", 0)
 			task.defer(function()
 				local hand = character:WaitForChild(
 					if character:FindFirstChild("Right Arm") then "Right Arm" else "RightHand",
@@ -222,6 +223,13 @@ function Combat.Start(map)
 			return
 		end
 
+		if action == "aim" and type(direction) == "number" and math.abs(direction) <= 90 then
+			if os.clock() >= (state.nextAim or 0) then
+				state.nextAim = os.clock() + 0.07
+				player:SetAttribute("AimPitch", math.clamp(direction, -60, 60))
+			end
+			return
+		end
 		if action == "state" and poses[direction] then
 			player:SetAttribute("MovementState", direction)
 			return
@@ -298,7 +306,7 @@ function Combat.Start(map)
 				then math.max(0, obstruction.Distance - 0.1)
 				else 2.5
 			nade.Position = head.Position + direction.Unit * launchDistance
-			nade.CustomPhysicalProperties = PhysicalProperties.new(1, 0.75, 0.22)
+			nade.CustomPhysicalProperties = PhysicalProperties.new(1, 0.82, 0.08, 20, 100)
 			nade.Parent = workspace
 			nade:SetNetworkOwner(nil)
 			nade.AssemblyLinearVelocity = direction.Unit * worldTools.GrenadeThrowSpeed
@@ -321,6 +329,23 @@ function Combat.Start(map)
 			trail.Transparency = NumberSequence.new(0.35, 1)
 			trail.Parent = nade
 			activeGrenades[nade] = nade
+			params.FilterDescendantsInstances = { character, nade }
+			-- A sphere rolls indefinitely on the flat terraces without contact drag.
+			local rolling
+			rolling = RunService.Heartbeat:Connect(function(dt)
+				if not activeGrenades[nade] or not nade.Parent then
+					rolling:Disconnect()
+					return
+				end
+				local ground = workspace:Raycast(nade.Position, -Vector3.yAxis * 0.49, params)
+				if ground and ground.Normal.Y > 0.7 then
+					local drag = math.exp(-worldTools.GrenadeRollDrag * dt)
+					local velocity = nade.AssemblyLinearVelocity
+					nade.AssemblyLinearVelocity =
+						Vector3.new(velocity.X * drag, velocity.Y, velocity.Z * drag)
+					nade.AssemblyAngularVelocity *= drag
+				end
+			end)
 
 			task.delay(worldTools.GrenadeFuse, function()
 				if not activeGrenades[nade] then
@@ -435,7 +460,7 @@ function Combat.Start(map)
 			local endpoint = result and result.Position
 				or origin + direction.Unit * worldTools.SledgeRange
 			local hit = false
-			local hitMaterial = "Concrete"
+			local hitMaterial: string? = nil
 			if result then
 				local part = result.Instance
 				local model = part:FindFirstAncestorOfClass("Model")
@@ -516,7 +541,7 @@ function Combat.Start(map)
 		local result = workspace:Raycast(origin, direction.Unit * rifle.Range, params)
 		local endpoint = result and result.Position or origin + direction.Unit * rifle.Range
 		local hit = false
-		local hitMaterial = "Concrete"
+		local hitMaterial: string? = nil
 		if result then
 			local part = result.Instance
 			local model = part:FindFirstAncestorOfClass("Model")
