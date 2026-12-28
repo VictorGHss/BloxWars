@@ -10,16 +10,19 @@ local WorldTools = {
 	SledgePlayerDamage = 45,
 
 	-- Gancho vertical (mobilidade alternativa para 2º pavimento)
-	GrappleRange = 55,
+	GrappleRange = 95,
 	GrappleCooldown = 0.45,
 	GrappleMinDistance = 4.5,
 	GrappleMaxDuration = 3.8,
-	GrappleReelSpeed = 30,
-	GrapplePreload = 2,
-	GrappleMaxApproachSpeed = 72,
-	GrappleMaxPullAccel = 260,
-	GrappleTangentAccel = 88,
-	GrappleTangentSpeed = 74,
+	GrappleReelSpeed = 46,
+	GrapplePreload = 3,
+	GrappleLiftSpeed = 31,
+	GrappleLaunchSpeed = 35,
+	GrappleSkin = 0.18,
+	GrappleMaxApproachSpeed = 92,
+	GrappleMaxPullAccel = 390,
+	GrappleTangentAccel = 115,
+	GrappleTangentSpeed = 96,
 	GrappleAirAccel = 32,
 	GrappleGravityScale = 0.55,
 	GrappleReleaseGroundGrace = 0.12,
@@ -67,7 +70,7 @@ function WorldTools.StepGrapple(
 		local approach = math.clamp(reelSpeed + 10 * stretch, 0, WorldTools.GrappleMaxApproachSpeed)
 		local centripetal = tangent:Dot(tangent) / math.max(distance, WorldTools.GrappleMinDistance)
 		pull = math.clamp(
-			12 * (approach - radialSpeed) + centripetal,
+			12 * (approach - radialSpeed) + centripetal + math.max(0, -radialSpeed) * 8,
 			0,
 			WorldTools.GrappleMaxPullAccel
 		)

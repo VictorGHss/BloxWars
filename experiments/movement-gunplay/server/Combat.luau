@@ -128,12 +128,7 @@ function Combat.Start(map)
 	local function anchorContainer(part)
 		local chunk = part.Parent
 		local member = chunk and chunk.Parent
-		if
-			part.Name == "Surface"
-			and member
-			and member.Parent
-			and member.Parent.Name == "Structure"
-		then
+		if part.Name == "Surface" and member and member.Parent and member:IsA("Folder") then
 			return member
 		end
 		return part
@@ -245,6 +240,7 @@ function Combat.Start(map)
 			clearGrapple(player, "Replaced")
 			local params = RaycastParams.new()
 			params.FilterDescendantsInstances = { character }
+			params.RespectCanCollide = true
 			local result =
 				workspace:Raycast(head.Position, direction.Unit * worldTools.GrappleRange, params)
 			if not result or not result.Instance.CanCollide or not result.Instance.Anchored then

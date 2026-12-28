@@ -906,8 +906,48 @@ for _, owner in Players:GetPlayers() do
 end
 require(script.Parent.Observer).start(player)
 
+-- Sweep the body, preserving velocity along a surface instead of stopping the swing.
+local function sweep(velocity, dt)
+	local skin = worldTools.GrappleSkin
+	local step = math.clamp(dt, 1 / 120, 1 / 25)
+	local height = humanoid.HipHeight + root.Size.Y / 2
+	local drop = workspace:Raycast(
+		root.Position,
+		-Vector3.yAxis * (height + skin + math.max(0, -velocity.Y * step)),
+		grappleFloor
+	)
+	if drop and drop.Normal.Y > 0.55 then
+		local limit = (height + skin - drop.Distance) / step
+		velocity += Vector3.yAxis * math.max(
+			0,
+			math.min(limit, worldTools.GrappleLiftSpeed) - velocity.Y
+		)
+	end
+	local travel = velocity * step
+	if travel.Magnitude > 0.001 then
+		local hit = workspace:Blockcast(
+			CFrame.new(root.Position),
+			Vector3.new(1.7, math.min(height * 1.8, 3.4), 1.7),
+			travel + travel.Unit * skin,
+			grappleFloor
+		)
+		if hit and hit.Normal.Y < 0.55 then
+			velocity -= hit.Normal * math.min(0, velocity:Dot(hit.Normal))
+		end
+	end
+	return velocity
+end
+
 RunService.PreSimulation:Connect(function(dt)
-	if not active() then
+	if
+		not active()
+		and not (
+			root
+			and root.Parent
+			and humanoid.Health > 0
+			and (grappleAnchor or grappleReleasedAt)
+		)
+	then
 		gamepadDiveAt = nil
 		if humanoid then
 			humanoid:Move(Vector3.zero)
@@ -936,8 +976,24 @@ RunService.PreSimulation:Connect(function(dt)
 			humanoid:Move(Vector3.zero)
 			-- The same movement script integrates velocity here; suspend Humanoid air braking.
 			humanoid:ChangeState(Enum.HumanoidStateType.Physics)
-			if grounded and grappleAnchor.Y > root.Position.Y + 1 then
-				velocity = Vector3.new(velocity.X, math.max(velocity.Y, 17), velocity.Z)
+			local delta = grappleAnchor - root.Position
+			local horizontal = Vector3.new(delta.X, 0, delta.Z)
+			if horizontal.Magnitude > 1 then
+				local forwardSpeed = velocity:Dot(horizontal.Unit)
+				velocity += horizontal.Unit * math.max(
+					0,
+					worldTools.GrappleLaunchSpeed - forwardSpeed
+				)
+			end
+			if
+				grounded
+				or workspace:Raycast(root.Position, -Vector3.yAxis * (baseHip + 1.7), grappleFloor)
+			then
+				velocity = Vector3.new(
+					velocity.X,
+					math.max(velocity.Y, worldTools.GrappleLiftSpeed),
+					velocity.Z
+				)
 			end
 		end
 		velocity, grappleLength = worldTools.StepGrapple(
@@ -949,15 +1005,19 @@ RunService.PreSimulation:Connect(function(dt)
 			workspace.Gravity,
 			dt
 		)
-		root.AssemblyLinearVelocity = velocity
+		root.AssemblyLinearVelocity = sweep(velocity, dt)
+		if (root.Position - grappleAnchor).Magnitude < worldTools.GrappleMinDistance then
+			releaseGrapple()
+			remote:FireServer("grappleCancel")
+		end
 		currentState = "Gancho"
 		gui:SetAttribute("Movement", currentState)
 		return
 	end
 
 	if grappleReleasedAt then
-		local reach = humanoid.HipHeight + root.Size.Y * 0.5 + 0.16
-		local landed = root.AssemblyLinearVelocity.Y <= 0
+		local reach = humanoid.HipHeight + root.Size.Y * 0.5 + worldTools.GrappleSkin + 0.25
+		local landed = root.AssemblyLinearVelocity.Y <= 1
 			and workspace:Raycast(root.Position, -Vector3.yAxis * reach, grappleFloor)
 		if landed and now - grappleReleasedAt >= worldTools.GrappleReleaseGroundGrace then
 			grappleReleasedAt = nil
@@ -974,6 +1034,7 @@ RunService.PreSimulation:Connect(function(dt)
 							worldTools.GrappleAirAccel * desired.Magnitude * math.min(dt, 1 / 30)
 						)
 			end
+			root.AssemblyLinearVelocity = sweep(root.AssemblyLinearVelocity, dt)
 			currentState = "Ar"
 			gui:SetAttribute("Movement", currentState)
 			return
