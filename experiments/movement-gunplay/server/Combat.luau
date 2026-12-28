@@ -49,6 +49,7 @@ function Combat.Start(map)
 			return
 		end
 		activeGrapples[player] = nil
+		player:SetAttribute("GrapplePoint", nil)
 		player:SetAttribute("GrappleActive", false)
 		remote:FireAllClients(player, "grappleEnd", reason or "Cancelled")
 	end
@@ -63,57 +64,17 @@ function Combat.Start(map)
 		end
 	end
 
-	local function attachThirdPersonWeapons(character: Model, toolName: string)
-		local oldRifle = character:FindFirstChild("ThirdPersonRifle")
-		if oldRifle then
-			oldRifle:Destroy()
-		end
-		local oldSledge = character:FindFirstChild("ThirdPersonSledge")
-		if oldSledge then
-			oldSledge:Destroy()
-		end
-		local anchor = character:FindFirstChild("RightHand")
-			or character:FindFirstChild("Right Arm")
-			or character:FindFirstChild("HumanoidRootPart")
-		if not anchor or not anchor:IsA("BasePart") then
-			return
-		end
-		if toolName == "Sledge" then
-			local sledge = Instance.new("Part")
-			sledge.Name = "ThirdPersonSledge"
-			sledge.Size = Vector3.new(0.22, 2.2, 0.45)
-			sledge.Color = Color3.fromRGB(112, 82, 54)
-			sledge.Material = Enum.Material.Wood
-			sledge.CanCollide = false
-			sledge.CanTouch = false
-			sledge.CanQuery = false
-			sledge.Massless = true
-			sledge.CFrame = anchor.CFrame
-				* CFrame.new(0, -0.35, -0.95)
-				* CFrame.Angles(math.rad(-75), 0, 0)
-			sledge.Parent = character
-			local weld = Instance.new("WeldConstraint")
-			weld.Part0 = anchor
-			weld.Part1 = sledge
-			weld.Parent = sledge
-		else
-			local gun = Instance.new("Part")
-			gun.Name = "ThirdPersonRifle"
-			gun.Size = Vector3.new(0.24, 0.34, 2.4)
-			gun.Color = Color3.fromRGB(36, 42, 48)
-			gun.Material = Enum.Material.Metal
-			gun.CanCollide = false
-			gun.CanTouch = false
-			gun.CanQuery = false
-			gun.Massless = true
-			gun.CFrame = anchor.CFrame * CFrame.new(0.05, 0.1, -1.0)
-			gun.Parent = character
-			local weld = Instance.new("WeldConstraint")
-			weld.Part0 = anchor
-			weld.Part1 = gun
-			weld.Parent = gun
-		end
-	end
+	local equip = require(shared.Equipment)
+	local poses = {
+		Normal = true,
+		Ar = true,
+		Gancho = true,
+		Sprint = true,
+		Slide = true,
+		Agachado = true,
+		Dive = true,
+		Deitado = true,
+	}
 
 	local function register(player)
 		if map.SpawnFor then
@@ -123,7 +84,15 @@ function Combat.Start(map)
 			clearGrapple(player, "Respawn")
 			player:SetAttribute("EquippedTool", "Rifle")
 			player:SetAttribute("MovementState", "Normal")
-			attachThirdPersonWeapons(character, "Rifle")
+			task.defer(function()
+				local hand = character:WaitForChild(
+					if character:FindFirstChild("Right Arm") then "Right Arm" else "RightHand",
+					10
+				)
+				if hand and player.Character == character then
+					equip(character, player:GetAttribute("EquippedTool"))
+				end
+			end)
 			local state = {
 				character = character,
 				ammo = rifle.Magazine,
@@ -250,13 +219,16 @@ function Combat.Start(map)
 		end
 
 		if action == "tool" and (direction == "Rifle" or direction == "Sledge") then
+			if player:GetAttribute("EquippedTool") == direction then
+				return
+			end
 			player:SetAttribute("EquippedTool", direction)
-			attachThirdPersonWeapons(character, direction)
+			equip(character, direction)
 			return
 		end
 
-		if action == "state" and typeof(direction) == "string" then
-			player:SetAttribute("MovementState", string.sub(direction, 1, 16))
+		if action == "state" and poses[direction] then
+			player:SetAttribute("MovementState", direction)
 			return
 		end
 
@@ -296,6 +268,7 @@ function Combat.Start(map)
 				position = result.Position,
 				startedAt = now,
 			}
+			player:SetAttribute("GrapplePoint", result.Position)
 			player:SetAttribute("GrappleActive", true)
 			remote:FireAllClients(player, "grappleStart", result.Position)
 			return
@@ -407,7 +380,7 @@ function Combat.Start(map)
 			return
 		end
 
-		if action == "sledge" then
+		if action == "sledge" and player:GetAttribute("EquippedTool") == "Sledge" then
 			if
 				now < state.nextSledge
 				or typeof(direction) ~= "Vector3"
@@ -415,6 +388,7 @@ function Combat.Start(map)
 			then
 				return
 			end
+			character:SetAttribute("SwingAt", workspace:GetServerTimeNow())
 			state.nextSledge = now + worldTools.SledgeCooldown - 0.02
 			local params = RaycastParams.new()
 			params.FilterDescendantsInstances = { character }
@@ -453,7 +427,7 @@ function Combat.Start(map)
 			return
 		end
 
-		if state.reloading then
+		if state.reloading or player:GetAttribute("EquippedTool") ~= "Rifle" then
 			return
 		end
 		if action == "reload" and state.ammo < rifle.Magazine and state.reserve > 0 then
@@ -499,6 +473,7 @@ function Combat.Start(map)
 		state.nextShot = now + rifle.Interval - 0.005
 		state.ammo -= 1
 		state.shots += 1
+		character:SetAttribute("ShotAt", workspace:GetServerTimeNow())
 		publish(player, state)
 
 		local result = workspace:Raycast(origin, direction.Unit * rifle.Range, params)

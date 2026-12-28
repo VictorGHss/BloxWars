@@ -173,81 +173,9 @@ local aimPointAtt: Attachment
 local muzzleAtt: Attachment
 local flash: Part
 
-local function findAttachment(model, name)
-	for _, descendant in model:GetDescendants() do
-		if descendant:IsA("Attachment") and descendant.Name == name then
-			return descendant
-		end
-	end
-	return nil
-end
-
-local function prepareImported(template)
-	if not template or not template:IsA("Model") or not template.Archivable then
-		return nil
-	end
-	local model = template:Clone()
-	local receiver = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
-	local barrel = model:FindFirstChild("Barrel", true)
-	local stock = model:FindFirstChild("Stock", true)
-	local sight = findAttachment(model, "AimPoint")
-	local grip = findAttachment(model, "Grip")
-	if
-		not receiver
-		or not barrel
-		or not barrel:IsA("BasePart")
-		or not stock
-		or not stock:IsA("BasePart")
-		or not sight
-		or not grip
-	then
-		model:Destroy()
-		return nil
-	end
-
-	local _, bounds = model:GetBoundingBox()
-	local length = math.max(bounds.X, bounds.Y, bounds.Z)
-	local forward = barrel.CFrame.LookVector
-	if forward:Dot(barrel.Position - stock.Position) < 0 then
-		forward = -forward
-	end
-	local up = sight.WorldPosition - grip.WorldPosition
-	up -= forward * up:Dot(forward)
-	if length < 0.1 or up.Magnitude < 0.01 then
-		model:Destroy()
-		return nil
-	end
-
-	-- Normalize the presentation pivot without changing the persisted private mesh.
-	local presentation = CFrame.lookAt(receiver.Position, receiver.Position + forward, up.Unit)
-	model.PrimaryPart = receiver
-	receiver.PivotOffset = receiver.CFrame:ToObjectSpace(presentation)
-	model:ScaleTo(model:GetScale() * (2.35 / length))
-
-	local muzzle = findAttachment(model, "Muzzle") or makeAttachment(barrel, "Muzzle", Vector3.zero)
-	muzzle.Position =
-		muzzle.Parent.CFrame:PointToObjectSpace(barrel.Position + forward * (barrel.Size.Z * 0.5))
-
-	-- Open sight aligned to the rifle bore in the normalized presentation pivot.
-	local pivot = model:GetPivot()
-	local authored = pivot:PointToObjectSpace(sight.WorldPosition)
-	local center = Vector3.new(
-		pivot:PointToObjectSpace(muzzle.WorldPosition).X,
-		authored.Y + 0.052,
-		authored.Z
-	)
-	sight.Position = sight.Parent.CFrame:PointToObjectSpace(pivot:PointToWorldSpace(center))
-	local color = Color3.fromRGB(38, 45, 46)
-	for _, side in { -1, 1 } do
-		local post =
-			makePiece(model, "OpenSightPost", Vector3.new(0.024, 0.067, 0.04), Vector3.zero, color)
-		post.CFrame = pivot * CFrame.new(center + Vector3.new(side * 0.079, -0.027, 0))
-	end
-	local bridge =
-		makePiece(model, "OpenSightBase", Vector3.new(0.18, 0.029, 0.055), Vector3.zero, color)
-	bridge.CFrame = pivot * CFrame.new(center + Vector3.new(0, -0.07, 0))
-	return model, sight, muzzle
-end
+local rifleModel = require(shared.RifleModel)
+local findAttachment = rifleModel.attachment
+local prepareImported = rifleModel.prepare
 
 local imported, importedAim, importedMuzzle =
 	prepareImported(shared:FindFirstChild("AK12_Viewmodel"))
@@ -503,8 +431,13 @@ local grappleAnchor: Vector3? = nil
 local currentState = "Normal"
 
 local function attach(character)
-	humanoid = character:WaitForChild("Humanoid")
-	root = character:WaitForChild("HumanoidRootPart")
+	lastSentState, lastSentTool = "Normal", "Rifle"
+	local nextHumanoid = character:WaitForChild("Humanoid", 10)
+	local nextRoot = character:WaitForChild("HumanoidRootPart", 10)
+	if not nextRoot or not nextHumanoid or player.Character ~= character then
+		return
+	end
+	humanoid, root = nextHumanoid, nextRoot
 	grappleFloor.FilterDescendantsInstances = { character }
 	baseHip = humanoid.HipHeight
 	humanoid.UseJumpPower = true
@@ -810,7 +743,9 @@ end
 remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 	if kind == "grappleStart" then
 		if typeof(arg1) == "Vector3" then
-			createCable(actor, arg1)
+			if actor == player then
+				createCable(actor, arg1)
+			end
 			if actor == player and root then
 				grappleAnchor = arg1
 				grappleNeedsLaunch = true
@@ -886,9 +821,20 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 	if typeof(origin) ~= "Vector3" or typeof(endpoint) ~= "Vector3" then
 		return
 	end
+	local gun = actor.Character and actor.Character:FindFirstChild("ThirdPersonRifle")
+	local muzzle = gun and gun:FindFirstChild("Muzzle", true)
 	local visualOrigin = if actor == player and equippedTool == "Rifle"
 		then muzzleAtt.WorldPosition
+		elseif muzzle then muzzle.WorldPosition
 		else origin
+	if actor ~= player and muzzle then
+		playSound(rifle.Audio.Fire, 0.45, 0.04, muzzle)
+		local light = Instance.new("PointLight")
+		light.Color = Color3.fromRGB(255, 192, 104)
+		light.Range, light.Brightness = 6, 3
+		light.Parent = muzzle
+		Debris:AddItem(light, 0.055)
+	end
 	local span = (endpoint - visualOrigin).Magnitude
 	if span < 0.1 then
 		return
@@ -909,6 +855,25 @@ remote.OnClientEvent:Connect(function(actor, kind, arg1, arg2, arg3, arg4)
 end)
 
 Players.PlayerRemoving:Connect(removeCable)
+local function watchCable(owner)
+	if owner == player then
+		return
+	end
+	local function refresh()
+		local point = owner:GetAttribute("GrapplePoint")
+		removeCable(owner)
+		if point then
+			createCable(owner, point)
+		end
+	end
+	owner:GetAttributeChangedSignal("GrapplePoint"):Connect(refresh)
+	refresh()
+end
+Players.PlayerAdded:Connect(watchCable)
+for _, owner in Players:GetPlayers() do
+	watchCable(owner)
+end
+require(script.Parent.Observer).start(player)
 
 RunService.PreSimulation:Connect(function(dt)
 	if not active() then
@@ -1267,38 +1232,6 @@ RunService:BindToRenderStep("FpsPresentation", Enum.RenderPriority.Camera.Value 
 	if currentState ~= lastSentState then
 		lastSentState = currentState
 		remote:FireServer("state", currentState)
-	end
-
-	-- Poses procedurais 3P para outros jogadores (não altera o controlador local)
-	for _, other in Players:GetPlayers() do
-		if other ~= player and other.Character then
-			local lt = other.Character:FindFirstChild("LowerTorso")
-			local rootMotor = lt and lt:FindFirstChild("Root")
-			if rootMotor and rootMotor:IsA("Motor6D") then
-				local st = (other:GetAttribute("MovementState") :: string?) or "Normal"
-				local targetC1 = if st == "Slide"
-					then CFrame.new(0, 1.15, 0) * CFrame.Angles(math.rad(-42), 0, 0)
-					elseif st == "Dive" then CFrame.new(0, 0.85, 0) * CFrame.Angles(
-						math.rad(-72),
-						0,
-						0
-					)
-					elseif st == "Deitado" then CFrame.new(0, 1.45, 0) * CFrame.Angles(
-						math.rad(-82),
-						0,
-						0
-					)
-					elseif st == "Agachado" then CFrame.new(0, 0.65, 0) * CFrame.Angles(
-						math.rad(12),
-						0,
-						0
-					)
-					elseif st == "Sprint" then CFrame.Angles(math.rad(-14), 0, 0)
-					elseif st == "Gancho" then CFrame.Angles(math.rad(16), 0, 0)
-					else CFrame.identity
-				rootMotor.C1 = rootMotor.C1:Lerp(targetC1, math.clamp(dt * 12, 0, 1))
-			end
-		end
 	end
 
 	local grenades = (player:GetAttribute("Grenades") :: number?) or 0
